@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A kernel module installed as a symlink (for example `rk.ko -> /var/tmp/.x/rk.ko`) is now resolved and inspected inside the target, instead of being skipped because the link target did not exist on the live system.
+
 ## [1.12.2-beta] - 2026-11-22
 
 ### Fixed

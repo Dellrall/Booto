@@ -61,7 +61,7 @@ static void test_rootkit_lkm_detection(void) {
     booto_error_t err = kernel_inspect_lkm_file("/tmp/mock_lkm_test/fake_diamorphine.ko", &res);
     (void)err;
 
-    kernel_inspect_directory("/tmp/mock_lkm_test", &res);
+    kernel_inspect_directory(NULL, "/tmp/mock_lkm_test", &res);
     kernel_inspect_vmlinuz("/tmp/mock_lkm_test/vmlinuz", &res);
 
     const char *sev_str = booto_severity_str(SEVERITY_CRITICAL);
@@ -132,7 +132,7 @@ static void test_compressed_lkm_piped(void) {
 
     kernel_scan_result_t res;
     memset(&res, 0, sizeof(res));
-    kernel_inspect_directory(dir, &res);
+    kernel_inspect_directory(NULL, dir, &res);
     ASSERT_INT_EQ(res.modules_scanned, 1, "Compressed module scanned");
     ASSERT_TRUE(res.threats_detected >= 1, "Decompressed ELF parsed: missing license flagged");
 
@@ -163,7 +163,7 @@ static void test_unsigned_lkm_flagged(void) {
 
     kernel_scan_result_t res;
     memset(&res, 0, sizeof(res));
-    kernel_inspect_directory(dir, &res);
+    kernel_inspect_directory(NULL, dir, &res);
     ASSERT_INT_EQ(res.modules_scanned, 2, "Both modules scanned");
     ASSERT_INT_EQ(count_rule(&res, "LKM_UNSIGNED"), 0, "No module signed: kernel does not sign, nothing flagged");
 
@@ -171,7 +171,7 @@ static void test_unsigned_lkm_flagged(void) {
     snprintf(cmd, sizeof(cmd), "printf 'SIG~Module signature appended~\\n' >> %s/b.ko", dir);
     ASSERT_TRUE(system(cmd) == 0, "append bare marker");
     memset(&res, 0, sizeof(res));
-    kernel_inspect_directory(dir, &res);
+    kernel_inspect_directory(NULL, dir, &res);
     ASSERT_INT_EQ(count_rule(&res, "LKM_UNSIGNED"), 0, "A bare marker does not count as a signature");
 
     // 300-byte DER blob, module_signature (id_type 2, sig_len 300), marker: what scripts/sign-file appends.
@@ -180,7 +180,7 @@ static void test_unsigned_lkm_flagged(void) {
              "~Module signature appended~\\n'; } >> %s/a.ko", dir);
     ASSERT_TRUE(system(cmd) == 0, "append signature");
     memset(&res, 0, sizeof(res));
-    kernel_inspect_directory(dir, &res);
+    kernel_inspect_directory(NULL, dir, &res);
     ASSERT_INT_EQ(count_rule(&res, "LKM_UNSIGNED"), 1, "Kernel signs modules: the unsigned one is flagged");
     for (int i = 0; i < res.threats_detected; i++) {
         if (strcmp(res.findings[i].detection_rule, "LKM_UNSIGNED") == 0) {
@@ -193,7 +193,7 @@ static void test_unsigned_lkm_flagged(void) {
     snprintf(cmd, sizeof(cmd), "mkdir -p %s/updates/dkms && mv %s/b.ko %s/updates/dkms/", dir, dir, dir);
     ASSERT_TRUE(system(cmd) == 0, "move to dkms");
     memset(&res, 0, sizeof(res));
-    kernel_inspect_directory(dir, &res);
+    kernel_inspect_directory(NULL, dir, &res);
     ASSERT_INT_EQ(count_rule(&res, "LKM_UNSIGNED"), 1, "DKMS module still flagged");
     for (int i = 0; i < res.threats_detected; i++) {
         if (strcmp(res.findings[i].detection_rule, "LKM_UNSIGNED") == 0) {
@@ -204,6 +204,38 @@ static void test_unsigned_lkm_flagged(void) {
     snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
     ASSERT_TRUE(system(cmd) == 0, "cleanup");
     TEST_PASS("test_unsigned_lkm_flagged");
+}
+
+/* An absolute module symlink resolves inside the target, as its own kernel would, not on the live system. */
+static void test_lkm_symlink_in_root(void) {
+    TEST_START("test_lkm_symlink_in_root");
+    char dir[] = "/tmp/booto_lkm_link_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL, "mkdtemp");
+    char cmd[512], mods[96];
+    snprintf(cmd, sizeof(cmd),
+             "cd %s && mkdir -p lib/modules/6.1 var/tmp/.x && printf 'author=x\\0' > mi && "
+             "objcopy --add-section .modinfo=mi /bin/true var/tmp/.x/rk.ko && rm mi && "
+             "ln -s /var/tmp/.x/rk.ko lib/modules/6.1/rk.ko && ln -s /nowhere.ko lib/modules/6.1/gone.ko", dir);
+    if (system(cmd) != 0) {
+        printf("    [SKIP] objcopy or /bin/true unavailable\n");
+        return;
+    }
+    snprintf(mods, sizeof(mods), "%s/lib/modules", dir);
+
+    kernel_scan_result_t res;
+    memset(&res, 0, sizeof(res));
+    kernel_inspect_directory(dir, mods, &res);
+    ASSERT_INT_EQ(res.modules_scanned, 1, "Linked module inside the target scanned; dangling link skipped");
+    ASSERT_TRUE(res.threats_detected >= 1 && strstr(res.findings[0].file_path, "/var/tmp/.x/rk.ko") != NULL,
+                "Finding names the real file inside the target");
+
+    memset(&res, 0, sizeof(res));
+    kernel_inspect_directory(mods, mods, &res);
+    ASSERT_INT_EQ(res.modules_scanned, 0, "Link target outside the given root is not read from the live system");
+
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+    ASSERT_TRUE(system(cmd) == 0, "cleanup");
+    TEST_PASS("test_lkm_symlink_in_root");
 }
 
 /* A target symlink to /dev/zero or a FIFO must be refused, not read forever. */
@@ -235,6 +267,7 @@ int main(void) {
     test_rootkit_lkm_detection();
     test_compressed_lkm_piped();
     test_unsigned_lkm_flagged();
+    test_lkm_symlink_in_root();
     test_elf_wrapping_shoff_rejected();
     test_elf_unterminated_shstrtab();
     test_fopen_regular_refuses_special();

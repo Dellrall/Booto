@@ -44,11 +44,12 @@ booto_error_t kernel_inspect_lkm_file(const char *ko_path, kernel_scan_result_t 
 
 /**
  * @brief Recursively scan a target /lib/modules/ directory.
+ * @param root Target root that module symlinks resolve inside; NULL uses @p lib_modules_dir.
  * @param lib_modules_dir Target rootfs /lib/modules directory path.
  * @param result Output structure to record findings.
  * @return BOOTO_OK on success, negative error code on failure.
  */
-booto_error_t kernel_inspect_directory(const char *lib_modules_dir, kernel_scan_result_t *result);
+booto_error_t kernel_inspect_directory(const char *root, const char *lib_modules_dir, kernel_scan_result_t *result);
 
 /**
  * @brief Inspect kernel image (vmlinuz) and symbol map for integrity anomalies.
