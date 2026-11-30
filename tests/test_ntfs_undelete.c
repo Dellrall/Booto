@@ -160,11 +160,38 @@ static void test_not_ntfs(void) {
     TEST_PASS("A non-NTFS device is refused");
 }
 
+/* A hostile $MFT run list must be refused, not walked: before the fix each case looped for hours. */
+static void test_hostile_mft_runs(void) {
+    TEST_START("A sparse or oversized $MFT run list is refused");
+    char vol[160], out[160];
+    snprintf(vol, sizeof(vol), "%s/hostile.img", g_dir);
+    snprintf(out, sizeof(out), "%s/out_hostile", g_dir);
+    mkdir(out, 0700);
+    ntfs_undelete_result_t r;
+    /* Sparse run of 2^32 clusters after the real one. */
+    static const uint8_t sparse[] = {0x11, 2, MFT_LCN, 0x04, 0xff, 0xff, 0xff, 0xff};
+    /* Real-cluster run of 2^32 clusters, with the boot sector claiming a volume that large. */
+    static const uint8_t huge[] = {0x14, 0xff, 0xff, 0xff, 0xff, MFT_LCN, 0, 0};
+    const uint8_t *lists[] = {sparse, huge};
+    for (int k = 0; k < 2; k++) {
+        build_volume(vol);
+        if (k == 1) put64(g_vol + 0x28, 1ULL << 40);
+        memcpy(rec(0) + 0x38 + 0x68 + 0x40, lists[k], 8);  // $FILE_NAME (0x68 for "$MFT"), then $DATA's run list
+        FILE *fp = fopen(vol, "wb");
+        fwrite(g_vol, 1, sizeof(g_vol), fp);
+        fclose(fp);
+        ASSERT_INT_EQ(ntfs_undelete(vol, out, &r), BOOTO_ERR_CORRUPT_DATA, k ? "oversized run refused" : "sparse run refused");
+        ASSERT_TRUE(r.records == 0, "no records walked");
+    }
+    TEST_PASS("A sparse or oversized $MFT run list is refused");
+}
+
 int main(void) {
     printf("\n--- Running NTFS Undelete Tests ---\n");
     if (!mkdtemp(g_dir)) return 1;
     test_undelete();
     test_not_ntfs();
+    test_hostile_mft_runs();
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "chmod -R u+w %s && rm -rf %s", g_dir, g_dir);
     if (system(cmd) != 0) return 1;
