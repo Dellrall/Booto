@@ -142,6 +142,16 @@ static bool runs_fit(const vol_t *v, const ntfs_record_t *r) {
     return true;
 }
 
+/* $MFT is never sparse and all its runs fit on the volume together, so the record walk ends within the disk. */
+static bool mft_runs_ok(const vol_t *v, const ntfs_record_t *r) {
+    uint64_t total = 0;
+    for (size_t i = 0; i < r->nruns; i++) {
+        if (r->runs[i].lcn < 0 || r->runs[i].len > v->clusters - total) return false;
+        total += r->runs[i].len;
+    }
+    return runs_fit(v, r);
+}
+
 /* 1 written, 0 skipped, -1 output write failed (disk full). */
 static int recover(const vol_t *v, int dfd, uint64_t idx, const ntfs_record_t *r, uint8_t *chunk) {
     uint64_t size = r->resident ? r->data_len : r->size;
@@ -182,11 +192,15 @@ booto_error_t ntfs_undelete(const char *dev, const char *out_dir, ntfs_undelete_
     booto_error_t err = BOOTO_ERR_CORRUPT_DATA;
     int dfd = -1;
     uint8_t *chunk = NULL;
+    // The boot sector's size is hostile: never count clusters past the real end of the device.
+    off_t dev_end = lseek(v.fd, 0, SEEK_END);
+    uint64_t dev_clusters = dev_end > 0 && v.cs ? (uint64_t)dev_end / v.cs : 0;
+    if (v.clusters > dev_clusters) v.clusters = dev_clusters;
     if (bps < 512 || bps > 4096 || (bps & (bps - 1)) || !spc || spc > 128 || (spc & (spc - 1)) || rs < 512 ||
         rs > 4096 || mft_lcn >= v.clusters)
         goto out;
     if (pread(v.fd, rec, rs, (off_t)(mft_lcn * v.cs)) != (ssize_t)rs || ntfs_parse_record(rec, rs, &mft) != BOOTO_OK ||
-        !mft.has_data || mft.resident || !runs_fit(&v, &mft))
+        !mft.has_data || mft.resident || !mft_runs_ok(&v, &mft))
         goto out;
     err = BOOTO_ERR_IO;
     dfd = open(out_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
