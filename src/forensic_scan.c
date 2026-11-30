@@ -489,7 +489,7 @@ booto_error_t forensic_scan_run(const char *target_dev, const char *rootfs_dir, 
         } else {
             /* An absolute /lib -> /usr/lib symlink must not walk the live system's modules; absent -> empty walk. */
             disk_resolve_in_root(root, "/lib/modules", S_IFDIR, path, sizeof(path));
-            set_result(out, SCAN_MOD_KERNEL, kernel_inspect_directory(path, &out->kernel));
+            set_result(out, SCAN_MOD_KERNEL, kernel_inspect_directory(root, path, &out->kernel));
             for (int i = 0; i < out->kernel.threats_detected && i < MAX_KERNEL_THREATS; i++)
                 export_file(out, q, "kernel", root, out->kernel.findings[i].file_path, QUARANTINE_MAX_ITEM);
         }

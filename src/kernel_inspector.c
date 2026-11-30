@@ -17,6 +17,7 @@
 #include "yara_scan.h"
 
 #include <dirent.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -108,6 +109,7 @@ static bool lkm_file_signed(const char *path) {
 
 /* Directory walk state: unsigned modules are held back until we know whether this kernel signs modules at all. */
 typedef struct {
+    char root[PATH_MAX];    /* target root: module symlinks resolve inside it, as the target's own kernel would */
     unsigned missing_tools; /* bitmask over G_LKM_CODECS of decompressors found absent */
     int signed_count;
     int unsigned_count;
@@ -259,6 +261,17 @@ static booto_error_t inspect_compressed_lkm(const char *ko_path, const lkm_codec
     return BOOTO_OK;
 }
 
+/* Swap a symlink at @p path for the regular file it names inside @p root; stat() would follow it on the live system. */
+static bool resolve_link(const char *root, char *path, size_t cap, struct stat *st) {
+    size_t rl = strcmp(root, "/") == 0 ? 0 : strlen(root);
+    char real[PATH_MAX];
+    if (strncmp(path, root, rl) != 0 || path[rl] != '/' ||
+        disk_resolve_in_root(root, path + rl, S_IFREG, real, sizeof(real)) != BOOTO_OK || stat(real, st) != 0)
+        return false;  // dangling or not a file inside the target: its kernel could not load it either
+    if ((size_t)snprintf(path, cap, "%s", real) >= cap) return false;
+    return true;
+}
+
 static void scan_dir_recursive(const char *base_path, kernel_scan_result_t *result, int depth, lkm_walk_t *w) {
     if (depth > 6) return;
 
@@ -276,7 +289,7 @@ static void scan_dir_recursive(const char *base_path, kernel_scan_result_t *resu
 
         struct stat st;
         // lstat first: never descend a symlinked directory, which can point outside the target.
-        if (lstat(full_path, &st) == 0 && (!S_ISLNK(st.st_mode) || (stat(full_path, &st) == 0 && !S_ISDIR(st.st_mode)))) {
+        if (lstat(full_path, &st) == 0 && (!S_ISLNK(st.st_mode) || resolve_link(w->root, full_path, sizeof(full_path), &st))) {
             if (S_ISDIR(st.st_mode)) {
                 scan_dir_recursive(full_path, result, depth + 1, w);
             } else if (S_ISREG(st.st_mode)) {
@@ -300,7 +313,7 @@ static void scan_dir_recursive(const char *base_path, kernel_scan_result_t *resu
     closedir(dir);
 }
 
-booto_error_t kernel_inspect_directory(const char *lib_modules_dir, kernel_scan_result_t *result) {
+booto_error_t kernel_inspect_directory(const char *root, const char *lib_modules_dir, kernel_scan_result_t *result) {
     if (!lib_modules_dir || !result) return BOOTO_ERR_INVALID_ARG;
 
     // Per-file errors are tolerated during the walk; unusable rules or a missing decompressor fail the whole engine.
@@ -312,7 +325,13 @@ booto_error_t kernel_inspect_directory(const char *lib_modules_dir, kernel_scan_
     LOG_INFO("Scanning kernel modules in directory: %s", lib_modules_dir);
     lkm_walk_t *w = calloc(1, sizeof(*w));
     if (!w) return BOOTO_ERR_OUT_OF_MEMORY;
-    scan_dir_recursive(lib_modules_dir, result, 0, w);
+    // Canonical paths on both sides, so each walked path starts with the root it resolves in.
+    char dir[PATH_MAX];
+    if (!realpath(lib_modules_dir, dir) || !realpath(root ? root : dir, w->root)) {
+        snprintf(dir, sizeof(dir), "%s", lib_modules_dir);
+        w->root[0] = '\0';  // no link resolves against an empty root
+    }
+    scan_dir_recursive(dir, result, 0, w);
 
     /* A kernel that signs its modules (every distro kernel) never ships an unsigned one; a self-built kernel signs none. */
     if (w->signed_count > 0) {
