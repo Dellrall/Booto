@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Stock systemd udev rules that pass a parent device (`%p/..`, as in `71-seat.rules` and `60-steam-input.rules`) are no longer reported as `PERSIST_UDEV_RUN`: only a path component that starts with a dot and is not `.` or `..` counts as hidden, and `/tmp`, `/var/tmp` and `/dev/shm` must be whole path components.
+
 ## [1.12.3-beta] - 2026-12-02
 
 ### Fixed

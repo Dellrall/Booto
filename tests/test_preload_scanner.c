@@ -228,6 +228,31 @@ static void test_udev_run_hook(void) {
     TEST_PASS("test_udev_run_hook");
 }
 
+// Stock systemd rules use %p/.. (parent device); "." and ".." are not hidden files, /.x and /... are.
+static void test_udev_parent_path_not_hidden(void) {
+    TEST_START("test_udev_parent_path_not_hidden");
+    make_root();
+    write_file("/usr/lib/udev/rules.d/71-seat.rules",
+               "SUBSYSTEM==\"input\", RUN+=\"/usr/bin/udevadm trigger --parent-match=%p/..\"\n");
+    write_file("/usr/lib/udev/rules.d/60-steam-input.rules",
+               "KERNEL==\"hidraw*\", RUN+=\"/usr/bin/x %p/../../hidraw/hidraw* --dir=/tmpfiles ./x\"\n");
+    write_file("/usr/lib/udev/rules.d/90-evil.rules",
+               "RUN+=\"/tmp/.evil\"\nRUN+=\"/var/lib/.k/x\"\nRUN+=\"/dev/.../x\"\nRUN+=\"/usr/bin/x /tmp\"\n");
+
+    preload_scan_result_t res;
+    booto_error_t err = preload_scan_rootfs(g_root, &res);
+    remove_tree();
+
+    ASSERT_INT_EQ(err, BOOTO_OK, "Scan must return BOOTO_OK");
+    ASSERT_INT_EQ(res.threats_detected, 4, "Only the hidden and temp paths; %p/.. and /tmpfiles are clean");
+    for (int i = 0; i < res.threats_detected; i++) {
+        ASSERT_STR_EQ(res.findings[i].rule_id, "PERSIST_UDEV_RUN", "Rule ID");
+        ASSERT_INT_EQ(res.findings[i].severity, SEVERITY_CRITICAL, "Hidden or temp path stays CRITICAL");
+        ASSERT_TRUE(strstr(res.findings[i].file_path, "90-evil.rules") != NULL, "Only the planted rule");
+    }
+    TEST_PASS("test_udev_parent_path_not_hidden");
+}
+
 static void test_merged_usr_not_doubled(void) {
     TEST_START("test_merged_usr_not_doubled");
     make_root();
@@ -446,6 +471,7 @@ int main(void) {
     test_unreadable_preload_is_error();
     test_modprobe_install_hook();
     test_udev_run_hook();
+    test_udev_parent_path_not_hidden();
     test_merged_usr_not_doubled();
     test_persistence_sweep();
     test_known_rootkit_files();

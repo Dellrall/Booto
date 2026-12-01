@@ -408,8 +408,16 @@ A modprobe
 rule runs a program whenever a module loads.
 .TP
 .B PERSIST_UDEV_RUN
-A udev rule runs a shell or a temporary-path program as root on device
-events (the sedexp technique).
+A udev rule runs a shell or a temporary-path or hidden-path program as root on
+device events (the sedexp technique). A hidden path has a component that
+starts with a dot; the
+.B .
+and
+.B ..
+components of stock rules (\fI%p/..\fR) are not hidden, and
+.I /tmpfiles
+is not
+.IR /tmp .
 .TP
 .BR IOC_JYNX2 ", " IOC_REPTILE ", " IOC_KINSING ", " IOC_EBURY_LIBNS2 ", " IOC_SUCKIT ", " IOC_T0RN ", " IOC_PHALANX2
 A file exists at a known install path of that rootkit (Jynx2, Reptile,
