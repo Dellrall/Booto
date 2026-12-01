@@ -67,7 +67,9 @@ confirm the disk is encrypted with them.
 .TP
 .BR MBR_BOOTKIT_ROVNIX " (CRITICAL)"
 Rovnix/Carberp boot code that jumps to hidden sectors before the partition
-table is read.
+table is read. Its stack setup prologue (\fBfa33c08ed08ed88ec0bc007c\fR) is
+also the start of legitimate MBRs, so that pattern counts only when the boot
+loader is not recognized; the hook pattern matches any MBR.
 .TP
 .BR MBR_BOOTKIT_TDL4_MEBROOT " (CRITICAL)"
 TDL4 or Sinowal (Mebroot): the INT 13h disk handler is rewired to load the

@@ -526,8 +526,8 @@ static void test_veracrypt_gap_medium(void) {
     ASSERT_INT_EQ(mbr_audit_gap_buffer(gap, sizeof(gap), 1, "/dev/sda", &res), BOOTO_OK, "gap audit");
     ASSERT_INT_EQ(res.findings[res.threats_detected - 1].severity, SEVERITY_HIGH, "Gap behind unknown MBR is HIGH");
 
-    // Malicious: a bootkit that carries the VeraCrypt string is still CRITICAL by signature.
-    static const uint8_t rovnix[] = { 0xFA, 0x33, 0xC0, 0x8E, 0xD0, 0x8E, 0xD8, 0x8E, 0xC0, 0xBC, 0x00, 0x7C, 0xCD, 0x13 };
+    // Malicious: a bootkit that carries the VeraCrypt string is still CRITICAL by its hook signature.
+    static const uint8_t rovnix[] = { 0xFA, 0x31, 0xC0, 0x8E, 0xD8, 0x8E, 0xD0, 0xBC, 0x00, 0x7C, 0xFB, 0xCD, 0x13 };
     mbr_with(mbr, rovnix, sizeof(rovnix));
     memcpy(&mbr[0x100], "VeraCrypt Boot Loader", 21);
     memset(&res, 0, sizeof(res));
@@ -537,11 +537,46 @@ static void test_veracrypt_gap_medium(void) {
     TEST_PASS("test_veracrypt_gap_medium");
 }
 
+/* The Rovnix setup prologue is shared with legitimate MBRs: it counts only in unrecognized code; the hook always. */
+static void test_rovnix_prologue_unknown_only(void) {
+    TEST_START("test_rovnix_prologue_unknown_only");
+    static const uint8_t prologue[] = { 0xFA, 0x33, 0xC0, 0x8E, 0xD0, 0x8E, 0xD8, 0x8E, 0xC0, 0xBC, 0x00, 0x7C };
+    static const uint8_t hook[] = { 0xFA, 0x31, 0xC0, 0x8E, 0xD8, 0x8E, 0xD0, 0xBC, 0x00, 0x7C, 0xFB, 0xCD, 0x13 };
+    uint8_t mbr[512];
+    mbr_scan_result_t res;
+
+    // Benign: a recognized loader (Syslinux) that starts with the prologue.
+    mbr_with(mbr, prologue, sizeof(prologue));
+    memcpy(&mbr[0x100], "SYSLINUX", 8);
+    memset(&res, 0, sizeof(res));
+    ASSERT_INT_EQ(mbr_audit_buffer(mbr, sizeof(mbr), "/dev/sda", &res), BOOTO_OK, "audit");
+    ASSERT_INT_EQ(res.mbr_info.detected_bootloader, BOOTLOADER_SYSLINUX, "Syslinux recognized");
+    ASSERT_INT_EQ(res.threats_detected, 0, "Prologue in a known loader is not Rovnix");
+
+    // Malicious: the same prologue in unrecognized code.
+    mbr_with(mbr, prologue, sizeof(prologue));
+    memset(&res, 0, sizeof(res));
+    ASSERT_INT_EQ(mbr_audit_buffer(mbr, sizeof(mbr), "/dev/sda", &res), BOOTO_OK, "audit");
+    ASSERT_STR_EQ(res.findings[0].rule_id, "MBR_BOOTKIT_ROVNIX", "Prologue in unknown code is Rovnix");
+    ASSERT_INT_EQ(res.findings[0].severity, SEVERITY_CRITICAL, "CRITICAL");
+
+    // Malicious: the hook pattern inside a recognized loader still matches.
+    mbr_with(mbr, hook, sizeof(hook));
+    memcpy(&mbr[0x100], "SYSLINUX", 8);
+    memset(&res, 0, sizeof(res));
+    ASSERT_INT_EQ(mbr_audit_buffer(mbr, sizeof(mbr), "/dev/sda", &res), BOOTO_OK, "audit");
+    ASSERT_INT_EQ(res.mbr_info.detected_bootloader, BOOTLOADER_SYSLINUX, "Syslinux recognized");
+    ASSERT_STR_EQ(res.findings[0].rule_id, "MBR_BOOTKIT_ROVNIX", "Hook matches in any MBR");
+    ASSERT_INT_EQ(res.findings[0].severity, SEVERITY_CRITICAL, "CRITICAL");
+    TEST_PASS("test_rovnix_prologue_unknown_only");
+}
+
 int main(void) {
     printf("\n--- Running MBR/VBR Bootkit Auditor Tests ---\n");
     test_clean_grub2_mbr();
     test_clean_windows_mbr();
     test_rovnix_bootkit_detection();
+    test_rovnix_prologue_unknown_only();
     test_tdl4_bootkit_detection();
     test_wiper_ransomware_detection();
     test_mbr_gap_hidden_payload();

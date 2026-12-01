@@ -110,7 +110,11 @@ static const builtin_mbr_t G_BUILTIN_MBR[] = {
     // Rovnix / Carberp: INT 13h hook setup redirecting to hidden sectors
     { "Rovnix / Carberp MBR Bootkit", "MBR_BOOTKIT_ROVNIX", "mbr_bootstrap", "CRITICAL", false,
       "Matches Rovnix/Carberp MBR bootstrap hook redirecting execution to hidden sectors before partition table",
-      { "fa33c08ed08ed88ec0bc007c", "fa31c08ed88ed0bc007cfbcd13", NULL } },
+      { "fa31c08ed88ed0bc007cfbcd13", NULL } },
+    // Its stack setup prologue is also the start of legitimate MBRs, so it counts only in unrecognized code
+    { "Rovnix / Carberp MBR Bootkit (shared prologue)", "MBR_BOOTKIT_ROVNIX", "mbr_bootstrap", "CRITICAL", true,
+      "Matches the Rovnix/Carberp MBR setup prologue, which legitimate boot loaders share, in unrecognized MBR code",
+      { "fa33c08ed08ed88ec0bc007c", NULL } },
     // TDL4 / Mebroot: overwrites INT 13h IVT vector at 0x0000:0x004c
     { "TDL4 / Sinowal (Mebroot) Bootkit", "MBR_BOOTKIT_TDL4_MEBROOT", "mbr_bootstrap", "CRITICAL", false,
       "Intercepts and rewires INT 13h BIOS disk handler to execute rootkit payload from reserved sectors",
