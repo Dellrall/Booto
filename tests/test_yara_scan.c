@@ -125,29 +125,59 @@ static void test_release_signature(void) {
     TEST_PASS("committed rules carry a valid release signature");
 }
 
+/* Minimal PE at img+off: MZ, DOS stub, e_lfanew 0x80, "PE\0\0" and the optional-header subsystem. */
+static void put_pe(uint8_t *img, size_t off, uint16_t subsystem) {
+    static const char stub[] = "This program cannot be run in DOS mode";
+    memcpy(img + off, "MZ", 2);
+    img[off + 0x3C] = 0x80;
+    memcpy(img + off + 0x4E, stub, sizeof(stub) - 1);
+    memcpy(img + off + 0x80, "PE\0\0", 4);
+    img[off + 0x80 + 0x5C] = (uint8_t)subsystem;
+    img[off + 0x80 + 0x5D] = (uint8_t)(subsystem >> 8);
+}
+
+/* Match count for buf, or -1 when the scan fails. */
+static int scan_one(const void *buf, size_t len, yara_match_t *m) {
+    int n = -1;
+    return yara_scan_buffer(buf, len, m, YARA_MAX_MATCHES, &n) == BOOTO_OK ? n : -1;
+}
+
 /* The committed rules/bootkits.yar, signed with the test key so its logic is checked even before a re-sign. */
 static void test_shipped_rules(void) {
     TEST_START("shipped rules load and flag an embedded PE");
     rules_fixture_sign_copy(YARA_RULES_FILE, g_dir);
     setenv("BOOTO_RULES_DIR", g_dir, 1);
     rules_reset_cache();
+    ASSERT_INT_EQ(yara_rules_status(), BOOTO_OK, "test-signed shipped rules load");
     static uint8_t img[0x1000];
-    const char stub[] = "This program cannot be run in DOS mode";
-    memcpy(img, "MZ", 2);
-    memcpy(img + 0x4E, stub, sizeof(stub) - 1);
     yara_match_t m[YARA_MAX_MATCHES];
     int n = -1;
-    ASSERT_INT_EQ(yara_scan_buffer(img, sizeof(img), m, YARA_MAX_MATCHES, &n), BOOTO_OK, "test-signed shipped rules load");
-    ASSERT_INT_EQ(n, 0, "own DOS stub is not an embedded PE");
+    put_pe(img, 0, 10); /* EFI application */
+    ASSERT_INT_EQ(scan_one(img, sizeof(img), m), 0, "own DOS stub is not an embedded PE");
     memcpy(img + 0x800, "MZ", 2);
-    memcpy(img + 0x800 + 0x4E, stub, sizeof(stub) - 1);
-    ASSERT_INT_EQ(yara_scan_buffer(img, sizeof(img), m, YARA_MAX_MATCHES, &n), BOOTO_OK, "scan ok");
-    ASSERT_INT_EQ(n, 1, "embedded PE flagged");
+    memcpy(img + 0x84E, "This program cannot be run in DOS mode", 38);
+    ASSERT_INT_EQ(scan_one(img, sizeof(img), m), 0, "stub without a PE header is not an embedded PE");
+    put_pe(img, 0x800, 0);
+    ASSERT_INT_EQ(scan_one(img, sizeof(img), m), 1, "EFI app carrying a PE flagged");
     ASSERT_STR_EQ(m[0].rule, "BOOTO_YARA_EMBEDDED_PE", "rule id");
-    static const char ko[] = "\x7f" "ELF\0\0author=x\0description=LKM rootkit\0";
-    ASSERT_INT_EQ(yara_scan_buffer((const uint8_t *)ko, sizeof(ko), m, YARA_MAX_MATCHES, &n), BOOTO_OK, "scan ok");
-    ASSERT_INT_EQ(n, 1, "rootkit module info flagged");
+    put_pe(img, 0, 1); /* Native .sys driver with a resource image */
+    ASSERT_INT_EQ(scan_one(img, sizeof(img), m), 0, "native driver with an embedded PE not flagged");
+
+    /* e_type at offset 16: 1 = ET_REL (kernel module), 3 = ET_DYN (program or library). */
+#define ELF_HDR(t) "\x7f" "ELF\0\0\0\0\0\0\0\0\0\0\0\0" t "\0"
+    static const char ko[] = ELF_HDR("\x01") "author=x\0description=LKM rootkit\0";
+    ASSERT_INT_EQ(scan_one(ko, sizeof(ko), m), 1, "rootkit module info flagged");
     ASSERT_STR_EQ(m[0].rule, "BOOTO_YARA_LKM_ROOTKIT_MODINFO", "Linux rule id");
+    static const char anti[] = ELF_HDR("\x03") "description=anti-rootkit scanner\0";
+    ASSERT_INT_EQ(scan_one(anti, sizeof(anti), m), 0, "anti-rootkit program not flagged");
+    static const char kitty[] = ELF_HDR("\x03") "Copyright Kovid Goyal\0";
+    ASSERT_INT_EQ(scan_one(kitty, sizeof(kitty), m), 0, "kitty naming Kovid Goyal not flagged");
+    static const char kovid[] = ELF_HDR("\x01") "kovid\0vermagic=6.1.0 SMP mod_unload\0";
+    ASSERT_INT_EQ(scan_one(kovid, sizeof(kovid), m), 1, "KoviD kernel module flagged");
+    ASSERT_STR_EQ(m[0].rule, "BOOTO_YARA_LINUX_ROOTKIT_FAMILY", "KoviD rule id");
+    static const char diamorphine[] = ELF_HDR("\x03") "diamorphine\0";
+    ASSERT_INT_EQ(scan_one(diamorphine, sizeof(diamorphine), m), 1, "other family names still flagged");
+#undef ELF_HDR
     static const char net[] = "\x7f" "ELF\0\0\0\0\0\0\0\0\0\0\0\0\x01\0" "tcp4_seq_show\0";
     ASSERT_INT_EQ(yara_scan_buffer((const uint8_t *)net, sizeof(net), m, YARA_MAX_MATCHES, &n), BOOTO_OK, "scan ok");
     ASSERT_INT_EQ(n, 0, "tcp4_seq_show alone is not a hook");

@@ -279,20 +279,24 @@ and
 A match on an image with a valid Microsoft signature is not reported.
 .TP
 .BR BOOTO_YARA_EMBEDDED_PE " (MEDIUM)"
-A second DOS-stub executable inside a boot image, as droppers and bootkit
-installers carry their payload.
+A second Windows executable (MZ, DOS stub and PE header) inside an EFI
+application, EFI driver or Windows boot application, as droppers and bootkit
+installers carry their payload. Native drivers (.sys) are not checked, since they
+bundle resource images.
 .TP
 .BR BOOTO_YARA_EFIGUARD " (HIGH)"
 An image naming EfiGuard, a public tool that disables PatchGuard and driver
 signature checks at boot.
 .TP
 .BR BOOTO_YARA_LKM_ROOTKIT_MODINFO " (HIGH)"
-A kernel module whose module info (description, author or name) says
-"rootkit", as Diamorphine and its forks do.
+A kernel module (relocatable ELF) whose module info (description, author or
+name) says "rootkit", as Diamorphine and its forks do. Programs and libraries
+that mention rootkits, such as anti-rootkit tools, are not matched.
 .TP
 .BR BOOTO_YARA_LINUX_ROOTKIT_FAMILY " (HIGH)"
 An ELF file naming a public Linux rootkit: Diamorphine, Reptile, KoviD, Azazel,
-Jynx, BEURK, bdvl or Vlany.
+Jynx, BEURK, bdvl or Vlany. KoviD counts only in a kernel module (relocatable
+ELF with a vermagic string), since the name also appears in ordinary programs.
 .TP
 .BR BOOTO_YARA_LKM_SYSCALL_HOOK " (HIGH)"
 A kernel module that names the getdents64 and kill syscalls and looks up
