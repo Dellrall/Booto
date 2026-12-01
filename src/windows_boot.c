@@ -598,32 +598,49 @@ static void check_users(winboot_scan_result_t *res, const char *root) {
 
 /* Event 1102 (Security) and 104 (System) carry <UserData><LogFileCleared>. BinXML keeps that element name as
  * UTF-16LE in the template or string table of each chunk holding such an event, so a byte search per chunk finds
- * them without decoding the template.
+ * them without decoding the template. Only the bytes before the chunk's FreeSpaceOffset hold records; the slack
+ * after it can keep stale data from a recycled chunk.
  * shortcut: matches the name, not the EventID; decode BinXML templates if another event ever uses that name. */
-int winboot_evtx_scan(const uint8_t *buf, size_t len, uint64_t *records) {
+static int evtx_chunk(const uint8_t *c, uint64_t *records) {
     static const char name[] = "LogFileCleared";
     uint8_t pat[2 * (sizeof(name) - 1)];
     for (size_t i = 0; i < sizeof(name) - 1; i++) {
         pat[2 * i] = (uint8_t)name[i];
         pat[2 * i + 1] = 0;
     }
+    uint32_t free_off = 0;
+    memcpy(&free_off, c + 48, 4);
+    if (memcmp(c, "ElfChnk", 8) != 0 || free_off < 512 || free_off > EVTX_CHUNK || memcmp(c + 512, "**\0\0", 4) != 0)
+        return 0;
+    uint64_t first = 0, last = 0;
+    memcpy(&first, c + 24, 8);
+    memcpy(&last, c + 32, 8);
+    if (records && last >= first)  // saturate: first = 0, last = UINT64_MAX would wrap to zero events
+        *records = last - first >= UINT64_MAX - *records ? UINT64_MAX : *records + (last - first) + 1;
+    for (size_t i = 512; i + sizeof(pat) <= free_off; i++)
+        if (c[i] == pat[0] && memcmp(c + i, pat, sizeof(pat)) == 0) return 1;
+    return 0;
+}
+
+int winboot_evtx_scan(const uint8_t *buf, size_t len, uint64_t *records) {
     if (records) *records = 0;
     if (!buf || len < EVTX_HDR || memcmp(buf, "ElfFile", 8) != 0) return -1;
     int cleared = 0;
-    for (size_t off = EVTX_HDR; len - off >= EVTX_CHUNK; off += EVTX_CHUNK) {
-        const uint8_t *c = buf + off;
-        if (memcmp(c, "ElfChnk", 8) != 0 || memcmp(c + 512, "**\0\0", 4) != 0) continue;
-        uint64_t first = 0, last = 0;
-        memcpy(&first, c + 24, 8);
-        memcpy(&last, c + 32, 8);
-        if (records && last >= first)  // saturate: first = 0, last = UINT64_MAX would wrap to zero events
-            *records = last - first >= UINT64_MAX - *records ? UINT64_MAX : *records + (last - first) + 1;
-        for (size_t i = 512; i + sizeof(pat) <= EVTX_CHUNK; i++)
-            if (c[i] == pat[0] && memcmp(c + i, pat, sizeof(pat)) == 0) {
-                cleared++;
-                break;
-            }
-    }
+    for (size_t off = EVTX_HDR; len - off >= EVTX_CHUNK; off += EVTX_CHUNK) cleared += evtx_chunk(buf + off, records);
+    return cleared;
+}
+
+/* winboot_evtx_scan over a file read one chunk at a time, so a log of any size is scanned in 64 KiB of memory. */
+static int evtx_scan_file(const char *path, uint64_t *records) {
+    *records = 0;
+    FILE *fp = open_regular(path);
+    if (!fp) return -1;
+    uint8_t *c = malloc(EVTX_CHUNK);
+    int cleared = -1;
+    if (c && fread(c, 1, EVTX_HDR, fp) == EVTX_HDR && memcmp(c, "ElfFile", 8) == 0)
+        for (cleared = 0; fread(c, 1, EVTX_CHUNK, fp) == EVTX_CHUNK;) cleared += evtx_chunk(c, records);
+    free(c);
+    fclose(fp);
     return cleared;
 }
 
@@ -633,11 +650,8 @@ static void check_evtx(winboot_scan_result_t *res, const char *s32) {
     if (!ci_dir(s32, "winevt/Logs", logs, sizeof(logs))) return;
     static const char *const LOGS[] = {"Security.evtx", "System.evtx"};
     for (size_t i = 0; i < 2; i++) {
-        size_t len = 0;
-        uint8_t *buf = ci_path(logs, LOGS[i], path, sizeof(path)) ? read_hive(path, &len) : NULL;
         uint64_t n = 0;
-        int cleared = buf ? winboot_evtx_scan(buf, len, &n) : -1;
-        free(buf);
+        int cleared = ci_path(logs, LOGS[i], path, sizeof(path)) ? evtx_scan_file(path, &n) : -1;
         if (cleared > 0) {
             snprintf(why, sizeof(why), "log was cleared (event %s) in %d chunk(s)", i ? "104" : "1102", cleared);
             add_rule(res, path, SEVERITY_MEDIUM, "WIN_EVTX_LOG_CLEARED", why);

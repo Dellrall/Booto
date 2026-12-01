@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - WinRE and Windows Setup BCD entries that load `\Windows\system32\boot\winload.efi` (or `.exe`) are no longer reported as a changed Windows loader; any other loader path is still CRITICAL.
 - `WIN_RANSOM_ENCRYPTED` no longer counts sidecar, subtitle, metadata, signature and archive files beside real documents (`.jpg.xmp`, `.jpg.json`, `.mp4.srt`, `.pdf.p7s`, `.png.import`, `.pdf.zst`, ...); ransomware extensions such as `.docx.locked` and `.pdf.enc` are still reported.
 - `WIN_RUN_KEY` and `WIN_SERVICE_COMMAND` match a script host only as a whole program name, so paths such as `C:\Users\alice\powershell_notes\readme.txt` are no longer reported; quoted hosts (`"cmd.exe" /c`, `"powershell.exe"`) and commands under `%TEMP%`, `%PUBLIC%` or `%APPDATA%` are now reported.
+- A healthy `Security.evtx` over 256 MiB is no longer reported as `WIN_EVTX_LOG_MISSING`: event logs are now read one 64 KiB chunk at a time, and `WIN_EVTX_LOG_CLEARED` searches only the records before each chunk's free-space offset, not stale slack after it.
 
 ## [1.12.3-beta] - 2026-12-02
 

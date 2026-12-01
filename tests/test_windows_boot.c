@@ -10,6 +10,7 @@
 #include "pe_fixture.h"
 #undef build_pe
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -581,6 +582,8 @@ static size_t build_evtx(uint8_t *b, uint64_t n, bool with_clear) {
     uint64_t first = 1;
     memcpy(c + 24, &first, 8);
     memcpy(c + 32, &n, 8);
+    uint32_t free_off = 4096;
+    memcpy(c + 48, &free_off, 4);
     memcpy(c + 512, "**\0\0", 4);
     if (with_clear) {
         static const char name[] = "LogFileCleared";
@@ -602,6 +605,15 @@ static void test_evtx(void) {
     memcpy(b + 4096 + 32, &hi, 8);
     ASSERT_INT_EQ(winboot_evtx_scan(b, len, &n), 0, "Full-range chunk parses");
     ASSERT_TRUE(n == UINT64_MAX, "Record count saturates instead of wrapping to zero");
+    len = build_evtx(b, 40, true);
+    ASSERT_INT_EQ(winboot_evtx_scan(b, len, &n), 1, "Clear event before FreeSpaceOffset counts");
+    uint32_t free_off = 700;
+    memcpy(b + 4096 + 48, &free_off, 4);
+    ASSERT_INT_EQ(winboot_evtx_scan(b, len, &n), 0, "Stale clear event in the slack past FreeSpaceOffset ignored");
+    free_off = 65537;
+    memcpy(b + 4096 + 48, &free_off, 4);
+    ASSERT_INT_EQ(winboot_evtx_scan(b, len, &n), 0, "FreeSpaceOffset past the chunk is rejected");
+    ASSERT_TRUE(n == 0, "Chunk with a bad FreeSpaceOffset is skipped");
     len = build_evtx(b, 40, false);
 
     winboot_scan_result_t *r = calloc(1, sizeof(*r));
@@ -619,8 +631,20 @@ static void test_evtx(void) {
     ASSERT_TRUE(has_rule(r, "WIN_EVTX_LOG_CLEARED", "1102"), "Security log clear flagged");
     ASSERT_TRUE(!has_rule(r, "WIN_EVTX_LOG_CLEARED", "104"), "System log left alone");
 
+    /* A healthy Security.evtx over 256 MiB streams cleanly; a clear event in its last chunk is still found. */
     char p[600];
     snprintf(p, sizeof(p), "%s/WINDOWS/system32/winevt/Logs/Security.evtx", g_root);
+    for (int clear = 0; clear < 2; clear++) {
+        len = build_evtx(b, 40, clear != 0);
+        int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        ASSERT_TRUE(fd >= 0, "Large Security.evtx created");
+        off_t last = 4096 + (off_t)4097 * 65536;  // past the old 256 MiB read cap; the chunks before it are sparse zeros
+        ASSERT_TRUE(pwrite(fd, b, 4096, 0) == 4096 && pwrite(fd, b + 4096, 65536, last) == 65536, "Large log written");
+        close(fd);
+        ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
+        ASSERT_TRUE(!has_rule(r, "WIN_EVTX_LOG_MISSING", ""), "Large healthy log is not reported missing");
+        ASSERT_TRUE(has_rule(r, "WIN_EVTX_LOG_CLEARED", "1102") == (clear == 1), "Clear event past 256 MiB found");
+    }
     unlink(p);
     ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
     ASSERT_TRUE(has_rule(r, "WIN_EVTX_LOG_MISSING", "missing"), "Deleted Security log flagged");
