@@ -23,6 +23,7 @@ typedef struct {
     char matched_pattern[64];
     uint32_t line_number;
     char description[256];
+    booto_severity_t severity;
 } initramfs_finding_t;
 
 typedef struct {

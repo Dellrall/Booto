@@ -15,13 +15,13 @@ Severities, lowest to highest:
 .BR CRITICAL .
 A case report's
 .B highest_severity
-is the highest one among its findings. Initramfs and preload/persistence
-findings carry no severity of their own and count as
-.BR CRITICAL ,
-except a YARA match on an installed program, which keeps its rule's severity,
-because each one is direct evidence of tampering. Package findings carry
-their own severity (see
-.BR "PACKAGE INTEGRITY" ).
+is the highest one among its findings. Each engine assigns a severity to
+every finding; see the sections below for what grades
+.B MEDIUM
+versus
+.B HIGH
+or
+.BR CRITICAL .
 .PP
 A HIGH or CRITICAL finding makes the verdict
 .BR THREATS ;
@@ -325,8 +325,13 @@ autoche.exe, the files it drops onto the Windows disk.
 MosaicRegressor: the SmmInterfaceBase dropper code, or the SmmAccessSub
 payload (setupinf.log, IntelUpdate.exe and the Startup folder path).
 .SH INITRAMFS
-Each initramfs image is unpacked in memory and its scripts are searched.
-These findings are reported by title:
+Each initramfs image is unpacked in memory and its scripts are searched;
+ELF binaries go to the YARA rules instead, and a file with a NUL byte in its
+first 512 bytes and no
+.B #!
+line is not read as a script.
+These findings are reported by title, CRITICAL unless noted; a YARA match
+inside the image takes the rule's own severity:
 .TP
 .B Reverse Shell Payload
 .I /dev/tcp/
@@ -365,9 +370,11 @@ or
 .TP
 .B Untrusted Kernel Re-execution
 .B kexec \-l
-during boot: swaps in another kernel.
+during boot: swaps in another kernel. MEDIUM: kdump and fast-reboot setups
+load their kernel the same way.
 .PP
-A malformed, truncated or unrecognised image is not a finding: it makes the
+A malformed, truncated or unrecognised image, or one larger than 512 MiB,
+is not a finding: it makes the
 engine
 .B FAILED
 and the verdict INCOMPLETE.
