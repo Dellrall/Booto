@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.3-beta] - 2026-12-02
+
 ### Fixed
 - Unlocking an LVM volume group sets every physical volume of the group read-only at the block level (`BLKROSET`) before `vgchange` runs, and refuses to activate it if one cannot be locked or is missing; each activated logical volume is set read-only too.
 - `update_rules.sh <dir>` creates a target directory that does not exist yet, instead of silently writing `./rules`.
