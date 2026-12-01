@@ -60,7 +60,8 @@ trap 'for fs in dev sys proc; do umount -l "${ROOTFS_DIR}/${fs}" 2>/dev/null || 
 for fs in proc sys dev; do mount --bind "/${fs}" "${ROOTFS_DIR}/${fs}"; done
 in_chroot() { chroot "${ROOTFS_DIR}" env DEBIAN_FRONTEND=noninteractive "$@"; }
 in_chroot apt-get update
-in_chroot apt-get -y upgrade
+# full-upgrade: a kernel security fix bumps the ABI (new linux-image-* package), which plain upgrade holds back.
+in_chroot apt-get -y full-upgrade
 
 echo "[+] Step 2/6: Compiling Booto inside the rootfs..."
 # Built against the rootfs's own libraries: a binary from the build host links sonames Debian 12 may not ship.
@@ -154,8 +155,10 @@ Restart=no
 SYSCONFIG
 
 echo "[+] Step 4/6: Extracting kernel & initramfs for ISO boot..."
-vmlinuz_path=$(ls "${ROOTFS_DIR}/boot"/vmlinuz* | head -n 1)
-initrd_path=$(ls "${ROOTFS_DIR}/boot"/initrd.img* | head -n 1)
+# Newest kernel (the one update-initramfs -u rebuilt above) and the initrd of that same version.
+vmlinuz_path=$(printf '%s\n' "${ROOTFS_DIR}/boot"/vmlinuz-* | sort -V | tail -n 1)
+initrd_path="${ROOTFS_DIR}/boot/initrd.img-${vmlinuz_path##*/vmlinuz-}"
+[ -f "${vmlinuz_path}" ] && [ -f "${initrd_path}" ] || { echo "[-] Error: no kernel/initrd pair in ${ROOTFS_DIR}/boot."; exit 1; }
 cp "${vmlinuz_path}" "${CD_DIR}/live/vmlinuz"
 cp "${initrd_path}" "${CD_DIR}/live/initrd.img"
 # GRUB must boot this medium, never a /live tree planted on the suspect disk: search for a
