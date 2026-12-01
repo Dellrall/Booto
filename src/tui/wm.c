@@ -51,17 +51,20 @@ static void compute_node_layout(wm_node_t *node, int x, int y, int w, int h) {
     /* Siblings overlap by one cell so they share a border; term_draw_box merges it into a junction. */
     if (node->type == NODE_SPLIT) {
         if (node->split_dir == SPLIT_VERTICAL) {
-            int left_w = (int)((float)w * node->split_ratio);
-            if (left_w < 10) left_w = 10;
-            if (left_w > w - 10) left_w = w - 10;
+            /* A pane keeps 10 columns, or half of a narrower parent; never 0 or negative. */
+            int m = w < 20 ? w / 2 : 10, left_w = (int)((float)w * node->split_ratio);
+            if (left_w > w - m) left_w = w - m;
+            if (left_w < m) left_w = m;
+            if (left_w < 1) left_w = 1;
             int right_w = w - left_w + 1;
 
             compute_node_layout(node->left, x, y, left_w, h);
             compute_node_layout(node->right, x + left_w - 1, y, right_w, h);
         } else {
-            int top_h = (int)((float)h * node->split_ratio);
-            if (top_h < 4) top_h = 4;
-            if (top_h > h - 4) top_h = h - 4;
+            int m = h < 8 ? h / 2 : 4, top_h = (int)((float)h * node->split_ratio);
+            if (top_h > h - m) top_h = h - m;
+            if (top_h < m) top_h = m;
+            if (top_h < 1) top_h = 1;
             int bottom_h = h - top_h + 1;
 
             compute_node_layout(node->left, x, y, w, top_h);

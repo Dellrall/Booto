@@ -111,6 +111,25 @@ static void test_wm_close_zoomed(void) {
     TEST_PASS("test_wm_close_zoomed");
 }
 
+static bool leaves_inside(const wm_node_t *n, int x, int y, int w, int h) {
+    if (!n) return true;
+    if (n->type == NODE_SPLIT) return leaves_inside(n->left, x, y, w, h) && leaves_inside(n->right, x, y, w, h);
+    return n->w >= 1 && n->h >= 1 && n->x >= x && n->y >= y && n->x + n->w <= x + w && n->y + n->h <= y + h;
+}
+
+static void test_wm_tiny_screen(void) {
+    TEST_START("test_wm_tiny_screen");
+    wm_tree_t *tree = wm_tree_create_default(120, 50);
+    wm_split_focused(tree, SPLIT_HORIZONTAL, PANE_PERSISTENCE);
+    for (int w = 1; w < 24; w++)
+        for (int h = 1; h < 10; h++) {
+            wm_recalculate_layout(tree, 0, 1, w, h);
+            ASSERT_TRUE(leaves_inside(tree->root, 0, 1, w, h), "Panes stay below the top bar with no negative size");
+        }
+    wm_tree_destroy(tree);
+    TEST_PASS("test_wm_tiny_screen");
+}
+
 static void test_wm_split_limits(void) {
     TEST_START("test_wm_split_limits");
     wm_tree_t *tree = wm_tree_create_default(120, 50);
@@ -271,6 +290,7 @@ int main(void) {
     test_wm_close_zoomed();
     test_wm_zoom_follows_focus();
     test_wm_split_limits();
+    test_wm_tiny_screen();
     test_wm_swap_directions();
     TEST_SUMMARY();
     return 0;
