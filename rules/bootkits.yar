@@ -10,12 +10,18 @@ rule BOOTO_YARA_EMBEDDED_PE
 {
     meta:
         severity = "MEDIUM"
-        description = "Boot image carries a second Windows executable inside it, as droppers and bootkit installers do"
+        description = "EFI or boot application carries a second Windows executable inside it, as droppers and bootkit installers do"
     strings:
         $dos_stub = "This program cannot be run in DOS mode"
     condition:
-        uint16(0) == 0x5A4D and
-        for any i in (1..#dos_stub) : (@dos_stub[i] >= 0x200 and uint16(@dos_stub[i] - 0x4E) == 0x5A4D)
+        // Outer image: a PE whose subsystem is EFI application, boot or runtime driver, or Windows boot application.
+        // Native drivers (.sys) bundle resource images, so they are not checked.
+        uint16(0) == 0x5A4D and uint32(uint32(0x3C)) == 0x00004550 and
+        (uint16(uint32(0x3C) + 0x5C) == 10 or uint16(uint32(0x3C) + 0x5C) == 11 or
+         uint16(uint32(0x3C) + 0x5C) == 12 or uint16(uint32(0x3C) + 0x5C) == 16) and
+        // Inner image: MZ in front of the stub and a PE header where its e_lfanew points.
+        for any i in (1..#dos_stub) : (@dos_stub[i] >= 0x200 and uint16(@dos_stub[i] - 0x4E) == 0x5A4D and
+            uint32(@dos_stub[i] - 0x4E + uint32(@dos_stub[i] - 0x4E + 0x3C)) == 0x00004550)
 }
 
 rule BOOTO_YARA_EFIGUARD
@@ -37,7 +43,7 @@ rule BOOTO_YARA_LKM_ROOTKIT_MODINFO
     strings:
         $info = /(description|author|name)=[^\x00]{0,80}rootkit/ nocase
     condition:
-        uint32(0) == 0x464C457F and $info
+        uint32(0) == 0x464C457F and uint16(16) == 1 and $info
 }
 
 rule BOOTO_YARA_LINUX_ROOTKIT_FAMILY
@@ -50,13 +56,17 @@ rule BOOTO_YARA_LINUX_ROOTKIT_FAMILY
         $reptile1 = "reptile_cmd" fullword
         $reptile2 = "reptile_shell" fullword
         $kovid = "kovid" fullword nocase
+        $vermagic = "vermagic="
         $azazel = "azazel" fullword nocase
         $jynx = "jynx" fullword nocase
         $beurk = "beurk" fullword nocase
         $bdvl = "bdvl" fullword nocase
         $vlany = "vlany" fullword nocase
     condition:
-        uint32(0) == 0x464C457F and any of them
+        // "kovid" alone is also a person's name (kitty's author), so it counts only in a kernel module.
+        uint32(0) == 0x464C457F and
+        (any of ($diamorphine, $reptile*, $azazel, $jynx, $beurk, $bdvl, $vlany) or
+         ($kovid and uint16(16) == 1 and $vermagic))
 }
 
 rule BOOTO_YARA_LKM_SYSCALL_HOOK
