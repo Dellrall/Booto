@@ -35,8 +35,12 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-# Clean previous build artifacts
-rm -rf "${WORK_DIR}"
+# Clean previous build artifacts. A killed earlier run can leave the host's /proc, /sys or /dev bound under the
+# rootfs, and rm -rf would recurse into them: unmount those first and never cross a filesystem boundary.
+findmnt -rn -o TARGET | awk -v p="${WORK_DIR}/" 'index($0, p) == 1' | sort -r | while read -r mnt; do
+    umount "${mnt}" || { echo "[-] Error: cannot unmount stale ${mnt}; aborting."; exit 1; }
+done
+rm -rf --one-file-system "${WORK_DIR}"
 mkdir -p "${WORK_DIR}" "${CD_DIR}/live" "${CD_DIR}/boot/grub" "${OUTPUT_DIR}"
 
 echo "[+] Step 1/6: Bootstrapping Debian 12 (Bookworm) minimal rootfs..."
@@ -52,8 +56,8 @@ deb ${DEBIAN_MIRROR} ${DEBIAN_VERSION} main
 deb ${DEBIAN_MIRROR} ${DEBIAN_VERSION}-updates main
 deb http://security.debian.org/debian-security ${DEBIAN_VERSION}-security main
 EOF_APT
-for fs in proc sys dev; do mount --bind "/${fs}" "${ROOTFS_DIR}/${fs}"; done
 trap 'for fs in dev sys proc; do umount -l "${ROOTFS_DIR}/${fs}" 2>/dev/null || true; done' EXIT
+for fs in proc sys dev; do mount --bind "/${fs}" "${ROOTFS_DIR}/${fs}"; done
 in_chroot() { chroot "${ROOTFS_DIR}" env DEBIAN_FRONTEND=noninteractive "$@"; }
 in_chroot apt-get update
 in_chroot apt-get -y upgrade
