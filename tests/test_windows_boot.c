@@ -522,6 +522,27 @@ static void test_ransomware(void) {
     ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
     ASSERT_TRUE(has_rule(r, "WIN_RANSOM_NOTE", "RESTORE_FILES"), "Note ending in .onion flagged");
     ASSERT_TRUE(!has_rule(r, "WIN_RANSOM_NOTE", "recover_notes"), "Note without .onion not flagged");
+    mk("Users/bob");
+    mk("Users/bob/Pictures");
+    static const struct { const char *inner, *ext; bool bad; } sets[] = {
+        { "jpg", "xmp", false }, { "jpg", "json", false }, { "mp4", "srt", false }, { "pdf", "p7s", false },
+        { "png", "import", false }, { "pdf", "zst", false }, { "docx", "locked", true }, { "pdf", "enc", true },
+    };
+    for (size_t k = 0; k < sizeof(sets) / sizeof(sets[0]); k++)
+        for (int i = 0; i < 10; i++) {
+            snprintf(rel, sizeof(rel), "Users/bob/Pictures/file%d.%s.%s", i, sets[k].inner, sets[k].ext);
+            put(rel, (const uint8_t *)"x", 1);
+        }
+    memset(r, 0, sizeof(*r));
+    ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
+    for (size_t k = 0; k < sizeof(sets) / sizeof(sets[0]); k++) {
+        char want[32];
+        snprintf(want, sizeof(want), ".%s, as", sets[k].ext);
+        ASSERT_TRUE(has_rule(r, "WIN_RANSOM_ENCRYPTED", want) == sets[k].bad, sets[k].ext);
+    }
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s/Users/bob'", g_root);
+    ASSERT_TRUE(system(cmd) == 0, "Users/bob removed");
     free(r);
     TEST_PASS("test_ransomware");
 }
