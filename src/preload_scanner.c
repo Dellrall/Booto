@@ -229,8 +229,6 @@ static booto_error_t scan_environment(const char *rootfs, preload_scan_result_t 
     }
 
     result->files_scanned++;
-    static const char key[] = "LD_PRELOAD=";
-    const size_t key_len = sizeof(key) - 1;
     size_t pos = 0;
     while (pos < len) {
         const char *nl = memchr(buf + pos, '\n', len - pos);
@@ -241,11 +239,15 @@ static booto_error_t scan_environment(const char *rootfs, preload_scan_result_t 
             p += 7;
             while (p < eol && isspace((unsigned char)buf[p])) p++;
         }
-        if (eol - p >= key_len && strncmp(buf + p, key, key_len) == 0) {
-            report_preload_tokens(rootfs, env_path, buf + p + key_len, eol - p - key_len,
-                                  "Persistent LD_PRELOAD Environment Hook", "PRELOAD_ENV_HOOK",
-                                  "LD_PRELOAD shared object injected into every login session via /etc/environment",
-                                  false, result);
+        // LD_AUDIT loads its libraries into every process just as LD_PRELOAD does.
+        static const char *const keys[] = { "LD_PRELOAD=", "LD_AUDIT=" };
+        for (size_t k = 0; k < 2; k++) {
+            size_t key_len = strlen(keys[k]);
+            if (eol - p >= key_len && strncmp(buf + p, keys[k], key_len) == 0)
+                report_preload_tokens(rootfs, env_path, buf + p + key_len, eol - p - key_len,
+                                      "Persistent LD_PRELOAD Environment Hook", "PRELOAD_ENV_HOOK",
+                                      "LD_PRELOAD or LD_AUDIT library injected into every login session via /etc/environment",
+                                      false, result);
         }
         pos = eol + 1;
     }
@@ -508,9 +510,27 @@ static bool check_command(const char *rootfs, const char *file, const char *cmd,
     return hit || tool[0] || runs_hidden_code(cmd);
 }
 
-// ExecStart=/ExecStartPre=/... run as the unit's user (root by default) at boot or on activation.
+// ExecStart=/ExecStartPre=/... run as the unit's user (root by default) at boot or on activation; Environment=
+// LD_PRELOAD or LD_AUDIT loads a library into the service. A known allocator in a library folder (jemalloc for a
+// database) is MEDIUM, as in ld.so.preload.
 static void systemd_line(const char *rootfs, const char *file, const char *line, preload_scan_result_t *result) {
     const char *eq = strchr(line, '=');
+    if (eq && strcspn(line, " \t=") == 11 && strncmp(line, "Environment", 11) == 0) {  // "Environment = ..." too
+        static const char *const keys[] = { "LD_PRELOAD=", "LD_AUDIT=" };
+        for (size_t k = 0; k < 2; k++)
+            for (const char *p = strstr(eq, keys[k]); p; p = strstr(p + 1, keys[k])) {
+                if (!strchr("= \t\"'", p[-1])) continue;  // OLD_LD_PRELOAD=
+                const char *v = p + strlen(keys[k]);
+                // "LD_PRELOAD=/a.so /b.so" in quotes is one assignment: its value runs to the closing quote.
+                char quote[2] = { p[-1] == '"' || p[-1] == '\'' ? p[-1] : '\0', '\0' };
+                if (!quote[0] && (*v == '"' || *v == '\'')) quote[0] = *v++;  // LD_AUDIT="/x.so"
+                size_t vlen = strcspn(v, quote[0] ? quote : " \t\"'");
+                report_preload_tokens(rootfs, file, v, vlen, "systemd Unit Preload Hook",
+                                      "PERSIST_SYSTEMD_PRELOAD", "systemd unit loads a library into its service through "
+                                      "LD_PRELOAD or LD_AUDIT", true, result);
+            }
+        return;
+    }
     if (strncmp(line, "Exec", 4) != 0 || !eq) return;
     const char *cmd = eq + 1;
     cmd += strspn(cmd, " \t-@+!:");  // systemd exec prefixes: ignore failure, argv0, full privileges, ...
@@ -546,13 +566,14 @@ static void cron_line(const char *rootfs, const char *file, const char *line, pr
                   "cron job or boot script runs a temp/hidden-path program or fetched code", result);
 }
 
-// LD_PRELOAD=<non-empty> before any comment; "unset LD_PRELOAD" and LD_PRELOAD="" clear it, they hook nothing.
-static bool sets_ld_preload(const char *line) {
-    for (const char *p = strstr(line, "LD_PRELOAD="); p; p = strstr(p + 1, "LD_PRELOAD=")) {
+// <key><non-empty> (key "LD_PRELOAD=" or "LD_AUDIT=") before any comment; "unset LD_PRELOAD" and LD_PRELOAD=""
+// clear it, they hook nothing.
+static bool sets_ld_var(const char *line, const char *key) {
+    for (const char *p = strstr(line, key); p; p = strstr(p + 1, key)) {
         for (const char *c = line; c < p; c++)
             if (*c == '#' && (c == line || isspace((unsigned char)c[-1]))) return false;
         if (p > line && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) continue;
-        const char *v = p + 11;
+        const char *v = p + strlen(key);
         if ((v[0] == '"' || v[0] == '\'') && v[1] == v[0]) v += 2;
         if (*v && !isspace((unsigned char)*v) && !strchr(";&|)", *v)) return true;
     }
@@ -571,10 +592,11 @@ static void profile_line(const char *rootfs, const char *file, const char *line,
     /* Temp dirs only: profiles source dotfiles (~/.cargo/env) all the time. */
     bool temp = strncmp(program, "/tmp/", 5) == 0 || strncmp(program, "/var/tmp/", 9) == 0 ||
                 strncmp(program, "/dev/shm/", 9) == 0;
-    if (!temp && !runs_hidden_code(line) && !sets_ld_preload(line)) return;
+    if (!temp && !runs_hidden_code(line) && !sets_ld_var(line, "LD_PRELOAD=") && !sets_ld_var(line, "LD_AUDIT="))
+        return;
     first_abs_path(p, program, sizeof(program));
     report_program(rootfs, file, program, "Shell Login Hook", "PERSIST_SHELL_PROFILE",
-                   "shell profile runs a temp-path program, fetched code or sets LD_PRELOAD on every login",
+                   "shell profile runs a temp-path program, fetched code or sets LD_PRELOAD/LD_AUDIT on every login",
                    SEVERITY_CRITICAL, result);
 }
 
@@ -848,8 +870,8 @@ static void scan_homes(const char *rootfs, preload_scan_result_t *result) {
         if (!is_dir) continue;
         char rel[300];
         snprintf(rel, sizeof(rel), "/home/%.255s", entry->d_name);
-        scan_conf_dir(rootfs, rel, "bashrc", profile_line, result);
-        scan_conf_dir(rootfs, rel, "profile", profile_line, result);
+        scan_conf_dir_join(rootfs, rel, "bashrc", profile_line, JOIN_DELETE, result);
+        scan_conf_dir_join(rootfs, rel, "profile", profile_line, JOIN_DELETE, result);
         snprintf(rel, sizeof(rel), "/home/%.255s/.ssh", entry->d_name);
         scan_conf_dir(rootfs, rel, "authorized_keys", ssh_key_line, result);
         snprintf(rel, sizeof(rel), "/home/%.255s", entry->d_name);
@@ -1019,11 +1041,102 @@ static booto_error_t scan_yara_dirs(const char *rootfs, preload_scan_result_t *r
                                         /* PAM modules: a backdoored pam_unix.so is a compiled .so, not a config line */
                                         "/lib/security", "/lib64/security", "/usr/lib/security", "/usr/lib64/security",
                                         "/lib/x86_64-linux-gnu/security", "/usr/lib/x86_64-linux-gnu/security",
-                                        "/lib/aarch64-linux-gnu/security", "/usr/lib/aarch64-linux-gnu/security" };
+                                        "/lib/aarch64-linux-gnu/security", "/usr/lib/aarch64-linux-gnu/security",
+                                        "/etc/systemd/system-generators", "/usr/local/lib/systemd/system-generators",
+                                        "/usr/lib/systemd/system-generators", "/lib/systemd/system-generators" };
     _Static_assert(sizeof(dirs) / sizeof(dirs[0]) <= YARA_SWEEP_DIRS, "dir_set_t holds every swept folder");
     dir_set_t seen = { .n = 0 };
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) yara_dir(rootfs, dirs[i], &seen, result);
     return BOOTO_OK;
+}
+
+// Generators run as root early at boot and on every daemon-reload, before any unit. Admin folders only: vendor
+// generators come with packages and get the YARA sweep. A masked (-> /dev/null) or empty generator is off.
+static void scan_generators(const char *rootfs, const char *rel_dir, preload_scan_result_t *result) {
+    char real_dir[PATH_MAX];
+    if (disk_resolve_in_root(rootfs, rel_dir, S_IFDIR, real_dir, sizeof(real_dir)) != BOOTO_OK) return;
+    DIR *dir = opendir(real_dir);
+    if (!dir) return;
+    struct dirent *e;
+    while ((e = readdir(dir)) != NULL) {
+        if (e->d_name[0] == '.' && (!e->d_name[1] || strcmp(e->d_name, "..") == 0)) continue;
+        char rel[700], shown[1200], real[PATH_MAX];
+        struct stat st;
+        snprintf(rel, sizeof(rel), "%.400s/%.255s", rel_dir, e->d_name);
+        snprintf(shown, sizeof(shown), "%.400s%s", rootfs, rel);
+        // A link to a temp or hidden path dangles on an offline disk, so resolving it would skip it silently.
+        char link[PATH_MAX], target[PATH_MAX];
+        snprintf(link, sizeof(link), "%.3800s/%.255s", real_dir, e->d_name);
+        ssize_t n = readlink(link, target, sizeof(target) - 1);
+        if (n > 0 && (target[n] = '\0', is_suspicious_path(target))) {
+            report_program(rootfs, shown, target, "systemd Generator Hook", "PERSIST_SYSTEMD_GENERATOR",
+                           "systemd generator links to a temp/hidden-path program", SEVERITY_CRITICAL, result);
+            continue;
+        }
+        bool found = disk_resolve_in_root(rootfs, rel, S_IFREG, real, sizeof(real)) == BOOTO_OK && stat(real, &st) == 0;
+        if (!found && n > 0 && strcmp(target, "/dev/null") != 0)
+            report_program(rootfs, shown, target, "systemd Generator Hook", "PERSIST_SYSTEMD_GENERATOR",
+                           "systemd generator links to a program missing from the target disk", SEVERITY_MEDIUM, result);
+        if (!found || st.st_size == 0) continue;
+        FILE *fp = fopen(real, "rb");
+        unsigned char magic[4] = {0};
+        bool elf = fp && fread(magic, 1, 4, fp) == 4 && memcmp(magic, "\x7f" "ELF", 4) == 0;
+        if (fp) fclose(fp);
+        int before = result->threats_detected;
+        if (!elf) {  // a script: its commands are checked like a cron script's, '\' continuations joined
+            char *buf = NULL, *cur, *line;
+            size_t len = 0;
+            booto_error_t err = read_config_file(rootfs, rel, &buf, &len);
+            if (err != BOOTO_OK) {
+                LOG_ERROR("Cannot read '%s' (err: %d); generator not audited", shown, err);
+                result->files_unreadable++;
+                continue;
+            }
+            for (cur = buf; (line = next_line(&cur, buf + len, JOIN_DELETE));)
+                check_command(rootfs, shown, line, "systemd Generator Hook", "PERSIST_SYSTEMD_GENERATOR",
+                              "systemd generator runs a temp/hidden-path program or fetched code at boot", result);
+            free(buf);
+        }
+        result->files_scanned++;
+        if (result->threats_detected == before)
+            report_program(rootfs, shown, rel, "systemd Generator Hook", "PERSIST_SYSTEMD_GENERATOR",
+                           "admin-installed systemd generator runs as root at every boot and daemon-reload",
+                           SEVERITY_MEDIUM, result);
+    }
+    closedir(dir);
+}
+
+// <unit_dir>/<name>.service.d/*.conf drop-ins add or replace Exec and Environment lines of the unit they extend.
+static void scan_dropins(const char *rootfs, const char *unit_dir, preload_scan_result_t *result) {
+    char real_dir[PATH_MAX];
+    char lib[512];
+    struct stat st;
+    snprintf(lib, sizeof(lib), "%.400s/lib", rootfs);
+    if (strncmp(unit_dir, "/lib/", 5) == 0 && lstat(lib, &st) == 0 && S_ISLNK(st.st_mode)) return;  // merged /usr
+    if (disk_resolve_in_root(rootfs, unit_dir, S_IFDIR, real_dir, sizeof(real_dir)) != BOOTO_OK) return;
+    DIR *dir = opendir(real_dir);
+    if (!dir) return;
+    struct dirent *e;
+    while ((e = readdir(dir)) != NULL) {
+        size_t n = strlen(e->d_name);
+        if (n < 9 || strcmp(e->d_name + n - 9, "service.d") != 0) continue;
+        char rel[700];
+        snprintf(rel, sizeof(rel), "%.400s/%.255s", unit_dir, e->d_name);
+        scan_conf_dir_join(rootfs, rel, ".conf", systemd_line, JOIN_SPACE, result);
+    }
+    closedir(dir);
+}
+
+void preload_scan_conf_buffer(preload_conf_kind_t kind, const char *rootfs, const char *file, char *buf, size_t len,
+                              preload_scan_result_t *result) {
+    static const line_job_t jobs[] = {
+        [PRELOAD_CONF_SYSTEMD] = { systemd_line, JOIN_SPACE }, [PRELOAD_CONF_SSHD] = { sshd_line, JOIN_NONE },
+        [PRELOAD_CONF_SHELL] = { profile_line, JOIN_DELETE },  [PRELOAD_CONF_CRON] = { cron_line, JOIN_NONE },
+        [PRELOAD_CONF_SSH_KEYS] = { ssh_key_line, JOIN_NONE },
+    };
+    if (kind == PRELOAD_CONF_PAM) pam_file(rootfs, file, buf, len, NULL, result);
+    else if ((size_t)kind < sizeof(jobs) / sizeof(jobs[0]) && jobs[kind].fn)
+        feed_lines(rootfs, file, buf, len, &jobs[kind], result);
 }
 
 booto_error_t preload_scan_rootfs(const char *target_rootfs, preload_scan_result_t *result) {
@@ -1043,19 +1156,27 @@ booto_error_t preload_scan_rootfs(const char *target_rootfs, preload_scan_result
     scan_conf_dir(target_rootfs, "/usr/lib/udev/rules.d", ".rules", udev_vendor_line, result);
     scan_conf_dir(target_rootfs, "/lib/udev/rules.d", ".rules", udev_vendor_line, result);
     static const char *const unit_dirs[] = { "/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system" };
-    for (size_t i = 0; i < sizeof(unit_dirs) / sizeof(unit_dirs[0]); i++)
-        scan_conf_dir(target_rootfs, unit_dirs[i], ".service", systemd_line, result);
-    static const char *const cron_dirs[] = { "/etc/cron.d", "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly",
-                                             "/etc/cron.monthly", "/var/spool/cron", "/var/spool/cron/crontabs" };
+    for (size_t i = 0; i < sizeof(unit_dirs) / sizeof(unit_dirs[0]); i++) {
+        scan_conf_dir_join(target_rootfs, unit_dirs[i], ".service", systemd_line, JOIN_SPACE, result);
+        scan_dropins(target_rootfs, unit_dirs[i], result);
+    }
+    scan_generators(target_rootfs, "/etc/systemd/system-generators", result);
+    scan_generators(target_rootfs, "/usr/local/lib/systemd/system-generators", result);
+    /* Crontab lines have no '\' continuation; cron.daily scripts and rc.local are shell, whose '\' does join. */
+    static const char *const cron_dirs[] = { "/etc/cron.d", "/var/spool/cron", "/var/spool/cron/crontabs" };
     for (size_t i = 0; i < sizeof(cron_dirs) / sizeof(cron_dirs[0]); i++)
         scan_conf_dir(target_rootfs, cron_dirs[i], "", cron_line, result);
+    static const char *const cron_script_dirs[] = { "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly",
+                                                    "/etc/cron.monthly" };
+    for (size_t i = 0; i < sizeof(cron_script_dirs) / sizeof(cron_script_dirs[0]); i++)
+        scan_conf_dir_join(target_rootfs, cron_script_dirs[i], "", cron_line, JOIN_DELETE, result);
     scan_conf_dir(target_rootfs, "/etc", "crontab", cron_line, result);   /* crontab and anacrontab */
-    scan_conf_dir(target_rootfs, "/etc", "rc.local", cron_line, result);
-    scan_conf_dir(target_rootfs, "/etc/profile.d", ".sh", profile_line, result);
-    scan_conf_dir(target_rootfs, "/etc", "bashrc", profile_line, result);  /* bash.bashrc, bashrc */
-    scan_conf_dir(target_rootfs, "/etc", "profile", profile_line, result);
-    scan_conf_dir(target_rootfs, "/root", "bashrc", profile_line, result);
-    scan_conf_dir(target_rootfs, "/root", "profile", profile_line, result);
+    scan_conf_dir_join(target_rootfs, "/etc", "rc.local", cron_line, JOIN_DELETE, result);
+    scan_conf_dir_join(target_rootfs, "/etc/profile.d", ".sh", profile_line, JOIN_DELETE, result);
+    scan_conf_dir_join(target_rootfs, "/etc", "bashrc", profile_line, JOIN_DELETE, result);  /* bash.bashrc, bashrc */
+    scan_conf_dir_join(target_rootfs, "/etc", "profile", profile_line, JOIN_DELETE, result);
+    scan_conf_dir_join(target_rootfs, "/root", "bashrc", profile_line, JOIN_DELETE, result);
+    scan_conf_dir_join(target_rootfs, "/root", "profile", profile_line, JOIN_DELETE, result);
     scan_conf_dir(target_rootfs, "/root/.ssh", "authorized_keys", ssh_key_line, result);
     scan_homes(target_rootfs, result);
     scan_conf_dir(target_rootfs, "/etc/ssh", "sshd_config", sshd_line, result);

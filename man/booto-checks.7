@@ -265,7 +265,8 @@ every ELF file inside the initramfs, and every ELF file directly in the
 target's program, library and temp folders (/bin, /sbin, /usr/bin, /usr/sbin,
 /usr/local, /lib, /lib64, /usr/lib, /usr/lib64, /etc, /tmp, /var/tmp, /dev/shm,
 /root, and the PAM module folders /lib*/security, /usr/lib*/security and their
-x86_64 and aarch64 multiarch twins; symlinks are not followed, a folder reached by
+x86_64 and aarch64 multiarch twins, and the systemd generator folders under
+/etc, /usr/local/lib, /usr/lib and /lib; symlinks are not followed, a folder reached by
 two paths is swept once, files over 64 MiB are skipped) is matched against
 .IR rules/bootkits.yar ,
 which must carry a valid Ed25519
@@ -440,6 +441,8 @@ that exists, is not in a temporary or hidden folder, and matches no YARA rule.
 .I /etc/environment
 sets
 .B LD_PRELOAD
+or
+.B LD_AUDIT
 for every login.
 .TP
 .B PRELOAD_SUSPICIOUS_CONF_PATH
@@ -448,8 +451,12 @@ An
 entry adds a library directory in a temporary or hidden path.
 .TP
 .B PERSIST_SYSTEMD_EXEC
-A systemd unit runs a program from a temporary or hidden path, or code it
-fetched. Only programs are checked (the executable after the
+A systemd unit, or a
+.I *.service.d/*.conf
+drop-in beside it, runs a program from a temporary or hidden path, or code it
+fetched. A trailing
+.B \e
+joins the next line, as systemd does. Only programs are checked (the executable after the
 .BR - @+!:
 prefixes, later commands, and the
 .B sh -c
@@ -475,12 +482,20 @@ with nothing hidden below it is MEDIUM; other hidden paths stay CRITICAL.
 A shell profile starts by running a temporary-path program, fetched code, or
 sets
 .B LD_PRELOAD
+or
+.B LD_AUDIT
 to a non-empty value.
 .BR "unset LD_PRELOAD" ,
 .BR LD_PRELOAD=\(dq\(dq ,
+the same for
+.BR LD_AUDIT ,
 comments and
 .B "a || sh"
-(no pipe) are not reported.
+(no pipe) are not reported. A trailing
+.B \e
+joins the next line in profiles, cron scripts and
+.IR rc.local ,
+as the shell does; crontab lines are never joined.
 .TP
 .B PERSIST_SSH_FORCED_COMMAND
 An
@@ -567,6 +582,33 @@ a temporary or hidden program or fetched code is CRITICAL, any other command
 MEDIUM;
 .B internal-sftp
 is not reported.
+.TP
+.B PERSIST_SYSTEMD_PRELOAD
+A systemd unit or drop-in sets
+.B LD_PRELOAD
+or
+.B LD_AUDIT
+in
+.BR Environment= ,
+loading a library into its service. Graded like
+.BR PRELOAD_ACTIVE_HOOK :
+a known allocator or helper library (jemalloc for a database) that exists in a
+library folder and matches no YARA rule is MEDIUM, anything else CRITICAL.
+.TP
+.B PERSIST_SYSTEMD_GENERATOR
+A file in
+.I /etc/systemd/system-generators
+or
+.I /usr/local/lib/systemd/system-generators
+runs as root at every boot and daemon-reload. A script line that runs a
+temporary or hidden program or fetched code, or a generator linked to a
+temporary or hidden path, is CRITICAL; any other generator,
+script or compiled, is MEDIUM. A masked (linked to
+.IR /dev/null )
+or empty generator is not reported; one linked to a program missing from the
+disk is MEDIUM. Compiled generators in these and the vendor
+.I /usr/lib/systemd/system-generators
+folder also go through the YARA sweep.
 .TP
 .B PERSIST_MODPROBE_INSTALL
 A modprobe

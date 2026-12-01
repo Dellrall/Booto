@@ -35,9 +35,10 @@ typedef struct {
 
 /**
  * @brief Audit every library listed in <root>/etc/ld.so.preload (whitespace/':' separated, '#' comments),
- *        LD_PRELOAD in <root>/etc/environment, suspicious ld.so.conf.d search paths, modprobe.d
- *        install hooks (PERSIST_MODPROBE_INSTALL), udev RUN hooks (PERSIST_UDEV_RUN), systemd Exec lines
- *        (PERSIST_SYSTEMD_EXEC), cron jobs and rc.local (PERSIST_CRON), shell profiles (PERSIST_SHELL_PROFILE)
+ *        LD_PRELOAD and LD_AUDIT in <root>/etc/environment, suspicious ld.so.conf.d search paths, modprobe.d
+ *        install hooks (PERSIST_MODPROBE_INSTALL), udev RUN hooks (PERSIST_UDEV_RUN), systemd Exec lines of units and
+ *        *.service.d drop-ins (PERSIST_SYSTEMD_EXEC), their LD_PRELOAD/LD_AUDIT (PERSIST_SYSTEMD_PRELOAD), admin systemd
+ *        generators (PERSIST_SYSTEMD_GENERATOR), cron jobs and rc.local (PERSIST_CRON), shell profiles (PERSIST_SHELL_PROFILE)
  *        authorized_keys forced commands (PERSIST_SSH_FORCED_COMMAND), PAM stacks (PERSIST_PAM_PERMIT, PERSIST_PAM_EXEC,
  *        PERSIST_PAM_MODULE_PATH), sshd_config (PERSIST_SSHD_EMPTY_PASSWORDS,
  *        PERSIST_SSHD_AUTHKEYS_COMMAND, PERSIST_SSHD_FORCE_COMMAND) that run temp/hidden-path programs
@@ -55,6 +56,23 @@ typedef struct {
  *         BOOTO_ERR_CORRUPT_DATA if it exceeds 1 MiB or the IOC or YARA rules fail their seal, other negative codes on failure.
  */
 booto_error_t preload_scan_rootfs(const char *target_rootfs, preload_scan_result_t *result);
+
+typedef enum {
+    PRELOAD_CONF_SYSTEMD,  /* unit or drop-in */
+    PRELOAD_CONF_PAM,      /* /etc/pam.d/<service> */
+    PRELOAD_CONF_SSHD,     /* sshd_config */
+    PRELOAD_CONF_SHELL,    /* profile, bashrc */
+    PRELOAD_CONF_CRON,     /* crontab */
+    PRELOAD_CONF_SSH_KEYS  /* authorized_keys */
+} preload_conf_kind_t;
+
+/**
+ * @brief Audit one in-memory config file as preload_scan_rootfs would, for the fuzzer.
+ * @param buf File bytes; buf[0..len] must be writable (lines are cut in place, a NUL lands at buf[len]).
+ * @param file Path reported in findings; its last component names the PAM service.
+ */
+void preload_scan_conf_buffer(preload_conf_kind_t kind, const char *rootfs, const char *file, char *buf, size_t len,
+                              preload_scan_result_t *result);
 
 #ifdef __cplusplus
 }
