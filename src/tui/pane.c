@@ -811,6 +811,11 @@ bool pane_handle_input(wm_node_t *node, const input_event_t *event, tui_app_stat
             if (app->drive_cursor < app->drive_count - 1) app->drive_cursor++;
             return true;
         }
+        bool pick = event->type == KEY_ENTER || (event->type == KEY_CHAR && event->ch == ' ');
+        if (pick && app->drive_count == 0) {
+            snprintf(app->status_msg, sizeof(app->status_msg), "No drives found.");
+            return true;
+        }
         drive_item_t *sel = app->drive_count > 0 ? &app->drives[app->drive_cursor] : NULL;
         if (sel && sel->is_boot_media && (event->type == KEY_ENTER || (event->type == KEY_CHAR && event->ch == ' '))) {
             snprintf(app->status_msg, sizeof(app->status_msg), "%.120s is the drive Booto runs from, not evidence. Pick another drive.",
@@ -836,7 +841,14 @@ bool pane_handle_input(wm_node_t *node, const input_event_t *event, tui_app_stat
             return true;
         }
         if (event->type == KEY_ENTER) {
-            if (strcmp(app->drives[app->drive_cursor].fs_type, "crypto_LUKS") == 0) {
+            if (pane_drive_is_locked(sel)) {
+                /* Same path as F3: one mapper device, so a second unlock is refused. */
+                if (app->luks_unlocked) {
+                    snprintf(app->status_msg, sizeof(app->status_msg),
+                             "A volume is already unlocked at /dev/mapper/booto_target_luks.");
+                    return true;
+                }
+                app->luks_bitlocker = strcmp(sel->fs_type, "BitLocker") == 0;
                 snprintf(app->luks_target_dev, sizeof(app->luks_target_dev), "%s", app->drives[app->drive_cursor].name);
                 app->luks_passphrase_len = 0;
                 app->luks_passphrase_input[0] = '\0';
@@ -846,7 +858,15 @@ bool pane_handle_input(wm_node_t *node, const input_event_t *event, tui_app_stat
                 return true;
             }
 
-            if (!app->drives[app->drive_cursor].is_ro_mounted) {
+            if (!sel->is_ro_mounted) {
+                for (int i = 0; i < app->drive_count; i++) {
+                    if (app->drives[i].is_ro_mounted) {
+                        snprintf(app->status_msg, sizeof(app->status_msg),
+                                 "%.120s is already open at " DEFAULT_RO_MOUNT_POINT ". Press Enter on it to close it first.",
+                                 app->drives[i].name);
+                        return true;
+                    }
+                }
                 booto_error_t err = disk_mount_ro(app->drives[app->drive_cursor].name,
                                                    DEFAULT_RO_MOUNT_POINT,
                                                    app->drives[app->drive_cursor].fs_type);
