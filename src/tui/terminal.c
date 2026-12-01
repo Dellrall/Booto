@@ -279,6 +279,10 @@ void term_add_click_zone(int x0, int x1, int y, key_type_t type, int ch) {
     if (g_zone_count < MAX_CLICK_ZONES && x0 < x1) g_zones[g_zone_count++] = (click_zone_t){x0, x1, y, type, ch};
 }
 
+void term_clear_click_zones(void) {
+    g_zone_count = 0;
+}
+
 /* Topmost zone holding (x, y), -1 if none; later zones (modals) cover earlier ones. */
 static int zone_at(int x, int y) {
     for (int i = g_zone_count - 1; i >= 0; i--)

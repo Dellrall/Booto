@@ -156,6 +156,9 @@ void term_clear(void);
 /** Makes a left click on row y, columns [x0, x1), act as a key press of type (ch for KEY_CHAR). Later zones win. */
 void term_add_click_zone(int x0, int x1, int y, key_type_t type, int ch);
 
+/** Drops every click zone added so far this frame: a modal drawn next must not leave the bars clickable behind it. */
+void term_clear_click_zones(void);
+
 /** Rewrites a left click that lands in a click zone into that zone's key event; returns true if it did. */
 bool term_apply_click_zone(input_event_t *event);
 
