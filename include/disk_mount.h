@@ -100,8 +100,24 @@ booto_error_t disk_luks_open_ro(const char *dev_path, const char *mapper_name, c
 booto_error_t disk_luks_close(const char *mapper_name);
 
 /**
+ * @brief Set a block device read-only at the kernel level (`ioctl(BLKROSET)`), opened O_RDONLY.
+ * @return BOOTO_OK, BOOTO_ERR_INVALID_ARG for NULL, BOOTO_ERR_IO if it cannot be opened or is not a block device.
+ */
+booto_error_t disk_set_block_ro(const char *dev);
+
+/**
+ * @brief Parse whitespace-separated device paths from an LVM report (`vgs -o pv_name`, `lvs -o lv_path`)
+ *        into paths, writing at most max. Modifies out in place.
+ * @return Number of paths in out (may exceed max), or -1 if any entry is not a /dev path
+ *         (e.g. a missing PV's "[unknown]"), is 128 bytes or longer, or contains "/../".
+ */
+int disk_lvm_parse_paths(char *out, char paths[][128], int max);
+
+/**
  * @brief Activate the LVM volume group on pv_dev (e.g. an unlocked LUKS mapper) with every
- *        logical volume read-only, and list their device paths.
+ *        logical volume read-only, and list their device paths. Every PV of the group is first
+ *        locked with BLKROSET; activation is refused if any cannot be locked. Each LV is locked
+ *        with BLKROSET too, and one that cannot be is left out of lv_paths.
  * @return Number of paths written to lv_paths (at most max), or -1 on error.
  */
 int disk_lvm_activate_ro(const char *pv_dev, char lv_paths[][128], int max);

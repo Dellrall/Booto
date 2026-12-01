@@ -81,6 +81,8 @@ static void test_nonroot_denied(void) {
     ASSERT_INT_EQ(disk_unmount("/tmp/booto_never_created"), BOOTO_ERR_PERMISSION_DENIED, "Non-root unmount must be denied");
     ASSERT_INT_EQ(disk_luks_open_ro("/dev/nvme0n1p3", "booto_mock_luks", "pw"), BOOTO_ERR_PERMISSION_DENIED,
                   "Non-root LUKS open must be denied");
+    char lvs[2][128];
+    ASSERT_INT_EQ(disk_lvm_activate_ro("/dev/mapper/booto_mock_luks", lvs, 2), -1, "Non-root LVM activation must be denied");
     TEST_PASS("test_nonroot_denied");
 }
 
@@ -444,6 +446,47 @@ static void test_resolve_in_root(void) {
     TEST_PASS("test_resolve_in_root");
 }
 
+static void test_set_block_ro_refuses_non_block(void) {
+    TEST_START("test_set_block_ro_refuses_non_block");
+    ASSERT_INT_EQ(disk_set_block_ro(NULL), BOOTO_ERR_INVALID_ARG, "NULL rejected");
+    ASSERT_INT_EQ(disk_set_block_ro("/nonexistent/booto-pv"), BOOTO_ERR_IO, "Missing device fails");
+    char tmp[] = "/tmp/booto_blkro_XXXXXX";
+    int fd = mkstemp(tmp);
+    ASSERT_TRUE(fd >= 0, "Temp file created");
+    close(fd);
+    /* BLKROSET on a regular file fails (ENOTTY), so a PV that is not a block device is never trusted. */
+    ASSERT_INT_EQ(disk_set_block_ro(tmp), BOOTO_ERR_IO, "Regular file is not lockable");
+    unlink(tmp);
+    TEST_PASS("test_set_block_ro_refuses_non_block");
+}
+
+static void test_lvm_parse_paths(void) {
+    TEST_START("test_lvm_parse_paths");
+    char paths[2][128];
+    char ok[] = "  /dev/sda2\n  /dev/mapper/luks-1\n";
+    ASSERT_INT_EQ(disk_lvm_parse_paths(ok, paths, 2), 2, "Two PVs parsed");
+    ASSERT_STR_EQ(paths[0], "/dev/sda2", "First PV");
+    ASSERT_STR_EQ(paths[1], "/dev/mapper/luks-1", "Second PV");
+    char empty[] = "  \n";
+    ASSERT_INT_EQ(disk_lvm_parse_paths(empty, paths, 2), 0, "Empty report");
+    char over[] = "/dev/a /dev/b /dev/c";
+    ASSERT_INT_EQ(disk_lvm_parse_paths(over, paths, 2), 3, "Count past max reported");
+    ASSERT_STR_EQ(paths[1], "/dev/b", "Only max written");
+    char missing[] = "  /dev/sda2\n  [unknown]\n";
+    ASSERT_INT_EQ(disk_lvm_parse_paths(missing, paths, 2), -1, "Missing PV refused");
+    char rel[] = "sda2";
+    ASSERT_INT_EQ(disk_lvm_parse_paths(rel, paths, 2), -1, "Non-/dev path refused");
+    char up[] = "/dev/../etc/passwd";
+    ASSERT_INT_EQ(disk_lvm_parse_paths(up, paths, 2), -1, "Path escaping /dev refused");
+    char lng[200];
+    memcpy(lng, "/dev/", 5);
+    memset(lng + 5, 'a', sizeof(lng) - 6);
+    lng[sizeof(lng) - 1] = '\0';
+    ASSERT_INT_EQ(disk_lvm_parse_paths(lng, paths, 2), -1, "Overlong path refused");
+    ASSERT_INT_EQ(disk_lvm_parse_paths(NULL, paths, 2), -1, "NULL report rejected");
+    TEST_PASS("test_lvm_parse_paths");
+}
+
 int main(void) {
     printf("\n--- Running Storage Discovery & Mount Tests ---\n");
     test_size_formatting();
@@ -457,6 +500,8 @@ int main(void) {
     test_exec_argv_not_found();
     test_ensure_private_dir();
     test_resolve_in_root();
+    test_set_block_ro_refuses_non_block();
+    test_lvm_parse_paths();
     TEST_SUMMARY();
     return 0;
 }

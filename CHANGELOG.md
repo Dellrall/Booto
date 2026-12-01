@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Unlocking an LVM volume group sets every physical volume of the group read-only at the block level (`BLKROSET`) before `vgchange` runs, and refuses to activate it if one cannot be locked or is missing; each activated logical volume is set read-only too.
 - `update_rules.sh <dir>` creates a target directory that does not exist yet, instead of silently writing `./rules`.
 - `setup_usb.sh` checks the ISO exists before wiping the drive, accepts `/dev/disk/by-id/...` paths, unmounts unlocked LUKS/LVM children, and unmounts and closes everything it opened when it fails or is interrupted.
 - The live ISO now installs kernel security updates that change the kernel ABI and boots the newest kernel with its matching initrd, instead of the oldest one.
