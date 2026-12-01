@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - A kernel module installed as a symlink (for example `rk.ko -> /var/tmp/.x/rk.ko`) is now resolved and inspected inside the target, instead of being skipped because the link target did not exist on the live system.
 - `--undelete` refuses an NTFS volume whose `$MFT` run list is sparse or reaches past the real end of the device, instead of walking billions of empty records.
+- The TUI replaces control characters (C0, DEL and C1 such as U+009B) in drawn text with `?`, so a hostile filename, volume label or section name cannot send escape sequences to the terminal.
 
 ## [1.12.2-beta] - 2026-11-22
 

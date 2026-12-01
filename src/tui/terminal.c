@@ -323,12 +323,16 @@ void term_putc(int x, int y, char c, uint32_t attr) {
     term_put_glyph(x, y, (unsigned char)c, attr);
 }
 
-/* Decode one UTF-8 sequence; invalid bytes become '?'. Advances *s. */
-static uint32_t next_codepoint(const unsigned char **s) {
+/* C0, DEL and C1 (0x9B is a one-byte CSI): a hostile filename or label must not reach the tty as a control. */
+static uint32_t printable(uint32_t cp) {
+    return cp < 0x20 || (cp >= 0x7F && cp <= 0x9F) ? '?' : cp;
+}
+
+uint32_t term_next_codepoint(const unsigned char **s) {
     const unsigned char *p = *s;
     uint32_t cp;
     int extra;
-    if (p[0] < 0x80) { *s = p + 1; return p[0]; }
+    if (p[0] < 0x80) { *s = p + 1; return printable(p[0]); }
     else if ((p[0] & 0xE0) == 0xC0) { cp = p[0] & 0x1Fu; extra = 1; }
     else if ((p[0] & 0xF0) == 0xE0) { cp = p[0] & 0x0Fu; extra = 2; }
     else if ((p[0] & 0xF8) == 0xF0) { cp = p[0] & 0x07u; extra = 3; }
@@ -338,7 +342,7 @@ static uint32_t next_codepoint(const unsigned char **s) {
         cp = (cp << 6) | (p[i] & 0x3Fu);
     }
     *s = p + extra + 1;
-    return (cp < 0x20 || cp == 0x7F) ? '?' : cp;
+    return printable(cp);
 }
 
 int term_puts_clip(int x, int y, int max_w, const char *str, uint32_t attr) {
@@ -346,7 +350,7 @@ int term_puts_clip(int x, int y, int max_w, const char *str, uint32_t attr) {
     const unsigned char *s = (const unsigned char *)str;
     int n = 0;
     while (*s && n < max_w) {
-        uint32_t cp = next_codepoint(&s);
+        uint32_t cp = term_next_codepoint(&s);
         if (n == max_w - 1 && *s) cp = '~'; // more text follows: mark the cut
         term_put_glyph(x + n, y, cp, attr);
         n++;
