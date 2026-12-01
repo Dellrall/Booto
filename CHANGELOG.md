@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An EFI binary signed only with a SHA-1 or SHA-384 Authenticode digest is reported as `UEFI_AUTHENTICODE_UNSUPPORTED` (HIGH on the x86-64 first-stage loader) instead of passing silently, and an ESP file that cannot be read or parsed, or a DBX rule file that fails its signature, makes the scan INCOMPLETE instead of CLEAN.
 - A Windows core boot file (winload, winresume, ntoskrnl, hal, ci.dll) that cannot be read or is signed only with SHA-1 or SHA-384 makes the scan INCOMPLETE instead of CLEAN, and the Windows engine refuses a DBX rule file that fails its signature.
 - The firmware dbx check reports UNKNOWN instead of PASS when booto's own dbx rules fail to load, since freshness against Microsoft's list was not checked.
+- An RPM package whose file digests use an algorithm booto does not verify (anything but MD5 or SHA-256) now makes the package engine report an error, so the scan is INCOMPLETE instead of CLEAN.
 
 ## [1.12.2-beta] - 2026-11-22
 

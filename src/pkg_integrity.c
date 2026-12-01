@@ -385,6 +385,7 @@ static void check_rpm_header(int rootfd, const uint8_t *blob, size_t len, pkg_sc
         algo_id = be32(algo.data);
     if (algo_id != RPM_ALGO_MD5 && algo_id != RPM_ALGO_SHA256) {
         LOG_WARN("rpm package %s uses digest algorithm %u; not verified", pkg, algo_id);
+        res->files_unreadable++;
         return;
     }
     size_t hex_len = algo_id == RPM_ALGO_SHA256 ? 64 : 32;
