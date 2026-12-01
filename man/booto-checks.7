@@ -325,6 +325,26 @@ autoche.exe, the files it drops onto the Windows disk.
 MosaicRegressor: the SmmInterfaceBase dropper code, or the SmmAccessSub
 payload (setupinf.log, IntelUpdate.exe and the Startup folder path).
 .SH INITRAMFS
+The images are found in
+.I /boot
+and
+.I /
+of the target:
+.IR initrd.img* ,
+.IR initramfs\-* ,
+.I initrd\-*
+and
+.IR initrd.gz ,
+newest name first, a file reached through several symlinks once.
+At most 8 are audited; any past that leaves the scan INCOMPLETE.
+When the target has none and is a device, the other ext, xfs and btrfs
+partitions on its disk that are not a root file system (no
+.IR /etc )
+are mounted read-only in turn, and the first holding images is audited as a
+separate
+.IR /boot ;
+one that cannot be mounted makes the engine ERROR.
+A finding names its image before the path inside it.
 Each initramfs image is unpacked in memory and its scripts are searched;
 ELF binaries go to the YARA rules instead, and a file with a NUL byte in its
 first 512 bytes and no
