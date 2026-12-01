@@ -561,9 +561,9 @@ booto_error_t forensic_scan_run(const char *target_dev, const char *rootfs_dir, 
             if (e == BOOTO_OK) check_bcd(out, q);
             if (e == BOOTO_OK) {
                 char note[96];
-                snprintf(note, sizeof(note), "%d files, %d boot-start; %d drivers unsigned, %d third-party",
+                snprintf(note, sizeof(note), "%d files, %d boot-start; %d drivers unsigned, %d third-party%s",
                          out->winboot.files_checked, out->winboot.boot_start, out->winboot.drivers_unsigned,
-                         out->winboot.drivers_third_party);
+                         out->winboot.drivers_third_party, out->winboot.core_unverified ? "; core unverified" : "");
                 set_status(out, SCAN_MOD_WINBOOT, SCAN_STATUS_OK, e, note);
             } else {
                 set_result(out, SCAN_MOD_WINBOOT, e);
@@ -632,6 +632,7 @@ scan_verdict_t forensic_scan_verdict(const forensic_scan_report_t *out) {
         if (out->status[i] == SCAN_STATUS_ERROR || out->status[i] == SCAN_STATUS_SKIPPED) any_gap = true;
     }
     if (out->uefi.files_unreadable > 0) any_gap = true; // an EFI file nobody looked at may be the bootkit
+    if (out->winboot.core_unverified > 0) any_gap = true; // nor is an unverified winload or ntoskrnl known clean
     // Findings past a full array were not kept, so their severity is unknown: assume the worst.
     bool overflow = out->preload.threats_detected > MAX_PRELOAD_THREATS || out->winboot.threats_detected > MAX_WINBOOT_THREATS;
     if (out->total_threats > 0)

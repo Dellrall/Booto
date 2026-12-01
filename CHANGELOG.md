@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On a very small terminal, split panes keep a positive size and stay below the top bar. The INCOMPLETE banner no longer counts engines with nothing to check as failed, a pane that grows taller drops scrolling it no longer needs, the findings columns stay inside a narrow pane, and a click on a pane's bottom border does nothing.
 - A dual-signed PE (a SHA-1 signature with the SHA-256 one nested in it, or a second certificate entry) is verified by its SHA-256 signature instead of only the first entry, so its later signatures count and a patched image that keeps one stale signature is still a hash mismatch.
 - An EFI binary signed only with a SHA-1 or SHA-384 Authenticode digest is reported as `UEFI_AUTHENTICODE_UNSUPPORTED` (HIGH on the x86-64 first-stage loader) instead of passing silently, and an ESP file that cannot be read or parsed, or a DBX rule file that fails its signature, makes the scan INCOMPLETE instead of CLEAN.
+- A Windows core boot file (winload, winresume, ntoskrnl, hal, ci.dll) that cannot be read or is signed only with SHA-1 or SHA-384 makes the scan INCOMPLETE instead of CLEAN, and the Windows engine refuses a DBX rule file that fails its signature.
 
 ## [1.12.2-beta] - 2026-11-22
 

@@ -26,6 +26,7 @@ typedef struct {
     int drivers_unsigned;         /* no embedded signature: usually catalog-signed, not verified yet */
     int drivers_third_party;      /* intact signature, signer not under a Microsoft root */
     int not_checked;              /* SHA-1/SHA-384 signed, too large to read, or a boot-start file not found */
+    int core_unverified;          /* core boot files (winload, ntoskrnl, ...) not read or SHA-1/SHA-384 signed */
     int boot_start;               /* services with Start = 0 in the SYSTEM hive */
     int threats_detected;
     winboot_finding_t findings[MAX_WINBOOT_THREATS];
