@@ -59,6 +59,8 @@ booto_error_t uefi_parse_pe_buffer(const uint8_t *buf, size_t len, pe_efi_info_t
 
     memset(info, 0, sizeof(*info));
     sha256_buffer_hex(buf, len, info->sha256);
+    // Linux x86 boot protocol header magic: an EFI-stub kernel (bzImage) carries "HdrS" at 0x202.
+    info->is_linux_kernel = in_bounds(len, 0x202, 4) && memcmp(buf + 0x202, "HdrS", 4) == 0;
 
     // 1. Validate DOS Header ("MZ")
     if (buf[0] != 'M' || buf[1] != 'Z') return BOOTO_ERR_CORRUPT_DATA;
@@ -142,6 +144,7 @@ booto_error_t uefi_parse_pe_buffer(const uint8_t *buf, size_t len, pe_efi_info_t
             info->exec_ptr = ptr;
             info->exec_size = size;
         }
+        if (memcmp(e, ".linux\0", 7) == 0) info->is_linux_kernel = true; // Unified Kernel Image (UKI)
         if (memcmp(e, ".sbat\0", 6) == 0) {
             info->sbat_ptr = ptr;
             info->sbat_size = size;
@@ -351,9 +354,34 @@ static void check_shim_vendor(const char *efi_path, const pe_efi_info_t *pe, uef
     free(shim);
 }
 
+static bool has_ext(const char *name, const char *ext) {
+    size_t n = strlen(name), e = strlen(ext);
+    return n >= e && strcasecmp(name + n - e, ext) == 0;
+}
+
 static bool ext_is_efi(const char *name) {
-    size_t n = strlen(name);
-    return n >= 4 && strcasecmp(name + n - 4, ".efi") == 0;
+    return has_ext(name, ".efi");
+}
+
+static bool path_has(const char *path, const char *needle) {
+    for (size_t n = strlen(needle); *path; path++)
+        if (strncasecmp(path, needle, n) == 0) return true;
+    return false;
+}
+
+// Only by its name a first-stage loader: the removable-media fallback EFI/BOOT/BOOT*.EFI (systemd-boot, rEFInd and
+// Ventoy install unsigned ones there) or an OEM tool under EFI/<vendor>/. bootmgfw and shim are not.
+static bool fallback_loader(const char *path, const char *base) {
+    return strncasecmp(base, "boot", 4) == 0 && strncasecmp(base, "bootmgfw", 8) != 0 && path_has(path, "EFI/BOOT/") &&
+           !path_has(path, "Microsoft/Boot/");
+}
+
+static bool oem_loader(const char *path, const char *base) {
+    static const char *const vendors[] = { "EFI/HP/", "EFI/Dell/", "EFI/Lenovo/", "EFI/APPLE/" };
+    if (strncasecmp(base, "boot", 4) != 0) return false;
+    for (size_t i = 0; i < sizeof(vendors) / sizeof(vendors[0]); i++)
+        if (path_has(path, vendors[i])) return true;
+    return false;
 }
 
 booto_error_t uefi_inspect_efi_file(const char *efi_path, uefi_scan_result_t *result) {
@@ -384,6 +412,7 @@ booto_error_t uefi_inspect_efi_file(const char *efi_path, uefi_scan_result_t *re
     const char *base = strrchr(efi_path, '/');
     base = base ? base + 1 : efi_path;
     bool first_stage = strncasecmp(base, "boot", 4) == 0 || strncasecmp(base, "shim", 4) == 0;
+    bool oem = oem_loader(efi_path, base);
 
     // 2. Unsigned image the firmware would run. Resource-only PEs (Windows bootres.dll.mui,
     // subsystem 2/3) are never loaded by firmware, so a missing signature there is not a finding.
@@ -393,9 +422,10 @@ booto_error_t uefi_inspect_efi_file(const char *efi_path, uefi_scan_result_t *re
                         efi_path,
                         pe.sha256,
                         "UEFI_MISSING_AUTHENTICODE",
-                        // memtest, systemd-boot, rEFInd ship unsigned; so do 32-bit shims (Fedora shimia32), which
-                        // x86-64 firmware never runs
-                        first_stage && pe.machine_type != 0x14c ? SEVERITY_HIGH : SEVERITY_MEDIUM,
+                        // memtest, systemd-boot, rEFInd, Ventoy ship unsigned; so do 32-bit shims (Fedora shimia32),
+                        // which x86-64 firmware never runs
+                        first_stage && pe.machine_type != 0x14c && !oem && !fallback_loader(efi_path, base)
+                            ? SEVERITY_HIGH : SEVERITY_MEDIUM,
                         pe.machine_type == 0x14c ? "32-bit (IA32) EFI executable has no embedded Authenticode signature: "
                                                    "only 32-bit UEFI firmware would run it"
                                                  : "EFI executable does not contain an embedded Authenticode signature table");
@@ -429,7 +459,8 @@ booto_error_t uefi_inspect_efi_file(const char *efi_path, uefi_scan_result_t *re
                         efi_path,
                         pe.sha256,
                         "UEFI_AUTHENTICODE_INVALID",
-                        SEVERITY_HIGH,
+                        // OEM firmware capsules (Dell .rcv, .cap) wrap a signed layout booto does not parse
+                        has_ext(base, ".rcv") || has_ext(base, ".cap") ? SEVERITY_MEDIUM : SEVERITY_HIGH,
                         "Certificate table is malformed or its PKCS#7 signature does not verify");
     }
 
@@ -439,14 +470,15 @@ booto_error_t uefi_inspect_efi_file(const char *efi_path, uefi_scan_result_t *re
                         efi_path,
                         pe.sha256,
                         "UEFI_FIRST_STAGE_NOT_MICROSOFT",
-                        SEVERITY_HIGH,
+                        oem ? SEVERITY_MEDIUM : SEVERITY_HIGH, // OEM tools (EFI/HP, EFI/Dell) are signed by the OEM
                         "Validly signed, but not by a Microsoft key: expected only if the owner enrolled their own Secure Boot keys");
     }
     if (pe.authenticode_state == AUTHENTICODE_VALID && !pe.authenticode_microsoft && !first_stage)
         check_shim_vendor(efi_path, &pe, result);
 
     // 3. Heuristic: compressed or encrypted code (packer / loader stub). Normal x86-64 code is about 6 bits/byte.
-    if (pe.exec_size >= UEFI_PACKED_MIN_BYTES && pe.exec_entropy >= UEFI_PACKED_ENTROPY_BITS) {
+    // A Linux EFI-stub kernel or UKI holds a compressed kernel by design.
+    if (!pe.is_linux_kernel && pe.exec_size >= UEFI_PACKED_MIN_BYTES && pe.exec_entropy >= UEFI_PACKED_ENTROPY_BITS) {
         add_uefi_threat(result,
                         "Packed EFI Executable",
                         efi_path,
@@ -477,12 +509,6 @@ booto_error_t uefi_inspect_efi_file(const char *efi_path, uefi_scan_result_t *re
     }
 
     return BOOTO_OK;
-}
-
-static bool path_has(const char *path, const char *needle) {
-    for (size_t n = strlen(needle); *path; path++)
-        if (strncasecmp(path, needle, n) == 0) return true;
-    return false;
 }
 
 // Where a file sits on the ESP, not what it contains: layouts used by known bootkits. rel is relative to the ESP root.

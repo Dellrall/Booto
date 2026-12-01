@@ -186,11 +186,15 @@ The signature is intact but the file was changed after signing: a patched
 loader. A signed PE not named .efi, such as a Dell BIOS_CUR.rcv recovery
 capsule, is an update payload whose signed layout differs, so it is MEDIUM.
 .TP
-.BR UEFI_MISSING_AUTHENTICODE " (HIGH for x86-64 BOOT*.EFI and shim; MEDIUM otherwise)"
+.BR UEFI_MISSING_AUTHENTICODE " (HIGH for x86-64 shim and bootmgfw; MEDIUM otherwise)"
 The file is not signed. Fine only if Secure Boot is off and the owner built
-it. memtest86+, systemd-boot and rEFInd usually ship unsigned, and so do
-32-bit shims (Fedora's BOOTIA32.EFI and shimia32.efi), which x86-64 firmware
-never runs.
+it. memtest86+, systemd-boot, rEFInd and Ventoy usually ship unsigned, often
+as the fallback
+.IR EFI/BOOT/BOOT*.EFI ,
+so that file and OEM boot tools under
+.IR EFI/HP ", " EFI/Dell ", " EFI/Lenovo " and " EFI/APPLE
+are MEDIUM. So are 32-bit shims (Fedora's BOOTIA32.EFI and shimia32.efi),
+which x86-64 firmware never runs.
 .TP
 .BR UEFI_AUTHENTICODE_UNSUPPORTED " (HIGH for x86-64 BOOT*.EFI and shim; MEDIUM otherwise)"
 The file is signed only with a SHA-1 or SHA-384 Authenticode digest, which
@@ -199,17 +203,22 @@ dual-signed file (SHA-1 with a nested or second SHA-256 signature) is checked
 by its SHA-256 signature and is not reported. A PE on the ESP that cannot be
 read or parsed is not a finding: it makes the scan INCOMPLETE.
 .TP
-.BR UEFI_AUTHENTICODE_INVALID " (HIGH)"
+.BR UEFI_AUTHENTICODE_INVALID " (HIGH; MEDIUM for .cap and .rcv)"
 The signature table is malformed or its PKCS#7 signature does not verify.
+OEM firmware capsules
+.RI ( .cap ", " .rcv )
+wrap a signed layout booto does not parse, so they are MEDIUM.
 .TP
-.BR UEFI_FIRST_STAGE_NOT_MICROSOFT " (HIGH)"
+.BR UEFI_FIRST_STAGE_NOT_MICROSOFT " (HIGH; MEDIUM for OEM boot tools)"
 A first-stage loader (a file named boot* or shim*) carries a valid signature
 that does not chain to a Microsoft root. The firmware of a stock machine
 trusts only Microsoft there. Expected only if the owner enrolled their own
 Secure Boot keys (sbctl, a self-signed systemd-boot). GRUB and kernels are
 signed by the distro and are judged by
 .B UEFI_LOADER_NOT_SHIM_VENDOR
-instead.
+instead. Boot tools under
+.IR EFI/HP ", " EFI/Dell ", " EFI/Lenovo " and " EFI/APPLE
+are signed by the OEM and are MEDIUM.
 .TP
 .BR UEFI_LOADER_NOT_SHIM_VENDOR " (MEDIUM)"
 A later-stage loader (GRUB, MokManager, a kernel) sits beside a shim and has
@@ -226,7 +235,10 @@ revoked, known-vulnerable shim or GRUB.
 .TP
 .BR UEFI_PACKED_CODE_SECTION " (MEDIUM)"
 The code section is near-random (compressed or encrypted), typical of packed
-bootkit loaders.
+bootkit loaders. A Linux EFI-stub kernel ("HdrS" at offset 0x202) or Unified
+Kernel Image (a
+.I .linux
+section) holds a compressed kernel by design and is not reported.
 .TP
 .BR UEFI_NO_NX_COMPAT " (LOW)"
 A first-stage loader (BOOT*.EFI, shim*) lacks the NX_COMPAT flag. Older
