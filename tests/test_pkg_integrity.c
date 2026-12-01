@@ -202,7 +202,7 @@ static void write_rpmdb(const char *rel, const uint8_t *blob, size_t len) {
     sqlite3_close(db);
 }
 
-static size_t sudo_header(uint8_t *blob, const char *sudo_sha, const char *ls_sha) {
+static size_t sudo_header(uint8_t *blob, const char *sudo_sha, const char *ls_sha, uint32_t algo_id) {
     hdr_t h = {0};
     hdr_add(&h, 1000, 6, 1, "sudo", 5);
     char digests[200];
@@ -216,7 +216,7 @@ static size_t sudo_header(uint8_t *blob, const char *sudo_sha, const char *ls_sh
     hdr_add(&h, 1117, 8, 3, "sudo\0ls\0doc", 12);
     hdr_add(&h, 1118, 8, 2, "/usr/bin/\0/usr/share/\0", 22);
     uint8_t algo[4];
-    put32(algo, 8);
+    put32(algo, algo_id);
     hdr_add(&h, 5011, 4, 1, algo, sizeof(algo));
     return hdr_blob(&h, blob);
 }
@@ -230,7 +230,7 @@ static void test_rpm_sqlite(void) {
     put("usr/bin/ls", "ls binary\n");
     put("usr/bin/sudo", "trojaned sudo\n");
     uint8_t blob[2048];
-    size_t len = sudo_header(blob, orig, good);
+    size_t len = sudo_header(blob, orig, good, 8);
     write_rpmdb("usr/lib/sysimage/rpm/rpmdb.sqlite", blob, len);
 
     pkg_scan_result_t *res = calloc(1, sizeof(*res));
@@ -241,6 +241,13 @@ static void test_rpm_sqlite(void) {
     ASSERT_STR_EQ(res->findings[0].file_path, "/usr/bin/sudo", "Path from dirname + basename");
     ASSERT_STR_EQ(res->findings[0].package, "sudo", "Package from NAME tag");
     ASSERT_STR_EQ(res->findings[0].expected_hash, orig, "Expected SHA-256 recorded");
+    ASSERT_INT_EQ(res->files_unreadable, 0, "SHA-256 package is fully verified");
+
+    write_rpmdb("usr/lib/sysimage/rpm/rpmdb.sqlite", blob, sudo_header(blob, orig, good, 2));
+    ASSERT_INT_EQ(pkg_integrity_scan_rootfs(g_root, res), BOOTO_ERR_IO, "SHA-1 package: engine error, scan INCOMPLETE");
+    ASSERT_INT_EQ(res->files_checked, 0, "SHA-1 digests are not compared");
+    ASSERT_INT_EQ(res->files_unreadable, 1, "Unsupported digest counts unreadable");
+    len = sudo_header(blob, orig, good, 8);
 
     /* Every truncation and single-byte corruption must be rejected or parsed in bounds (ASan job checks). */
     for (size_t cut = 0; cut < len; cut += 3) {
