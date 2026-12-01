@@ -375,6 +375,49 @@ static void test_winlogon_entries(void) {
     TEST_PASS("test_winlogon_entries");
 }
 
+/* SOFTWARE hive holding one IFEO key with a Debugger value. */
+static size_t ifeo_hive(const char *exe, const char *debugger) {
+    hv_t h;
+    hv_init(&h, g_hive, sizeof(g_hive));
+    uint32_t dbg = hv_string(&h, "Debugger", debugger);
+    uint32_t sub = hv_key(&h, exe, NULL, 0, &dbg, 1);
+    uint32_t ifeo = hv_key(&h, "Image File Execution Options", &sub, 1, NULL, 0);
+    uint32_t cv = hv_key(&h, "CurrentVersion", &ifeo, 1, NULL, 0);
+    uint32_t nt = hv_key(&h, "Windows NT", &cv, 1, NULL, 0);
+    uint32_t ms = hv_key(&h, "Microsoft", &nt, 1, NULL, 0);
+    return hv_root(&h, hv_key(&h, "ROOT", &ms, 1, NULL, 0));
+}
+
+static booto_severity_t rule_severity(const winboot_scan_result_t *r, const char *rule) {
+    for (int i = 0; i < r->threats_detected; i++)
+        if (strcmp(r->findings[i].rule_id, rule) == 0) return r->findings[i].severity;
+    return SEVERITY_INFO;
+}
+
+/* The stock IFEO sample key with ntsd -d is how Windows ships; any other debugger there, or on sethc.exe, is not. */
+static void test_ifeo_sample(void) {
+    TEST_START("test_ifeo_sample");
+    static const struct { const char *exe, *dbg, *rule; booto_severity_t sev; } cases[] = {
+        { "Your Image File Name Here without a path", "ntsd -d", NULL, SEVERITY_INFO },
+        { "YOUR IMAGE FILE NAME HERE WITHOUT A PATH", "NTSD -D", NULL, SEVERITY_INFO },
+        { "Your Image File Name Here without a path", "C:\\Users\\Public\\evil.exe", "WIN_IFEO_DEBUGGER", SEVERITY_MEDIUM },
+        { "Your Image File Name Here without a path", "ntsd -d & C:\\evil.exe", "WIN_IFEO_DEBUGGER", SEVERITY_MEDIUM },
+        { "sethc.exe", "ntsd -d", "WIN_IFEO_ACCESSIBILITY", SEVERITY_CRITICAL },
+        { "notepad.exe", "ntsd -d", "WIN_IFEO_DEBUGGER", SEVERITY_MEDIUM },
+    };
+    winboot_scan_result_t *r = calloc(1, sizeof(*r));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        put("WINDOWS/system32/config/SOFTWARE", g_hive, ifeo_hive(cases[i].exe, cases[i].dbg));
+        memset(r, 0, sizeof(*r));
+        ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
+        bool any = has_rule(r, "WIN_IFEO_DEBUGGER", "") || has_rule(r, "WIN_IFEO_ACCESSIBILITY", "");
+        ASSERT_TRUE(any == (cases[i].rule != NULL), cases[i].dbg);
+        if (cases[i].rule) ASSERT_INT_EQ(rule_severity(r, cases[i].rule), cases[i].sev, cases[i].exe);
+    }
+    free(r);
+    TEST_PASS("test_ifeo_sample");
+}
+
 /* A Run value whose name is 128-255 bytes long is still read. */
 static void test_long_run_name(void) {
     TEST_START("test_long_run_name");
@@ -537,6 +580,7 @@ int main(void) {
     test_evtx();
     test_persistence();
     test_winlogon_entries();
+    test_ifeo_sample();
     test_long_run_name();
     test_no_drivers_dir();
     test_ransomware();
