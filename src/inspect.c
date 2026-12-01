@@ -142,6 +142,7 @@ booto_error_t inspect_capture(const char *root, const char *path, uint64_t max_b
         if (got < 0) {
             free(buf);
             close(fd);
+            out->path[0] = '\0'; /* an empty path lets the scan capture the next flagged file */
             return BOOTO_ERR_IO;
         }
         if (got == 0) break;
