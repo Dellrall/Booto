@@ -229,6 +229,7 @@ static void write_pci(const char *bdf, uint16_t did, uint16_t class_code, size_t
     cfg[1] = 0x80;
     cfg[2] = (uint8_t)did;
     cfg[3] = (uint8_t)(did >> 8);
+    cfg[0x04] = 0x02;   /* PCI_COMMAND_MEMORY: BAR decoding on */
     cfg[0x0A] = (uint8_t)class_code;
     cfg[0x0B] = (uint8_t)(class_code >> 8);
     if (off < sizeof(cfg)) cfg[off] = val;
@@ -690,6 +691,14 @@ static void test_garbage_siglists(void) {
     put_le32(buf + 24, 0xffffffffu);
     expect_malformed_dbx(buf, 48 + 28, "signature size overflow");
 
+    /* A SHA-256 list whose entries are not 16 + 32 bytes. */
+    uint8_t wide[40];
+    memset(wide, 0x22, sizeof(wide));
+    len = append_siglist(buf, 0, T_SHA256, wide, sizeof(wide), 2);
+    expect_malformed_dbx(buf, len, "sha256 signature size 56");
+    len = append_siglist(buf, 0, T_SHA256, wide, 8, 2);
+    expect_malformed_dbx(buf, len, "sha256 signature size 24");
+
     /* Valid list followed by trailing garbage. */
     len = append_siglist(buf, 0, T_SHA256, hash, sizeof(hash), 1);
     memset(buf + len, 0xff, 7);
@@ -744,6 +753,100 @@ static void test_intel_silicon_unlocked(void) {
     ASSERT_TRUE(strstr(r.checks[FW_CHECK_SMRAM_RANGE].detail, "no SMRR") != NULL, "says SMRR is unsupported");
     remove_tree(g_root);
     TEST_PASS("test_intel_silicon_unlocked");
+}
+
+/* FLOCKDN is unknown, never PASS, when the BAR is not decoded or the read floats to all ones. */
+static void test_flockdn_untrusted(void) {
+    TEST_START("test_flockdn_untrusted");
+    int before = g_tests_failed;
+    make_root(false, false, false);
+    build_intel_silicon(true, 0x22);
+    firmware_report_t r;
+    firmware_audit(&g_paths, &r);
+    ASSERT_INT_EQ(r.checks[FW_CHECK_FLASH_LOCK].result, FW_RESULT_PASS, "FLOCKDN set passes");
+
+    uint8_t spibar[8];
+    memset(spibar, 0xFF, sizeof(spibar));
+    char path[192];
+    snprintf(path, sizeof(path), "%s/0000:00:1f.5/resource0", g_pci);
+    write_file(path, spibar, sizeof(spibar));
+    firmware_audit(&g_paths, &r);
+    ASSERT_INT_EQ(r.checks[FW_CHECK_FLASH_LOCK].result, FW_RESULT_UNKNOWN, "all-ones HSFS is unknown");
+
+    /* config fits in PATH_MAX but resource0 does not: an error, never a read through MAP_FAILED. */
+    static char deep[4096];
+    uint8_t cfg[256];
+    snprintf(path, sizeof(path), "%s/0000:00:1f.5/config", g_pci);
+    FILE *cf = fopen(path, "rb");
+    size_t cfg_len = cf ? fread(cfg, 1, sizeof(cfg), cf) : 0;
+    if (cf) fclose(cf);
+    size_t d = (size_t)snprintf(deep, sizeof(deep), "%s", g_root);
+    while (d < 4074) {
+        size_t k = 4074 - d - 1 > 200 ? 200 : 4074 - d - 1;
+        deep[d++] = '/';
+        memset(deep + d, 'a', k);
+        d += k;
+        deep[d] = '\0';
+        mkdir(deep, 0755);
+    }
+    static char deep_cfg[4096];
+    memcpy(deep_cfg, deep, d);
+    memcpy(deep_cfg + d, "/0000:00:1f.5", 14);
+    mkdir(deep_cfg, 0755);
+    memcpy(deep_cfg + d + 13, "/config", 8);
+    write_file(deep_cfg, cfg, cfg_len);
+    g_paths.pci_devices_dir = deep;
+    firmware_audit(&g_paths, &r);
+    g_paths.pci_devices_dir = g_pci;
+    ASSERT_INT_EQ(r.checks[FW_CHECK_FLASH_LOCK].result, FW_RESULT_UNKNOWN, "resource0 path too long is unknown");
+    ASSERT_TRUE(strstr(r.checks[FW_CHECK_FLASH_LOCK].detail, "too long") != NULL, "says the name is too long");
+    unlink(deep_cfg);
+    deep_cfg[d + 13] = '\0';
+    rmdir(deep_cfg);
+    while (d > strlen(g_root)) {   /* remove_tree's 512-byte paths cannot reach this deep */
+        rmdir(deep);
+        d = (size_t)(strrchr(deep, '/') - deep);
+        deep[d] = '\0';
+    }
+
+    write_pci("0000:00:1f.5", 0x9D24, 0x0C80, 256, 0x04, 0x00);   /* memory decoding off */
+    firmware_audit(&g_paths, &r);
+    ASSERT_INT_EQ(r.checks[FW_CHECK_FLASH_LOCK].result, FW_RESULT_UNKNOWN, "BAR not decoded is unknown");
+    remove_tree(g_root);
+    if (g_tests_failed == before) TEST_PASS("test_flockdn_untrusted");
+}
+
+/* Test keys pass only when a key database was read and parsed. */
+static void test_test_keys_unreadable(void) {
+    TEST_START("test_test_keys_unreadable");
+    int before = g_tests_failed;
+    firmware_report_t r;
+    char path[256];
+
+    /* PK unreadable (EIO), KEK and db absent: nothing was checked. */
+    make_root(true, false, false);
+    snprintf(path, sizeof(path), "%s/PK-%s", g_efi, GLOBAL_GUID);
+    write_file(path, "", 0);
+    firmware_audit(&g_paths, &r);
+    remove_tree(g_root);
+    ASSERT_INT_EQ(r.checks[FW_CHECK_TEST_KEYS].result, FW_RESULT_UNKNOWN, "no readable key db is unknown");
+
+    /* A malformed db could hide a test key. */
+    build_good_machine();
+    uint8_t junk[40];
+    memset(junk, 0x41, sizeof(junk));
+    write_var("db", IMAGE_GUID, junk, sizeof(junk));
+    firmware_audit(&g_paths, &r);
+    remove_tree(g_root);
+    ASSERT_INT_EQ(r.checks[FW_CHECK_TEST_KEYS].result, FW_RESULT_FAIL, "malformed db fails");
+    ASSERT_TRUE(strstr(r.checks[FW_CHECK_TEST_KEYS].detail, "db is malformed") != NULL, "names db");
+
+    /* Benign: clean keys pass. */
+    build_good_machine();
+    firmware_audit(&g_paths, &r);
+    remove_tree(g_root);
+    ASSERT_INT_EQ(r.checks[FW_CHECK_TEST_KEYS].result, FW_RESULT_PASS, "clean keys pass");
+    if (g_tests_failed == before) TEST_PASS("test_test_keys_unreadable");
 }
 
 static void test_amd_silicon(void) {
@@ -1208,6 +1311,8 @@ int main(void) {
     test_intel_silicon_unlocked();
     test_bs_vars();
     test_amd_silicon();
+    test_flockdn_untrusted();
+    test_test_keys_unreadable();
     test_me_boot_guard_debug();
     test_silicon_unreadable();
     test_legacy_chipsets();

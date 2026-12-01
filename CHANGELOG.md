@@ -48,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A kernel module with more than 128 sections, a renamed `.strtab`, more than 2048 symbols or NUL padding before `license=` in `.modinfo` no longer hides its symbols or license from the LKM checks: the parser reads every section header, finds the symbol names through the symbol table's link as the kernel does, and reads up to 65536 symbols.
 - Kernel modules up to 16 directory levels under the modules directory are inspected, instead of 6, so distro modules 7-9 levels deep (for example `brcmfmac/wcc`) and a rootkit planted that deep are no longer skipped.
 - MBR boot code that only starts with a common real-mode prologue (`cli; xor ax,ax`, `xor ax,ax; mov ds,ax` or `jmp short; nop`) is no longer taken for a known boot loader, so an unknown bootkit writing the disk through INT 13h is reported as `MBR_HEURISTIC_DISK_WRITE`. GRUB Legacy is now told apart from GRUB 2 by its jump instead of never being detected, and GRUB 2 needs its strings, not the jump alone.
+- Firmware checks no longer pass what they could not read: SPI flash lock (FLOCKDN) is unknown when the SPI controller's memory decoding is off or its registers read as all ones, test keys (PKfail) are unknown when no key database could be read and fail when one is malformed, and a dbx SHA-256 list with entries of the wrong size is malformed. `booto -x` no longer crashes with SIGILL on CPUs without RDTSCP.
 
 ## [1.12.2-beta] - 2026-11-22
 
