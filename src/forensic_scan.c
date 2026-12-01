@@ -327,13 +327,14 @@ static void uefi_note(char *note, size_t n, const uefi_scan_result_t *u, const c
 /* UEFI engine: <root>/boot/efi if it holds EFI files, else the ESP(s) on target_dev's disk, mounted read-only. */
 static void run_uefi(forensic_scan_report_t *out, const char *target_dev, bool have_root, quarantine_t *q) {
     char note[96];
-    if (have_root) {
-        char path[512];
-        snprintf(path, sizeof(path), "%.256s/boot/efi", out->scan_root);
+    char path[PATH_MAX];
+    /* Resolved inside the root: a planted /boot/efi -> /run/live/medium/EFI must not scan the live USB. */
+    if (have_root && disk_resolve_in_root(out->scan_root, "/boot/efi", S_IFDIR, path, sizeof(path)) == BOOTO_OK) {
         booto_error_t e = uefi_inspect_esp_directory(path, &out->uefi);
         if (e == BOOTO_OK && out->uefi.efi_files_scanned + out->uefi.files_unreadable > 0) {
             export_uefi(out, q, &out->uefi, path);
-            snprintf(out->esp_dev, sizeof(out->esp_dev), "%.118s/boot/efi", out->scan_root);
+            snprintf(out->esp_dev, sizeof(out->esp_dev), "%s", path);
+            out->esp_is_dir = true;
             uefi_note(note, sizeof(note), &out->uefi, out->esp_dev, "");
             set_status(out, SCAN_MOD_UEFI, SCAN_STATUS_OK, e, note);
             return;
@@ -380,22 +381,26 @@ static void run_uefi(forensic_scan_report_t *out, const char *target_dev, bool h
             snprintf(last_dev, sizeof(last_dev), "partition %" PRIu32, nums[i]);
             continue;
         }
-        if (strcmp(esp, target_dev) == 0) continue;
-        e = disk_mount_ro(esp, ESP_MOUNT_POINT, "vfat");
-        if (e != BOOTO_OK) {
+        /* The examiner pointed booto at the ESP itself: it is already mounted read-only at scan_root. */
+        bool direct = out->mounted && strcmp(esp, target_dev) == 0;
+        const char *dir = direct ? out->scan_root : ESP_MOUNT_POINT;
+        if (!direct && (e = disk_mount_ro(esp, ESP_MOUNT_POINT, "vfat")) != BOOTO_OK) {
             LOG_WARN("Cannot mount ESP %s read-only: %s", esp, err_name(e));
             last_err = e;
             snprintf(last_dev, sizeof(last_dev), "%.63s", esp);
             continue;
         }
         memset(&out->uefi, 0, sizeof(out->uefi));
-        e = uefi_inspect_esp_directory(ESP_MOUNT_POINT, &out->uefi);
-        if (e == BOOTO_OK) export_uefi(out, q, &out->uefi, ESP_MOUNT_POINT);
-        if (g_baseline) baseline_add_tree(g_baseline, "esp", ESP_MOUNT_POINT);
-        if (have_root && winboot_is_windows_root(out->scan_root)) check_measured(out, ESP_MOUNT_POINT);
-        booto_error_t ue = disk_unmount(ESP_MOUNT_POINT);
-        if (ue != BOOTO_OK) LOG_WARN("Failed to unmount %s: %s", ESP_MOUNT_POINT, err_name(ue));
-        snprintf(out->esp_dev, sizeof(out->esp_dev), "%.127s", esp);
+        e = uefi_inspect_esp_directory(dir, &out->uefi);
+        if (e == BOOTO_OK) export_uefi(out, q, &out->uefi, dir);
+        if (g_baseline) baseline_add_tree(g_baseline, "esp", dir);
+        if (!direct) {
+            if (have_root && winboot_is_windows_root(out->scan_root)) check_measured(out, ESP_MOUNT_POINT);
+            booto_error_t ue = disk_unmount(ESP_MOUNT_POINT);
+            if (ue != BOOTO_OK) LOG_WARN("Failed to unmount %s: %s", ESP_MOUNT_POINT, err_name(ue));
+        }
+        snprintf(out->esp_dev, sizeof(out->esp_dev), "%s", direct ? out->scan_root : esp);
+        out->esp_is_dir = direct;
         if (e != BOOTO_OK) {
             set_result(out, SCAN_MOD_UEFI, e);
             return;
@@ -415,7 +420,7 @@ static void run_uefi(forensic_scan_report_t *out, const char *target_dev, bool h
 /* The BCD store on the ESP the UEFI engine found, mounted again read-only when it is a device. */
 static void check_bcd(forensic_scan_report_t *out, quarantine_t *q) {
     if (!out->esp_dev[0]) return;
-    bool dev = strncmp(out->esp_dev, out->scan_root, strlen(out->scan_root)) != 0;
+    bool dev = !out->esp_is_dir;
     const char *esp = dev ? ESP_MOUNT_POINT : out->esp_dev;
     if (dev && disk_mount_ro(out->esp_dev, ESP_MOUNT_POINT, "vfat") != BOOTO_OK) {
         LOG_WARN("Windows boot: cannot mount %s again for its BCD store", out->esp_dev);

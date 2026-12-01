@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Run or RunOnce value whose name is 128 to 255 characters long is now checked for a script host or user-writable folder, instead of being missed.
 - A ransom note whose last bytes are `.onion` is now flagged, and an event log chunk claiming record ids 0 to 2^64-1 no longer counts as holding no events.
 - The ESP scan no longer follows a symlink to a file (on an ext4 `/boot/efi` it can point outside the target), scans files whose path is longer than 512 bytes instead of skipping them, and strips a trailing `/` from the ESP path.
+- A target `/boot/efi` symlink is resolved inside the target, so `/boot/efi -> /run/live/medium/EFI` cannot point the UEFI scan at the live USB. A scan aimed directly at an ESP partition now inspects it instead of reporting UEFI N/A, and an ESP path longer than 118 characters is no longer truncated.
 
 ## [1.12.2-beta] - 2026-11-22
 

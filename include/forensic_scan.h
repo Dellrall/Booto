@@ -17,6 +17,8 @@
 #include "windows_boot.h"
 #include "baseline.h"
 
+#include <limits.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -41,7 +43,8 @@ typedef struct forensic_scan_report {
     scan_status_t status[SCAN_MOD_COUNT];
     booto_error_t err[SCAN_MOD_COUNT];
     char note[SCAN_MOD_COUNT][96];      /* human reason for SKIPPED/ERROR; may also annotate OK */
-    char esp_dev[128];                  /* ESP audited by the UEFI engine ("<root>/boot/efi" or device), "" if none */
+    char esp_dev[PATH_MAX];             /* ESP audited by the UEFI engine (a directory or a device), "" if none */
+    bool esp_is_dir;                    /* esp_dev is a mounted directory, not a device to mount */
     mbr_scan_result_t mbr;
     uefi_scan_result_t uefi;
     kernel_scan_result_t kernel;
