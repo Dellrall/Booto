@@ -8,7 +8,16 @@
       "severity": "CRITICAL",
       "unknown_bootloader_only": false,
       "description": "Matches Rovnix/Carberp MBR bootstrap hook redirecting execution to hidden sectors before partition table",
-      "patterns_hex": ["fa33c08ed08ed88ec0bc007c", "fa31c08ed88ed0bc007cfbcd13"]
+      "patterns_hex": ["fa31c08ed88ed0bc007cfbcd13"]
+    },
+    {
+      "name": "Rovnix / Carberp MBR Bootkit (shared prologue)",
+      "rule_id": "MBR_BOOTKIT_ROVNIX",
+      "target": "mbr_bootstrap",
+      "severity": "CRITICAL",
+      "unknown_bootloader_only": true,
+      "description": "Matches the Rovnix/Carberp MBR setup prologue, which legitimate boot loaders share, in unrecognized MBR code",
+      "patterns_hex": ["fa33c08ed08ed88ec0bc007c"]
     },
     {
       "name": "TDL4 / Sinowal (Mebroot) Bootkit",

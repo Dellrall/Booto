@@ -164,7 +164,16 @@ echo "[+] Writing MBR/VBR bootkit signatures..."
       "severity": "CRITICAL",
       "unknown_bootloader_only": false,
       "description": "Matches Rovnix/Carberp MBR bootstrap hook redirecting execution to hidden sectors before partition table",
-      "patterns_hex": ["fa33c08ed08ed88ec0bc007c", "fa31c08ed88ed0bc007cfbcd13"]
+      "patterns_hex": ["fa31c08ed88ed0bc007cfbcd13"]
+    },
+    {
+      "name": "Rovnix / Carberp MBR Bootkit (shared prologue)",
+      "rule_id": "MBR_BOOTKIT_ROVNIX",
+      "target": "mbr_bootstrap",
+      "severity": "CRITICAL",
+      "unknown_bootloader_only": true,
+      "description": "Matches the Rovnix/Carberp MBR setup prologue, which legitimate boot loaders share, in unrecognized MBR code",
+      "patterns_hex": ["fa33c08ed08ed88ec0bc007c"]
     },
     {
       "name": "TDL4 / Sinowal (Mebroot) Bootkit",
@@ -314,5 +323,5 @@ fi
 echo "=== Rules Generated Successfully ==="
 echo "Total DBX Rules: ${DBX_COUNT}"
 echo "Total LKM Rules: 15"
-echo "Total MBR Rules: 6"
+echo "Total MBR Rules: 7"
 echo "Total File IOC Rules: 7"
