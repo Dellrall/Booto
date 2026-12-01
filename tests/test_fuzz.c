@@ -421,6 +421,16 @@ static void target_evtx(const uint8_t *buf, size_t len) {
     (void)winboot_evtx_scan(g_evtx, 4096 + len, &n);
 }
 
+/* Run value / service ImagePath text, NUL-terminated in an exactly-sized heap copy. */
+static void target_command(const uint8_t *buf, size_t len) {
+    char *s = malloc(len + 1);
+    if (!s) return;
+    memcpy(s, buf, len);
+    s[len] = '\0';
+    (void)winboot_suspect_command(s);
+    free(s);
+}
+
 static void target_mft(const uint8_t *buf, size_t len) {
     static uint8_t rec[1024];
     if (len < sizeof(rec)) return;
@@ -669,6 +679,16 @@ static void test_fuzz_evtx(void) {
     TEST_PASS("test_fuzz_evtx");
 }
 
+static void test_fuzz_command(void) {
+    TEST_START("test_fuzz_command");
+    static const char cmd[] = "\"C:\\Windows\\System32\\cmd.exe\" /c %TEMP%\\x.bat & powershell.exe -enc AAAA";
+    ASSERT_TRUE(winboot_suspect_command(cmd) != NULL, "Command seed is suspect");
+    static const fuzz_region_t hot[] = {{0, sizeof(cmd) - 1}};
+    fuzz_seed_t seed = {(const uint8_t *)cmd, sizeof(cmd) - 1, hot, 1};
+    ASSERT_TRUE(fuzz_run(target_command, &seed, 1, 0x2545F4914F6CDD1DULL), "Command fuzz run");
+    TEST_PASS("test_fuzz_command");
+}
+
 static void test_fuzz_mft(void) {
     TEST_START("test_fuzz_mft");
     uint8_t *r = g_seed_a;
@@ -714,6 +734,7 @@ int main(void) {
     test_fuzz_volatility();
     test_fuzz_reg_hive();
     test_fuzz_evtx();
+    test_fuzz_command();
     test_fuzz_mft();
     TEST_SUMMARY();
     return 0;

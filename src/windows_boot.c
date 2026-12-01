@@ -125,18 +125,35 @@ static void add_rule(winboot_scan_result_t *res, const char *path, booto_severit
     if (before < MAX_WINBOOT_THREATS) snprintf(res->findings[before].rule_id, sizeof(res->findings[before].rule_id), "%s", rule);
 }
 
+/* name in lc at or after from, as a program: after the start, a blank, a quote or a path separator, then ".exe" or
+ * nothing, then the end, a blank or a quote. Returns the text after it, or NULL. */
+static const char *program_at(const char *lc, const char *from, const char *name) {
+    size_t n = strlen(name);
+    for (const char *p = strstr(from, name); p; p = strstr(p + 1, name)) {
+        if (p > lc && !strchr(" \t\"'\\/", p[-1])) continue;
+        const char *e = p + n;
+        if (strncmp(e, ".exe", 4) == 0) e += 4;
+        if (!*e || strchr(" \t\"'", *e)) return e;
+    }
+    return NULL;
+}
+
 /* A command line that runs a script host, or a program from a folder any user (or a dropper) can write. */
-static const char *suspect_command(const char *cmd) {
+const char *winboot_suspect_command(const char *cmd) {
     char lc[512];
     size_t i = 0;
     for (; cmd[i] && i + 1 < sizeof(lc); i++) lc[i] = (char)tolower((unsigned char)cmd[i]);
     lc[i] = '\0';
-    static const char *const hosts[] = { "powershell", "pwsh", "mshta", "wscript", "cscript", "%comspec%", "cmd.exe /c",
-                                         "cmd /c", "cmd.exe /k" };
+    static const char *const hosts[] = { "powershell", "pwsh", "mshta", "wscript", "cscript" };
     static const char *const dirs[] = { "\\windows\\temp\\", "\\appdata\\local\\temp\\", "\\users\\public\\",
-                                        "\\$recycle.bin\\", "\\perflogs\\" };
+                                        "\\$recycle.bin\\", "\\perflogs\\", "%temp%", "%tmp%", "%public%", "%appdata%" };
     for (size_t k = 0; k < sizeof(hosts) / sizeof(hosts[0]); k++)
-        if (strstr(lc, hosts[k])) return "runs a script host";
+        if (program_at(lc, lc, hosts[k])) return "runs a script host";
+    if (strstr(lc, "%comspec%")) return "runs a script host";
+    for (const char *e = lc; (e = program_at(lc, e, "cmd")) != NULL;) {
+        e += strspn(e, " \t\"'");
+        if (e[0] == '/' && (e[1] == 'c' || e[1] == 'k')) return "runs a script host";
+    }
     for (size_t k = 0; k < sizeof(dirs) / sizeof(dirs[0]); k++)
         if (strstr(lc, dirs[k])) return "runs from a user-writable folder";
     return NULL;
@@ -219,7 +236,7 @@ static void check_boot_start(winboot_scan_result_t *res, const char *root, const
     uint32_t svc, start;
     for (uint32_t i = 0; (svc = reg_hive_subkey_at(&h, svcs, i, name, sizeof(name))) != 0; i++) {
         if (!reg_hive_dword(&h, svc, "Start", &start) || start > 2) continue;
-        const char *why = reg_hive_string(&h, svc, "ImagePath", img, sizeof(img)) ? suspect_command(img) : NULL;
+        const char *why = reg_hive_string(&h, svc, "ImagePath", img, sizeof(img)) ? winboot_suspect_command(img) : NULL;
         if (why) {
             char reason[96];
             snprintf(reason, sizeof(reason), "auto-start service %.30s %s: %.30s", name, why, img);
@@ -368,7 +385,7 @@ static void check_run_keys(winboot_scan_result_t *res, const char *hive, const r
     for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
         uint32_t key = key_path(h, base, keys[k]);
         for (uint32_t i = 0; key && reg_hive_value_name_at(h, key, i, name, sizeof(name)); i++) {
-            const char *why = reg_hive_string(h, key, name, v, sizeof(v)) ? suspect_command(v) : NULL;
+            const char *why = reg_hive_string(h, key, name, v, sizeof(v)) ? winboot_suspect_command(v) : NULL;
             if (!why) continue;
             snprintf(reason, sizeof(reason), "Run value %.20s %s: %.30s", name, why, v);
             add_rule(res, hive, SEVERITY_MEDIUM, "WIN_RUN_KEY", reason);
