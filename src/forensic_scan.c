@@ -318,6 +318,12 @@ static void check_measured(forensic_scan_report_t *out, const char *esp) {
     LOG_INFO("Measured boot: %s", m);
 }
 
+/* The UEFI engine note: where the ESP was, and how many PE files could not be read. */
+static void uefi_note(char *note, size_t n, const uefi_scan_result_t *u, const char *esp, const char *how) {
+    if (u->files_unreadable) snprintf(note, n, "ESP: %.50s%s; %d file(s) unreadable", esp, how, u->files_unreadable);
+    else snprintf(note, n, "ESP: %.60s%s", esp, how);
+}
+
 /* UEFI engine: <root>/boot/efi if it holds EFI files, else the ESP(s) on target_dev's disk, mounted read-only. */
 static void run_uefi(forensic_scan_report_t *out, const char *target_dev, bool have_root, quarantine_t *q) {
     char note[96];
@@ -325,15 +331,15 @@ static void run_uefi(forensic_scan_report_t *out, const char *target_dev, bool h
         char path[512];
         snprintf(path, sizeof(path), "%.256s/boot/efi", out->scan_root);
         booto_error_t e = uefi_inspect_esp_directory(path, &out->uefi);
-        if (e == BOOTO_OK && out->uefi.efi_files_scanned > 0) {
+        if (e == BOOTO_OK && out->uefi.efi_files_scanned + out->uefi.files_unreadable > 0) {
             export_uefi(out, q, &out->uefi, path);
             snprintf(out->esp_dev, sizeof(out->esp_dev), "%.118s/boot/efi", out->scan_root);
-            snprintf(note, sizeof(note), "ESP: %.90s", out->esp_dev);
+            uefi_note(note, sizeof(note), &out->uefi, out->esp_dev, "");
             set_status(out, SCAN_MOD_UEFI, SCAN_STATUS_OK, e, note);
             return;
         }
         if (e == BOOTO_ERR_CORRUPT_DATA) {
-            set_status(out, SCAN_MOD_UEFI, SCAN_STATUS_ERROR, e, "YARA rules refused (unsigned or altered)");
+            set_status(out, SCAN_MOD_UEFI, SCAN_STATUS_ERROR, e, "DBX or YARA rules refused (unsigned or altered)");
             return;
         }
     }
@@ -394,7 +400,7 @@ static void run_uefi(forensic_scan_report_t *out, const char *target_dev, bool h
             set_result(out, SCAN_MOD_UEFI, e);
             return;
         }
-        snprintf(note, sizeof(note), "ESP: %.60s (auto-discovered)", esp);
+        uefi_note(note, sizeof(note), &out->uefi, esp, " (auto-discovered)");
         set_status(out, SCAN_MOD_UEFI, SCAN_STATUS_OK, e, note);
         return;
     }
@@ -625,6 +631,7 @@ scan_verdict_t forensic_scan_verdict(const forensic_scan_report_t *out) {
         // A skipped engine left part of the boot chain unchecked, so CLEAN would overclaim.
         if (out->status[i] == SCAN_STATUS_ERROR || out->status[i] == SCAN_STATUS_SKIPPED) any_gap = true;
     }
+    if (out->uefi.files_unreadable > 0) any_gap = true; // an EFI file nobody looked at may be the bootkit
     // Findings past a full array were not kept, so their severity is unknown: assume the worst.
     bool overflow = out->preload.threats_detected > MAX_PRELOAD_THREATS || out->winboot.threats_detected > MAX_WINBOOT_THREATS;
     if (out->total_threats > 0)

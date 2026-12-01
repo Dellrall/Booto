@@ -558,6 +558,39 @@ static void test_real_hardware_false_positives(void) {
     TEST_PASS("test_real_hardware_false_positives");
 }
 
+// A signature booto cannot check is reported, never read as clean; a PE it cannot parse makes the scan incomplete.
+static void test_unverifiable_and_unreadable(void) {
+    TEST_START("test_unverifiable_and_unreadable");
+    static uint8_t b[0x2000];
+    EVP_PKEY *key = EVP_RSA_gen(2048);
+    X509 *cert = fixture_cert(key);
+    size_t len = sign_pe_ex(b, sizeof(b), key, cert, true, NULL, 0);
+    ASSERT_INT_EQ(rule_severity("EFI/BOOT/BOOTX64.EFI", b, len, "UEFI_AUTHENTICODE_UNSUPPORTED"), SEVERITY_HIGH,
+                  "SHA-1-only first-stage loader is HIGH");
+    ASSERT_INT_EQ(rule_severity("EFI/debian/grubx64.efi", b, len, "UEFI_AUTHENTICODE_UNSUPPORTED"), SEVERITY_MEDIUM,
+                  "SHA-1-only later-stage loader is MEDIUM");
+    len = sign_pe_dual(b, sizeof(b), key, cert);
+    ASSERT_INT_EQ(rule_severity("EFI/BOOT/BOOTX64.EFI", b, len, "UEFI_AUTHENTICODE_UNSUPPORTED"), -1,
+                  "Dual-signed loader verifies by its SHA-256 signature");
+    X509_free(cert);
+    EVP_PKEY_free(key);
+
+    char dir[] = "/tmp/booto_bad_XXXXXX", cmd[64];
+    ASSERT_TRUE(mkdtemp(dir) != NULL, "mkdtemp");
+    len = build_pe(b, sizeof(b), true, false);
+    write_pe(dir, "EFI/BOOT/BOOTX64.EFI", b, len);
+    b[0x3c] = 0xff;                                // e_lfanew past the end: MZ, but not a PE
+    write_pe(dir, "EFI/BOOT/fallback.efi", b, len);
+    uefi_scan_result_t res;
+    memset(&res, 0, sizeof(res));
+    ASSERT_INT_EQ(uefi_inspect_esp_directory(dir, &res), BOOTO_OK, "ESP walk survives a broken PE");
+    ASSERT_INT_EQ(res.efi_files_scanned, 1, "Only the parsed PE counts as scanned");
+    ASSERT_INT_EQ(res.files_unreadable, 1, "The broken PE counts as unreadable");
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    if (system(cmd) != 0) perror("rm");
+    TEST_PASS("test_unverifiable_and_unreadable");
+}
+
 int main(void) {
     printf("\n--- Running UEFI & ESP Bootkit Analyzer Tests ---\n");
     test_synthetic_pe32_plus_parser();
@@ -572,6 +605,7 @@ int main(void) {
     test_authenticode_signature();
     test_authenticode_dual_signature();
     test_real_hardware_false_positives();
+    test_unverifiable_and_unreadable();
     test_esp_scan_by_magic();
     test_esp_layout_and_sbat();
     test_shim_vendor_signer();
