@@ -315,7 +315,8 @@ static void scroll_end(const wm_node_t *n, tui_app_state_t *app, int top, int bo
     pane_type_t t = n->pane_type;
     term_set_clip_rows(0, -1);
     int over = y_end - bottom;
-    app->pane_scroll_max[t] = app->pane_scroll[t] + (over > 0 ? over : 0);
+    /* over < 0: the pane grew, so the old scroll can shrink by that much. */
+    app->pane_scroll_max[t] = app->pane_scroll[t] + over > 0 ? app->pane_scroll[t] + over : 0;
     if (app->pane_scroll[t] > app->pane_scroll_max[t]) app->pane_scroll[t] = app->pane_scroll_max[t];
     if (bottom > top) draw_scroll_marks(n, top, bottom - top, app->pane_scroll[t] > 0, over > 0, -1);
 }
@@ -354,8 +355,11 @@ static void render_findings_pane(wm_node_t *n, bool focused, tui_app_state_t *ap
         word = " NOT SCANNED ";
         snprintf(summary, sizeof(summary), "Press F5 to scan the target");
     } else {
-        int ok = 0;
-        for (int m = 0; m < SCAN_MOD_COUNT; m++) ok += r->status[m] == SCAN_STATUS_OK;
+        int ok = 0, na = 0;
+        for (int m = 0; m < SCAN_MOD_COUNT; m++) {
+            ok += r->status[m] == SCAN_STATUS_OK;
+            na += r->status[m] == SCAN_STATUS_NA; /* nothing to check is not a failure, as in tui_app.c */
+        }
         if (r->verdict == SCAN_VERDICT_THREATS) {
             band = A_V_THREATS;
             word = " THREATS ";
@@ -368,7 +372,7 @@ static void render_findings_pane(wm_node_t *n, bool focused, tui_app_state_t *ap
         } else if (r->verdict == SCAN_VERDICT_INCOMPLETE) {
             band = A_V_INCOMPL;
             word = " INCOMPLETE ";
-            snprintf(summary, sizeof(summary), "%d of %d engines could not run", SCAN_MOD_COUNT - ok, (int)SCAN_MOD_COUNT);
+            snprintf(summary, sizeof(summary), "%d of %d engines could not run", SCAN_MOD_COUNT - ok - na, (int)SCAN_MOD_COUNT);
         } else {
             band = A_V_CLEAN;
             word = " CLEAN ";
@@ -573,7 +577,7 @@ static void render_findings_list(wm_node_t *n, bool focused, tui_app_state_t *ap
 
     /* The selected finding's detail takes the lower rows when the pane is tall enough. */
     int detail_h = n->h >= 18 ? 10 : 0, list_bottom = bottom - detail_h;
-    int sev_w = 10, eng_w = 14, name_x = x0 + sev_w + eng_w, name_w = (right - name_x) / 2;
+    int sev_w = iw < 10 ? iw : 10, eng_w = iw - sev_w < 14 ? iw - sev_w : 14, name_x = x0 + sev_w + eng_w, name_w = (right - name_x) / 2;
     if (name_w < 16) name_w = right - name_x;
     int where_x = name_x + name_w;
     term_puts_clip(x0, top, sev_w - 1, "Severity", A_MUTED);
@@ -774,6 +778,7 @@ void pane_render(wm_node_t *node, bool is_focused, tui_app_state_t *app) {
 
 bool pane_handle_click(wm_node_t *node, int x, int y, tui_app_state_t *app) {
     if (!node || !app) return false;
+    if (y >= node->y + node->h - 1) return false; /* bottom border */
     bool on_glyph = x == node->x + 2;
     /* Row maths mirror render_*_pane: drives list starts below its header, modules list at the first inner row. */
     if (node->pane_type == PANE_STORAGE_DEVICES) {

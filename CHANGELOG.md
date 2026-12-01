@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With a pane zoomed (Alt+Z), clicks and the wheel act on the zoomed pane instead of a hidden one, Tab and Alt+Arrows zoom the pane they move to, and Alt+H/Alt+V unzoom so the new pane shows. On pages 2-4, the pane layout keys only say to press 1 first.
 - Unplugging a USB mouse or tablet no longer makes the TUI spin at 100% CPU: the dead device is closed and dropped. A pointer whose axis range spans the full 32-bit range maps to the screen without overflowing.
 - In the Storage pane, Space and Enter with no drives found say so instead of reading a missing drive. Enter on a BitLocker volume opens its unlock like F3, and a second unlock or a second read-only open is refused with a message instead of stacking on the same mount point.
+- On a very small terminal, split panes keep a positive size and stay below the top bar. The INCOMPLETE banner no longer counts engines with nothing to check as failed, a pane that grows taller drops scrolling it no longer needs, the findings columns stay inside a narrow pane, and a click on a pane's bottom border does nothing.
 
 ## [1.12.2-beta] - 2026-11-22
 
