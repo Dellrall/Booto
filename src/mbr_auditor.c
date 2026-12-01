@@ -42,9 +42,10 @@ static void add_mbr_threat(mbr_scan_result_t *result,
                            uint64_t sector_lba,
                            booto_severity_t severity,
                            const char *description) {
-    if (!result || result->threats_detected >= MAX_MBR_THREATS) return;
+    // Count past a full table so the verdict knows a finding, maybe a worse one, was dropped.
+    if (!result || result->threats_detected++ >= MAX_MBR_THREATS) return;
 
-    mbr_threat_finding_t *f = &result->findings[result->threats_detected++];
+    mbr_threat_finding_t *f = &result->findings[result->threats_detected - 1];
     snprintf(f->threat_name, sizeof(f->threat_name), "%.63s", threat_name ? threat_name : "MBR Anomaly");
     snprintf(f->target_device, sizeof(f->target_device), "%.255s", dev_path ? dev_path : "Disk");
     snprintf(f->sha256, sizeof(f->sha256), "%.64s", sha256 ? sha256 : "");

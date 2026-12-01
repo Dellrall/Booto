@@ -33,9 +33,10 @@ static void add_preload_threat(preload_scan_result_t *result,
                                const char *sha256,
                                const char *rule_id,
                                const char *description) {
-    if (!result || result->threats_detected >= MAX_PRELOAD_THREATS) return;
+    // Count past a full table so the verdict knows a finding, maybe a worse one, was dropped.
+    if (!result || result->threats_detected++ >= MAX_PRELOAD_THREATS) return;
 
-    preload_finding_t *f = &result->findings[result->threats_detected++];
+    preload_finding_t *f = &result->findings[result->threats_detected - 1];
     snprintf(f->file_path, sizeof(f->file_path), "%.255s", file_path ? file_path : "");
     snprintf(f->threat_name, sizeof(f->threat_name), "%.63s", threat_name ? threat_name : "Preload Anomaly");
     snprintf(f->target_library, sizeof(f->target_library), "%.255s", target_lib ? target_lib : "");
@@ -54,7 +55,7 @@ static void add_graded_threat(preload_scan_result_t *result, const char *file_pa
                               booto_severity_t severity) {
     int before = result->threats_detected;
     add_preload_threat(result, file_path, threat_name, target_lib, sha256, rule_id, description);
-    if (result->threats_detected > before) result->findings[before].severity = severity;
+    if (before < MAX_PRELOAD_THREATS) result->findings[before].severity = severity;
 }
 
 #define PRELOAD_MAX_FILE_BYTES (1024u * 1024u)

@@ -220,6 +220,12 @@ static void test_suspicious_verdict(void) {
     r->winboot.threats_detected = MAX_WINBOOT_THREATS + 1;
     r->total_threats = MAX_WINBOOT_THREATS + 1;
     ASSERT_INT_EQ(forensic_scan_verdict(r), SCAN_VERDICT_THREATS, "Findings past a full array count as THREATS");
+    memset(r, 0, sizeof(*r));
+    for (int i = 0; i < MAX_MBR_THREATS; i++) r->mbr.findings[i].severity = SEVERITY_MEDIUM;
+    r->mbr.threats_detected = r->total_threats = MAX_MBR_THREATS;
+    ASSERT_INT_EQ(forensic_scan_verdict(r), SCAN_VERDICT_SUSPICIOUS, "A full table of MEDIUM findings is SUSPICIOUS");
+    r->mbr.threats_detected = r->total_threats = MAX_MBR_THREATS + 1;
+    ASSERT_INT_EQ(forensic_scan_verdict(r), SCAN_VERDICT_THREATS, "A dropped MBR finding may be the HIGH one: THREATS");
     ASSERT_STR_EQ(forensic_scan_verdict_str(SCAN_VERDICT_SUSPICIOUS), "SUSPICIOUS", "Verdict name");
     free(r);
     TEST_PASS("test_suspicious_verdict");

@@ -289,9 +289,10 @@ static void add_uefi_threat(uefi_scan_result_t *result,
                             const char *rule_id,
                             booto_severity_t severity,
                             const char *description) {
-    if (!result || result->bootkits_detected >= MAX_UEFI_THREATS) return;
+    // Count past a full table so the verdict knows a finding, maybe a worse one, was dropped.
+    if (!result || result->bootkits_detected++ >= MAX_UEFI_THREATS) return;
 
-    uefi_threat_finding_t *f = &result->findings[result->bootkits_detected++];
+    uefi_threat_finding_t *f = &result->findings[result->bootkits_detected - 1];
     snprintf(f->threat_name, sizeof(f->threat_name), "%s", threat_name ? threat_name : "UEFI Anomaly");
     snprintf(f->file_path, sizeof(f->file_path), "%s", file_path ? file_path : "");
     snprintf(f->sha256, sizeof(f->sha256), "%s", sha256 ? sha256 : "");

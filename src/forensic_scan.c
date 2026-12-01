@@ -613,11 +613,11 @@ static booto_severity_t highest_severity(const forensic_scan_report_t *r) {
     booto_severity_t max = SEVERITY_INFO;
     for (int i = 0; i < r->preload.threats_detected && i < MAX_PRELOAD_THREATS; i++)
         if (r->preload.findings[i].severity > max) max = r->preload.findings[i].severity;
-    for (int i = 0; i < r->mbr.threats_detected; i++)
+    for (int i = 0; i < r->mbr.threats_detected && i < MAX_MBR_THREATS; i++)
         if (r->mbr.findings[i].severity > max) max = r->mbr.findings[i].severity;
-    for (int i = 0; i < r->uefi.bootkits_detected; i++)
+    for (int i = 0; i < r->uefi.bootkits_detected && i < MAX_UEFI_THREATS; i++)
         if (r->uefi.findings[i].severity > max) max = r->uefi.findings[i].severity;
-    for (int i = 0; i < r->kernel.threats_detected; i++)
+    for (int i = 0; i < r->kernel.threats_detected && i < MAX_KERNEL_THREATS; i++)
         if (r->kernel.findings[i].severity > max) max = r->kernel.findings[i].severity;
     for (int i = 0; i < r->winboot.threats_detected && i < MAX_WINBOOT_THREATS; i++)
         if (r->winboot.findings[i].severity > max) max = r->winboot.findings[i].severity;
@@ -634,7 +634,7 @@ scan_verdict_t forensic_scan_verdict(const forensic_scan_report_t *out) {
     if (out->uefi.files_unreadable > 0) any_gap = true; // an EFI file nobody looked at may be the bootkit
     if (out->winboot.core_unverified > 0) any_gap = true; // nor is an unverified winload or ntoskrnl known clean
     // Findings past a full array were not kept, so their severity is unknown: assume the worst.
-    bool overflow = out->preload.threats_detected > MAX_PRELOAD_THREATS || out->winboot.threats_detected > MAX_WINBOOT_THREATS;
+    bool overflow = forensic_scan_finding_count(out) < out->total_threats;
     if (out->total_threats > 0)
         return overflow || highest_severity(out) >= SEVERITY_HIGH ? SCAN_VERDICT_THREATS : SCAN_VERDICT_SUSPICIOUS;
     return any_gap || !any_ok ? SCAN_VERDICT_INCOMPLETE : SCAN_VERDICT_CLEAN;

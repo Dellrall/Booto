@@ -397,7 +397,7 @@ static void test_full_table_keeps_severity(void) {
     remove_tree();
 
     ASSERT_INT_EQ(err, BOOTO_OK, "Scan must return BOOTO_OK");
-    ASSERT_INT_EQ(res.threats_detected, MAX_PRELOAD_THREATS, "Table full");
+    ASSERT_TRUE(res.threats_detected > MAX_PRELOAD_THREATS, "A full table still counts the dropped match");
     ASSERT_INT_EQ(res.findings[MAX_PRELOAD_THREATS - 1].severity, SEVERITY_CRITICAL,
                   "A dropped YARA match must not regrade the last kept finding");
     TEST_PASS("test_full_table_keeps_severity");
