@@ -442,7 +442,12 @@ static void check_dbx(fw_check_t *c, const efivar_t *dbx) {
 
     // Freshness: every x64 hash in Microsoft's latest list (the rules) should be in the host dbx.
     const rules_dbx_set_t *ms = NULL;
-    if (rules_get_dbx(&ms) != BOOTO_OK || !ms) return;
+    if (rules_get_dbx(&ms) != BOOTO_OK || !ms) {
+        c->result = FW_RESULT_UNKNOWN;
+        snprintf(c->detail, sizeof(c->detail), "%d revoked hashes; freshness not checked: the dbx rules did not load.",
+                 st.sha256_count);
+        return;
+    }
     int n = st.sha256_count < st.sha_cap ? st.sha256_count : st.sha_cap, want = 0, missing = 0;
     for (int i = 0; i < ms->count; i++) {
         uint8_t h[32];
