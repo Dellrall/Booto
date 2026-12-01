@@ -284,10 +284,11 @@ static bool parse_siglists(const uint8_t *d, size_t len, siglist_stats_t *st) {
 
         bool is_sha256 = memcmp(list, GUID_CERT_SHA256, 16) == 0;
         bool is_x509 = memcmp(list, GUID_CERT_X509, 16) == 0;
+        if (is_sha256 && sig_size != SIG_OWNER_SIZE + 32) return false;  // every counted hash is a whole 32 bytes
         const uint8_t *sig = list + SIGLIST_HDR_SIZE + hdr_size;
         for (size_t k = 0; k < body / sig_size; k++, sig += sig_size) {
             if (is_sha256) {
-                if (st->sha && st->sha256_count < st->sha_cap && sig_size >= SIG_OWNER_SIZE + 32)
+                if (st->sha && st->sha256_count < st->sha_cap)
                     memcpy(st->sha[st->sha256_count], sig + SIG_OWNER_SIZE, 32);
                 st->sha256_count++;
             } else if (is_x509) {
@@ -370,16 +371,18 @@ static void check_platform_key(fw_check_t *c, const efivar_t *pk) {
 }
 
 static void check_test_keys(fw_check_t *c, const efivar_t *const vars[], const char *const names[], size_t n) {
-    size_t unreadable = 0;
+    size_t unreadable = 0, readable = 0;
+    const char *malformed = NULL;
     for (size_t i = 0; i < n; i++) {
         if (vars[i]->err == ENOENT) continue;
         if (vars[i]->err) {
             unreadable++;
             continue;
         }
+        readable++;
         siglist_stats_t st;
         memset(&st, 0, sizeof(st));
-        (void)parse_siglists(efivar_data(vars[i]), efivar_data_len(vars[i]), &st);
+        if (!parse_siglists(efivar_data(vars[i]), efivar_data_len(vars[i]), &st) && !malformed) malformed = names[i];
         if (st.test_marker) {
             c->result = FW_RESULT_FAIL;
             snprintf(c->detail, sizeof(c->detail),
@@ -388,7 +391,10 @@ static void check_test_keys(fw_check_t *c, const efivar_t *const vars[], const c
             return;
         }
     }
-    if (unreadable == n)
+    if (malformed) {
+        c->result = FW_RESULT_FAIL;
+        snprintf(c->detail, sizeof(c->detail), "%s is malformed: its keys could not all be checked.", malformed);
+    } else if (unreadable && !readable)
         set_check(c, FW_RESULT_UNKNOWN, "Could not read PK, KEK or db.");
     else if (unreadable)
         set_check(c, FW_RESULT_PASS, "No test keys in the readable key databases.");
@@ -425,6 +431,7 @@ static void check_dbx(fw_check_t *c, const efivar_t *dbx) {
         return;
     }
     static uint8_t host[RULES_MAX_DBX_ENTRIES * 2][32];
+    memset(host, 0, sizeof(host));  // no hashes left over from an earlier call
     siglist_stats_t st;
     memset(&st, 0, sizeof(st));
     st.sha = host;
@@ -923,13 +930,19 @@ static void check_intel_flockdn(fw_check_t *c, const char *pci_dir) {
     uint8_t *cfg = read_intel_pci(c, pci_dir, "0000:00:1f.5", PCI_CLASS_SPI,
                                   "SPI controller hidden by firmware, or a chipset older than the 100 Series.", &len);
     if (!cfg) return;
+    bool mem_on = len > 0x04 && (cfg[0x04] & 0x02);  // PCI_COMMAND_MEMORY: BAR decoding enabled
     free(cfg);
+    if (!mem_on) {
+        set_check(c, FW_RESULT_UNKNOWN, "SPI controller memory decoding is off: HSFS cannot be read.");
+        return;
+    }
     char path[4096];
     int w = snprintf(path, sizeof(path), "%s/0000:00:1f.5/resource0", pci_dir);
-    int fd = (w < 0 || (size_t)w >= sizeof(path)) ? -1 : open(path, O_RDONLY | O_CLOEXEC);
+    bool too_long = w < 0 || (size_t)w >= sizeof(path);
+    int fd = too_long ? -1 : open(path, O_RDONLY | O_CLOEXEC);
     struct stat st;
     void *m = MAP_FAILED;
-    int err = fd < 0 ? errno : 0;
+    int err = too_long ? ENAMETOOLONG : fd < 0 ? errno : 0;
     if (fd >= 0) {
         if (fstat(fd, &st) != 0) err = errno;
         else if (st.st_size < (off_t)(SPI_HSFS_OFFSET + 2)) err = EINVAL;
@@ -947,7 +960,9 @@ static void check_intel_flockdn(fw_check_t *c, const char *pci_dir) {
     }
     uint16_t hsfs = *(volatile const uint16_t *)((const uint8_t *)m + SPI_HSFS_OFFSET);
     munmap(m, SPI_HSFS_OFFSET + 2);
-    if (hsfs & HSFS_FLOCKDN)
+    if (hsfs == 0xFFFF)  // floating bus: no device answered the read
+        set_check(c, FW_RESULT_UNKNOWN, "SPI controller registers read as all ones: HSFS is not trustworthy.");
+    else if (hsfs & HSFS_FLOCKDN)
         set_check(c, FW_RESULT_PASS, "SPI flash protections are locked down (HSFS.FLOCKDN).");
     else
         set_check(c, FW_RESULT_FAIL, "SPI flash protections are not locked (HSFS.FLOCKDN clear): the OS can lift them.");
@@ -1609,13 +1624,22 @@ static uint32_t cpuid_median_ticks(void) {
     /* Spin first: an idle core runs below the TSC rate, which inflates ticks per CPUID. */
     uint64_t end = __rdtsc() + 200000000ULL;
     while (__rdtsc() < end) {}
+    unsigned int ea = 0, eb = 0, ec = 0, ed = 0;
+    // RDTSCP is CPUID.80000001H:EDX[27]; without it (Core 2, QEMU's default CPU) it raises SIGILL.
+    bool rdtscp = __get_cpuid(0x80000001u, &ea, &eb, &ec, &ed) && (ed & (1u << 27));
     uint32_t s[65];
     for (size_t i = 0; i < 65; i++) {
         unsigned int a, b, c, d, aux;
         _mm_lfence();
         uint64_t t0 = __rdtsc();
         __cpuid(0, a, b, c, d);
-        uint64_t t1 = __rdtscp(&aux);
+        uint64_t t1;
+        if (rdtscp) {
+            t1 = __rdtscp(&aux);
+        } else {
+            _mm_lfence();
+            t1 = __rdtsc();
+        }
         (void)a; (void)b; (void)c; (void)d;
         uint64_t dt = t1 - t0;
         s[i] = dt > UINT32_MAX ? UINT32_MAX : (uint32_t)dt;
