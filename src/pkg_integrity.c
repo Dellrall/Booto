@@ -28,6 +28,7 @@
 #define DIVERSIONS_MAX_BYTES (1024u * 1024u)
 #define MTREE_PACKED_CAP (16u * 1024u * 1024u)
 #define MTREE_RAW_CAP (128u * 1024u * 1024u)
+#define MD5SUMS_MAX_BYTES (64 * 1024 * 1024)
 
 /* RPM header tags and types (rpmtag.h) used to rebuild each file's path and digest. */
 #define RPMTAG_NAME 1000u
@@ -66,8 +67,27 @@ static bool is_diverted(const char *diversions, const char *rel) {
     return false;
 }
 
+/* Opens rel with ".." and absolute symlinks confined to the target root; never follows a final symlink. */
+static int open_in_root(int rootfd, const char *rel) {
+    struct open_how how = {.flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+                           .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS};
+    return (int)syscall(SYS_openat2, rootfd, rel, &how, sizeof(how));
+}
+
+/* open_in_root, refusing anything but type (S_IFREG or S_IFDIR): a planted FIFO would hang a read. */
+static int open_typed(int rootfd, const char *rel, mode_t type) {
+    int fd = open_in_root(rootfd, rel);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) != 0 || (st.st_mode & S_IFMT) != type)) {
+        close(fd);
+        errno = EINVAL;
+        return -1;
+    }
+    return fd;
+}
+
 static char *read_diversions(int rootfd) {
-    int fd = openat(rootfd, "var/lib/dpkg/diversions", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open_typed(rootfd, "var/lib/dpkg/diversions", S_IFREG);
     if (fd < 0) return NULL;
     char *buf = malloc(DIVERSIONS_MAX_BYTES + 1);
     size_t n = 0;
@@ -88,13 +108,6 @@ static void add_finding(pkg_scan_result_t *res, const char *rel, const char *pkg
     snprintf(f->actual_hash, sizeof(f->actual_hash), "%.64s", actual);
     snprintf(f->reason, sizeof(f->reason), "%.47s", reason);
     LOG_CRITICAL("[PKG ALERT] %s: %s (package %s)", f->file_path, f->reason, f->package);
-}
-
-/* Opens rel with ".." and absolute symlinks confined to the target root; never follows a final symlink. */
-static int open_in_root(int rootfd, const char *rel) {
-    struct open_how how = {.flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
-                           .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS};
-    return (int)syscall(SYS_openat2, rootfd, rel, &how, sizeof(how));
 }
 
 static void check_file(int rootfd, const char *rel, const char *expected, const char *pkg, pkg_scan_result_t *res) {
@@ -143,9 +156,11 @@ static void check_file(int rootfd, const char *rel, const char *expected, const 
 
 /* One md5sums list: lines of "<32 lowercase hex>  <path relative to />". Malformed lines are skipped. */
 static void check_list(int rootfd, int infofd, const char *name, const char *diversions, pkg_scan_result_t *res) {
-    int fd = openat(infofd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    FILE *fp = fd >= 0 ? fdopen(fd, "r") : NULL;
+    int fd = open_typed(infofd, name, S_IFREG);
+    struct stat st;
+    FILE *fp = fd >= 0 && fstat(fd, &st) == 0 && st.st_size <= MD5SUMS_MAX_BYTES ? fdopen(fd, "r") : NULL;
     if (!fp) {
+        LOG_WARN("Cannot read dpkg list %s (missing, not a regular file or over 64 MiB)", name);
         if (fd >= 0) close(fd);
         res->files_unreadable++;
         return;
@@ -154,10 +169,15 @@ static void check_list(int rootfd, int infofd, const char *name, const char *div
     snprintf(pkg, sizeof(pkg), "%.*s", (int)(strlen(name) - strlen(".md5sums")), name);
     res->packages_checked++;
 
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t len;
-    while ((len = getline(&line, &cap, fp)) > 0) {
+    char line[PATH_MAX + 64];
+    while (fgets(line, sizeof(line), fp)) {
+        size_t len = strlen(line);
+        if (len == 0) continue;
+        if (line[len - 1] != '\n' && !feof(fp)) { /* longer than any real path: skip the rest of it */
+            int c;
+            while ((c = fgetc(fp)) != EOF && c != '\n') {}
+            continue;
+        }
         if (line[len - 1] == '\n') line[--len] = '\0';
         if (len < 35 || line[32] != ' ' || (line[33] != ' ' && line[33] != '*')) continue;
         bool hex_ok = true;
@@ -172,13 +192,12 @@ static void check_list(int rootfd, int infofd, const char *name, const char *div
         if (!is_system_path(rel) || is_diverted(diversions, rel)) continue;
         check_file(rootfd, rel, line, pkg, res);
     }
-    free(line);
     fclose(fp);
 }
 
 /* Scans every md5sums list in <root>/var/lib/dpkg/info; false when the root has no dpkg database. */
 static bool scan_dpkg(int rootfd, pkg_scan_result_t *result) {
-    int infofd = openat(rootfd, "var/lib/dpkg/info", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    int infofd = open_typed(rootfd, "var/lib/dpkg/info", S_IFDIR);
     if (infofd < 0) {
         if (errno != ENOENT) result->files_unreadable++;
         return errno != ENOENT;
@@ -254,9 +273,9 @@ static void check_mtree(int rootfd, char *text, const char *pkg, pkg_scan_result
     }
 }
 
-/* Reads at most cap bytes of an untrusted file inside the root without following a final symlink. */
+/* Reads at most cap bytes of an untrusted regular file inside the root without following a final symlink. */
 static uint8_t *read_in_root(int dirfd, const char *rel, size_t cap, size_t *len) {
-    int fd = openat(dirfd, rel, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open_typed(dirfd, rel, S_IFREG);
     if (fd < 0) return NULL;
     uint8_t *buf = malloc(cap + 1);
     size_t n = 0;
@@ -274,7 +293,7 @@ static uint8_t *read_in_root(int dirfd, const char *rel, size_t cap, size_t *len
 
 /* Scans every <root>/var/lib/pacman/local/<pkg>/mtree; false when the root has no pacman database. */
 static bool scan_pacman(int rootfd, pkg_scan_result_t *result) {
-    int localfd = openat(rootfd, "var/lib/pacman/local", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    int localfd = open_typed(rootfd, "var/lib/pacman/local", S_IFDIR);
     if (localfd < 0) {
         if (errno != ENOENT) result->files_unreadable++;
         return errno != ENOENT;
@@ -441,8 +460,16 @@ static bool scan_rpm(int rootfd, const char *target_rootfs, pkg_scan_result_t *r
         int w = snprintf(cand, sizeof(cand), "%s/%s", root_real, dbs[i]);
         if (w < 0 || (size_t)w >= sizeof(cand)) continue;
         /* A planted absolute symlink must not point the scan at the live system's database. */
-        if (realpath(cand, db_real) && strncmp(db_real, root_real, root_len) == 0 && db_real[root_len] == '/')
-            db = db_real;
+        if (!realpath(cand, db_real) || strncmp(db_real, root_real, root_len) != 0 ||
+            (root_len > 1 && db_real[root_len] != '/'))
+            continue;
+        struct stat st;
+        if (stat(db_real, &st) != 0 || !S_ISREG(st.st_mode)) { /* sqlite would block opening a FIFO */
+            LOG_ERROR("rpm database %s is not a regular file; package integrity not verified", db_real);
+            result->files_unreadable++;
+            return true;
+        }
+        db = db_real;
     }
     if (!db) {
         if (faccessat(rootfd, "var/lib/rpm/Packages", F_OK, AT_SYMLINK_NOFOLLOW) != 0) return false;

@@ -273,6 +273,42 @@ static void test_rpm_sqlite(void) {
     TEST_PASS("test_rpm_sqlite");
 }
 
+/* Planted FIFOs, an overlong md5sums line and an escaping intermediate symlink: no hang, no host DB, no silent pass. */
+static void test_hostile_db_files(void) {
+    TEST_START("test_hostile_db_files");
+    make_root();
+    char good[33], p[300], cmd[320];
+    md5_hex("ls binary\n", good);
+    put("usr/bin/ls", "ls binary\n");
+    char *list = malloc(20000);
+    ASSERT_TRUE(list != NULL, "alloc");
+    memset(list, 'a', 10000);
+    snprintf(list + 10000, 10000, "\n%s  usr/bin/ls\n", good);
+    put("var/lib/dpkg/info/coreutils.md5sums", list);
+    free(list);
+    snprintf(p, sizeof(p), "%s/var/lib/dpkg/info/evil.md5sums", g_root);
+    ASSERT_INT_EQ(mkfifo(p, 0600), 0, "mkfifo md5sums");
+    put("usr/lib/sysimage/rpm/x", "");
+    snprintf(p, sizeof(p), "%s/usr/lib/sysimage/rpm/rpmdb.sqlite", g_root);
+    ASSERT_INT_EQ(mkfifo(p, 0600), 0, "mkfifo rpmdb");
+
+    pkg_scan_result_t *res = calloc(1, sizeof(*res));
+    ASSERT_INT_EQ(pkg_integrity_scan_rootfs(g_root, res), BOOTO_ERR_IO, "FIFOs make the engine error, not hang");
+    ASSERT_INT_EQ(res->files_checked, 1, "Line after a 10000-byte line still checked");
+    ASSERT_INT_EQ(res->threats_detected, 0, "Clean ls passes");
+    ASSERT_INT_EQ(res->files_unreadable, 2, "FIFO md5sums and FIFO rpmdb counted unreadable");
+
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s/var' '%s/usr' && ln -s /var '%s/var'", g_root, g_root, g_root);
+    ASSERT_INT_EQ(system(cmd), 0, "plant /var -> /var");
+    memset(res, 0, sizeof(*res));
+    pkg_integrity_scan_rootfs(g_root, res);
+    ASSERT_INT_EQ(res->packages_checked, 0, "Intermediate symlink never reaches the live dpkg/pacman database");
+    free(res);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_root);
+    ASSERT_INT_EQ(system(cmd), 0, "cleanup");
+    TEST_PASS("test_hostile_db_files");
+}
+
 int main(void) {
     printf("\n--- Running Package Integrity Tests ---\n");
     test_md5_vectors();
@@ -280,6 +316,7 @@ int main(void) {
     test_no_dpkg_database();
     test_pacman_mtree();
     test_rpm_sqlite();
+    test_hostile_db_files();
     TEST_SUMMARY();
     return 0;
 }

@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A ransom note whose last bytes are `.onion` is now flagged, and an event log chunk claiming record ids 0 to 2^64-1 no longer counts as holding no events.
 - The ESP scan no longer follows a symlink to a file (on an ext4 `/boot/efi` it can point outside the target), scans files whose path is longer than 512 bytes instead of skipping them, and strips a trailing `/` from the ESP path.
 - A target `/boot/efi` symlink is resolved inside the target, so `/boot/efi -> /run/live/medium/EFI` cannot point the UEFI scan at the live USB. A scan aimed directly at an ESP partition now inspects it instead of reporting UEFI N/A, and an ESP path longer than 118 characters is no longer truncated.
+- The package engine opens the dpkg, pacman and rpm databases inside the target only, so a symlinked `/var` or `/var/lib` cannot point it at the live system's database. A FIFO planted as a md5sums list, mtree or `rpmdb.sqlite` is counted unreadable instead of hanging the scan, md5sums lists over 64 MiB are refused, an overlong line no longer grows memory without bound, and the rpm database is found when the target is `/`.
 
 ## [1.12.2-beta] - 2026-11-22
 
