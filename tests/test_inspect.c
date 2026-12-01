@@ -114,6 +114,16 @@ static void test_symlink_escape_refused(void) {
     TEST_PASS("test_symlink_escape_refused");
 }
 
+static void test_read_error_leaves_slot_free(void) {
+    TEST_START("test_read_error_leaves_slot_free");
+    /* /proc/self/mem is a regular file whose page 0 is unmapped: pread fails with EIO. */
+    ASSERT_INT_EQ(inspect_capture(NULL, "/proc/self/mem", 4096, &g_s), BOOTO_ERR_IO, "unreadable file fails");
+    ASSERT_TRUE(g_s.path[0] == '\0', "failed capture leaves no path behind");
+    ASSERT_INT_EQ(inspect_capture(NULL, "/proc/self/exe", 4096, &g_s), BOOTO_OK, "next file still captured");
+    ASSERT_STR_EQ(g_s.path, "/proc/self/exe", "slot holds the readable file");
+    TEST_PASS("test_read_error_leaves_slot_free");
+}
+
 /* Every truncation and a hostile section count / header offset must stay inside the sample (ASan in CI). */
 static void test_truncated_pe(void) {
     TEST_START("test_truncated_pe");
@@ -142,6 +152,7 @@ int main(void) {
     test_hex_row();
     test_elf_and_mbr();
     test_symlink_escape_refused();
+    test_read_error_leaves_slot_free();
     test_truncated_pe();
     TEST_SUMMARY();
 }
