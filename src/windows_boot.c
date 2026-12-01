@@ -498,7 +498,10 @@ static void check_ransom_dir(winboot_scan_result_t *res, const char *dir) {
     static const char *const docs[] = { "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "jpg", "jpeg", "png", "txt",
                                         "csv", "rtf", "odt", "zip", "mp4", "mp3", "sql", "db" };
     static const char *const benign[] = { "lnk", "tmp", "bak", "old", "orig", "part", "crdownload", "download", "url",
-                                          "sig", "asc", "gpg", "sha256", "md5", "7z", "gz", "rar", "xz", "ini" };
+                                          "sig", "asc", "gpg", "sha256", "md5", "7z", "gz", "rar", "xz", "ini",
+                                          // sidecars, subtitles, metadata, signatures and archives beside real files
+                                          "json", "xml", "xmp", "aae", "srt", "vtt", "sub", "ass", "nfo", "torrent",
+                                          "meta", "import", "p7s", "p7m", "sha1", "sha512", "bz2", "zst", "lz4", "tar" };
     static const char *const note_words[] = { "decrypt", "restore", "recover", "ransom", "readme", "read_me", "how_to",
                                               "how-to", "unlock" };
     static const char *const note_ext[] = { "txt", "html", "htm", "hta" };

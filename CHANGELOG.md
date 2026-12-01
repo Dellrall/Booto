@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Arch, a changed file that pacman lists under `%BACKUP%` (such as `/boot/syslinux/syslinux.cfg`) is MEDIUM instead of CRITICAL; other changed package files stay CRITICAL.
 - The sample Image File Execution Options key a clean Windows install ships (`Your Image File Name Here without a path`, `Debugger = ntsd -d`) is no longer reported as `WIN_IFEO_DEBUGGER`; another debugger under that key, or a debugger on a real program, still is.
 - WinRE and Windows Setup BCD entries that load `\Windows\system32\boot\winload.efi` (or `.exe`) are no longer reported as a changed Windows loader; any other loader path is still CRITICAL.
+- `WIN_RANSOM_ENCRYPTED` no longer counts sidecar, subtitle, metadata, signature and archive files beside real documents (`.jpg.xmp`, `.jpg.json`, `.mp4.srt`, `.pdf.p7s`, `.png.import`, `.pdf.zst`, ...); ransomware extensions such as `.docx.locked` and `.pdf.enc` are still reported.
 
 ## [1.12.3-beta] - 2026-12-02
 
