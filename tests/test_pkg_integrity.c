@@ -183,6 +183,51 @@ static void test_pacman_mtree(void) {
     TEST_PASS("test_pacman_mtree");
 }
 
+/* pacman %BACKUP% (desc): an edited syslinux.cfg is MEDIUM; a trojaned binary beside it stays CRITICAL. */
+static void test_pacman_backup(void) {
+    TEST_START("test_pacman_backup");
+    make_root();
+    char orig[65], mtree[1024], cmd[400], desc[512];
+    sha256_buffer_hex((const uint8_t *)"original\n", 9, orig);
+    put("boot/syslinux/syslinux.cfg", "admin edit\n");
+    put("usr/bin/extlinux", "trojaned\n");
+    put("usr/lib/syslinux/bios/ldlinux.c32", "trojaned\n");
+    snprintf(mtree, sizeof(mtree),
+             "#mtree\n./boot/syslinux/syslinux.cfg sha256digest=%s\n./usr/bin/extlinux sha256digest=%s\n"
+             "./usr/lib/syslinux/bios/ldlinux.c32 sha256digest=%s\n",
+             orig, orig, orig);
+    put("var/lib/pacman/local/syslinux-6-1/mtree.txt", mtree);
+    /* ldlinux.c32 follows the blank line ending %BACKUP%; extlinux is only a prefix of a listed path. */
+    snprintf(desc, sizeof(desc),
+             "%%NAME%%\nsyslinux\n\n%%BACKUP%%\nboot/syslinux/syslinux.cfg\t0123\nusr/bin/extlinux.conf\tab\n\n"
+             "usr/lib/syslinux/bios/ldlinux.c32\tab\n");
+    put("var/lib/pacman/local/syslinux-6-1/desc", desc);
+    snprintf(cmd, sizeof(cmd), "gzip -nc '%s/var/lib/pacman/local/syslinux-6-1/mtree.txt' > '%s/var/lib/pacman/local/syslinux-6-1/mtree'",
+             g_root, g_root);
+    ASSERT_INT_EQ(system(cmd), 0, "gzip mtree");
+
+    pkg_scan_result_t *res = calloc(1, sizeof(*res));
+    ASSERT_INT_EQ(pkg_integrity_scan_rootfs(g_root, res), BOOTO_OK, "Scan succeeds");
+    ASSERT_INT_EQ(res->threats_detected, 3, "All three changed files reported");
+    ASSERT_INT_EQ(res->findings[0].severity, SEVERITY_MEDIUM, "Backup config file MEDIUM");
+    ASSERT_INT_EQ(res->findings[1].severity, SEVERITY_CRITICAL, "Prefix of a backup path is not a backup: CRITICAL");
+    ASSERT_INT_EQ(res->findings[2].severity, SEVERITY_CRITICAL, "Path past the BACKUP section: CRITICAL");
+
+    /* Hostile desc files: no section, section at EOF without newline, no tab. Parsed in bounds (ASan). */
+    static const char *const hostile[] = {"", "%BACKUP%", "%BACKUP%\n", "%BACKUP%\nboot/syslinux/syslinux.cfg",
+                                          "x\n%BACKUP%\n/boot/syslinux/syslinux.cfg\t"};
+    for (size_t i = 0; i < sizeof(hostile) / sizeof(hostile[0]); i++) {
+        put("var/lib/pacman/local/syslinux-6-1/desc", hostile[i]);
+        ASSERT_INT_EQ(pkg_integrity_scan_rootfs(g_root, res), BOOTO_OK, "Hostile desc scanned");
+        ASSERT_INT_EQ(res->findings[0].severity, i == 4 ? SEVERITY_MEDIUM : SEVERITY_CRITICAL,
+                      "Only a tab-terminated backup path downgrades; a leading slash is accepted");
+    }
+    free(res);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_root);
+    ASSERT_INT_EQ(system(cmd), 0, "cleanup");
+    TEST_PASS("test_pacman_backup");
+}
+
 typedef struct {
     uint8_t index[16 * 12], data[2048];
     uint32_t il, dl;
@@ -441,6 +486,7 @@ int main(void) {
     test_dpkg_usrmerge_diversion();
     test_no_dpkg_database();
     test_pacman_mtree();
+    test_pacman_backup();
     test_rpm_sqlite();
     test_rpm_file_flags();
     test_hostile_db_files();

@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Shell profiles no longer report `unset LD_PRELOAD`, `LD_PRELOAD=""` or `LD_PRELOAD` in a comment, and `curl ... || bash` or `| sh_helper` is no longer read as fetched code piped into a shell.
 - Package integrity on Fedora/RHEL no longer flags the 32-bit copies of multilib files that rpm never installed, `%ghost` files, `%verify(not md5)` caches such as `gconv-modules.cache`, or `alternatives` symlinks such as `/usr/bin/ld -> /etc/alternatives/ld`; an alternatives link into `/tmp`, `/var/tmp`, `/dev/shm` or a hidden path is still CRITICAL. A changed rpm `%config` file is MEDIUM instead of CRITICAL; package findings now carry their own severity.
 - A dpkg diversion now matches across usrmerge paths: an md5sums entry `bin/sh` is skipped when `/usr/bin/sh` is diverted (and the reverse), instead of being flagged on Debian 12 and Ubuntu.
+- On Arch, a changed file that pacman lists under `%BACKUP%` (such as `/boot/syslinux/syslinux.cfg`) is MEDIUM instead of CRITICAL; other changed package files stay CRITICAL.
 
 ## [1.12.3-beta] - 2026-12-02
 
