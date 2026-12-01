@@ -70,6 +70,14 @@ static void nonresident(unsigned i, uint8_t clusters, uint8_t lcn, uint64_t size
     a[0x40] = 0x11, a[0x41] = clusters, a[0x42] = lcn;
 }
 
+/* Non-resident $DATA with the raw run list @p runs (terminator added). */
+static void runlist(unsigned i, const uint8_t *runs, uint32_t n, uint64_t size) {
+    uint8_t *a = attr(i, 0x80, 0x40 + n + 1, true);
+    put16(a + 0x20, 0x40);
+    put64(a + 0x30, size);
+    memcpy(a + 0x40, runs, n);
+}
+
 /* End marker, then the update sequence: sector tails get USN 1, their bytes move to the array. */
 static void end(unsigned i, bool bad_fixup) {
     uint8_t *r = rec(i);
@@ -91,13 +99,18 @@ static void build_volume(const char *path) {
     put64(g_vol + 0x30, MFT_LCN);
     g_vol[0x40] = 0xF6;  // 2^10 = 1024-byte records
 
-    begin(0, 1), file_name(0, "$MFT"), nonresident(0, 2, MFT_LCN, 8 * RS), end(0, false);
+    begin(0, 1), file_name(0, "$MFT"), nonresident(0, 3, MFT_LCN, 12 * RS), end(0, false);
     begin(1, 0), file_name(1, "note.txt"), resident(1, 0x80, "secret plan", 11), end(1, false);
     begin(2, 0), file_name(2, "big.bin"), nonresident(2, 2, DATA_LCN, 5000), end(2, false);
     begin(3, 1), file_name(3, "live.txt"), resident(3, 0x80, "in use", 6), end(3, false);
     begin(4, 0), resident(4, 0x20, "", 0), file_name(4, "split.dat"), resident(4, 0x80, "x", 1), end(4, false);
     begin(5, 0), file_name(5, "../evil"), resident(5, 0x80, "e", 1), end(5, false);
     begin(6, 0), file_name(6, "torn.txt"), resident(6, 0x80, "t", 1), end(6, true);
+    begin(7, 0), file_name(7, "short.bin"), nonresident(7, 1, DATA_LCN, 5000), end(7, false);
+    static const uint8_t holey[] = {0x01, 1, 0x11, 1, DATA_LCN};  // one sparse cluster, then one real
+    begin(8, 0), file_name(8, "holey.bin"), runlist(8, holey, sizeof(holey), 2 * CS), end(8, false);
+    static const uint8_t wrap[] = {0x08, 0, 0, 0, 0, 0, 0, 0x10, 0, 0x11, 1, DATA_LCN};  // 2^52 sparse clusters
+    begin(9, 0), file_name(9, "wrap.bin"), runlist(9, wrap, sizeof(wrap), 100), end(9, false);
     for (unsigned k = 0; k < 5000; k++) g_vol[DATA_LCN * CS + k] = (uint8_t)(k * 13);
 
     FILE *fp = fopen(path, "wb");
@@ -124,13 +137,21 @@ static void test_undelete(void) {
     mkdir(out, 0700);
     ntfs_undelete_result_t r;
     ASSERT_INT_EQ(ntfs_undelete(vol, out, &r), BOOTO_OK, "undelete runs");
-    ASSERT_TRUE(r.records == 8 && r.deleted == 4 && r.recovered == 3 && r.skipped == 1, "counts: 8 read, 4 deleted, 3 recovered, attribute list skipped");
+    ASSERT_TRUE(r.records == 12 && r.deleted == 7 && r.recovered == 5 && r.skipped == 2,
+                "counts: 12 read, 7 deleted, 5 recovered, attribute list and wrapping runs skipped");
 
     uint8_t buf[8192];
     ASSERT_TRUE(slurp("1_note.txt.recovered", buf, sizeof(buf)) == 11 && memcmp(buf, "secret plan", 11) == 0,
                 "resident data recovered");
     ASSERT_TRUE(slurp("2_big.bin.recovered", buf, sizeof(buf)) == 5000 && memcmp(buf, g_vol + DATA_LCN * CS, 5000) == 0,
                 "non-resident data recovered to its real size");
+    ASSERT_TRUE(slurp("7_short.bin.recovered", buf, sizeof(buf)) == CS && memcmp(buf, g_vol + DATA_LCN * CS, CS) == 0,
+                "runs ending before the size keep the clusters they hold");
+    static uint8_t zero[CS];
+    ASSERT_TRUE(slurp("8_holey.bin.recovered", buf, sizeof(buf)) == 2 * CS && memcmp(buf, zero, CS) == 0 &&
+                    memcmp(buf + CS, g_vol + DATA_LCN * CS, CS) == 0,
+                "a sparse run comes out as zeros before the real cluster");
+    ASSERT_TRUE(slurp("9_wrap.bin.recovered", buf, sizeof(buf)) == 0, "a sparse run that wraps 64 bits is refused");
     ASSERT_TRUE(slurp("5_.._evil.recovered", buf, sizeof(buf)) == 1, "a path in the name stays inside the folder");
     ASSERT_TRUE(slurp("3_live.txt.recovered", buf, sizeof(buf)) == 0, "an in-use file is not copied");
     ASSERT_TRUE(slurp("6_torn.txt.recovered", buf, sizeof(buf)) == 0, "a record with bad fixups is ignored");
