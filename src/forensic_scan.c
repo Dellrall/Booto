@@ -172,6 +172,7 @@ bool forensic_scan_finding(const forensic_scan_report_t *r, int i, scan_finding_
     if (i < n) {
         const initramfs_finding_t *s = &r->initramfs.findings[i];
         f->engine = SCAN_MOD_INITRAMFS;
+        f->severity = s->severity;
         snprintf(f->name, sizeof(f->name), "%s", s->threat_name);
         snprintf(f->where, sizeof(f->where), "%.255s line %u", s->file_path, (unsigned)s->line_number);
         snprintf(f->rule, sizeof(f->rule), "Pattern: %s", s->matched_pattern);
@@ -613,10 +614,10 @@ booto_error_t forensic_scan_run(const char *target_dev, const char *rootfs_dir, 
     return BOOTO_OK;
 }
 
-/* Initramfs findings carry no severity: each is confirmed tampering, so CRITICAL. */
 static booto_severity_t highest_severity(const forensic_scan_report_t *r) {
-    if (r->initramfs.threats_detected) return SEVERITY_CRITICAL;
     booto_severity_t max = SEVERITY_INFO;
+    for (int i = 0; i < r->initramfs.threats_detected && i < MAX_INITRAMFS_THREATS; i++)
+        if (r->initramfs.findings[i].severity > max) max = r->initramfs.findings[i].severity;
     for (int i = 0; i < r->pkg.threats_detected && i < MAX_PKG_THREATS; i++)
         if (r->pkg.findings[i].severity > max) max = r->pkg.findings[i].severity;
     for (int i = 0; i < r->preload.threats_detected && i < MAX_PRELOAD_THREATS; i++)

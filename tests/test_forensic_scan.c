@@ -256,6 +256,13 @@ static void test_highest_severity(void) {
     memset(r, 0, sizeof(*r));
     forensic_scan_fill_case_summary(r, "CASE-S", "tester", &sum);
     ASSERT_STR_EQ(sum.highest_severity, "NONE", "No threats: NONE");
+    r->initramfs.threats_detected = r->total_threats = 1;
+    r->initramfs.findings[0].severity = SEVERITY_MEDIUM;
+    forensic_scan_fill_case_summary(r, "CASE-S", "tester", &sum);
+    ASSERT_STR_EQ(sum.highest_severity, "MEDIUM", "A lone MEDIUM initramfs finding (kexec -l) is MEDIUM");
+    r->initramfs.findings[0].severity = SEVERITY_CRITICAL;
+    forensic_scan_fill_case_summary(r, "CASE-S", "tester", &sum);
+    ASSERT_STR_EQ(sum.highest_severity, "CRITICAL", "A reverse shell in the initramfs is CRITICAL");
     free(r);
     TEST_PASS("test_highest_severity");
 }

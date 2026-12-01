@@ -24,19 +24,21 @@ typedef struct {
     const char *threat_name;
     const char *description;
     bool needs_shell_pipe; /* also needs "| sh" / "| bash" on the line: a download alone is normal (dracut livenet) */
+    booto_severity_t severity;
 } script_audit_rule_t;
 
 static const script_audit_rule_t G_SCRIPT_RULES[] = {
-    { "/dev/tcp/",               "Reverse Shell Payload",           "Network socket redirection (/dev/tcp/) in boot script", false },
-    { "/dev/udp/",               "Reverse Shell Payload",           "Network socket redirection (/dev/udp/) in boot script", false },
-    { "bash -i",                 "Interactive Reverse Shell",       "Spawning interactive bash shell in initramfs", false },
-    { "nc -e",                   "Netcat Backdoor",                 "Netcat executable execution flag in boot script", false },
-    { "mkfifo /tmp/",            "FIFO Pipe Shell Backdoor",        "Named pipe allocation in temp space for reverse shell", false },
-    { "curl ",                   "Remote Payload Fetcher",          "Boot script downloads a script and runs it in a shell", true },
-    { "wget ",                   "Remote Payload Fetcher",          "Boot script downloads a script and runs it in a shell", true },
-    { "insmod /dev/shm",         "Ramdisk LKM Injection",           "Direct kernel module loading from shared memory", false },
-    { "insmod /tmp",             "Temp LKM Injection",              "Direct kernel module loading from temporary directory", false },
-    { "kexec -l",                "Untrusted Kernel Re-execution",   "kexec dynamic kernel swap during boot sequence", false }
+    { "/dev/tcp/",               "Reverse Shell Payload",           "Network socket redirection (/dev/tcp/) in boot script", false, SEVERITY_CRITICAL },
+    { "/dev/udp/",               "Reverse Shell Payload",           "Network socket redirection (/dev/udp/) in boot script", false, SEVERITY_CRITICAL },
+    { "bash -i",                 "Interactive Reverse Shell",       "Spawning interactive bash shell in initramfs", false, SEVERITY_CRITICAL },
+    { "nc -e",                   "Netcat Backdoor",                 "Netcat executable execution flag in boot script", false, SEVERITY_CRITICAL },
+    { "mkfifo /tmp/",            "FIFO Pipe Shell Backdoor",        "Named pipe allocation in temp space for reverse shell", false, SEVERITY_CRITICAL },
+    { "curl ",                   "Remote Payload Fetcher",          "Boot script downloads a script and runs it in a shell", true, SEVERITY_CRITICAL },
+    { "wget ",                   "Remote Payload Fetcher",          "Boot script downloads a script and runs it in a shell", true, SEVERITY_CRITICAL },
+    { "insmod /dev/shm",         "Ramdisk LKM Injection",           "Direct kernel module loading from shared memory", false, SEVERITY_CRITICAL },
+    { "insmod /tmp",             "Temp LKM Injection",              "Direct kernel module loading from temporary directory", false, SEVERITY_CRITICAL },
+    // kdump and fast-reboot setups also load a kernel with kexec -l: worth a look, not proof of a bootkit.
+    { "kexec -l",                "Untrusted Kernel Re-execution",   "kexec dynamic kernel swap during boot sequence", false, SEVERITY_MEDIUM }
 };
 
 static const size_t G_SCRIPT_RULES_COUNT = sizeof(G_SCRIPT_RULES) / sizeof(G_SCRIPT_RULES[0]);
@@ -46,6 +48,8 @@ static const size_t G_SCRIPT_RULES_COUNT = sizeof(G_SCRIPT_RULES) / sizeof(G_SCR
 /* The kernel unpacks one compression layer per segment (init/initramfs.c); one layer also caps RAM at one INITRD_DECOMP_CAP. */
 #define CPIO_MAX_DECOMP_DEPTH 1
 #define INITRD_DECOMP_CAP   ((size_t)1024 * 1024 * 1024)
+/* Dracut images with GPU firmware pass 150 MiB; 512 MiB read plus one INITRD_DECOMP_CAP bounds the RAM used. */
+#define INITRD_FILE_CAP     (512L * 1024 * 1024)
 
 typedef struct {
     uint8_t magic[6];
@@ -92,6 +96,7 @@ static bool mem_contains(const char *hay, size_t hay_len, const char *needle) {
 }
 
 static void add_initramfs_threat(initramfs_scan_result_t *result,
+                                booto_severity_t severity,
                                 const char *file_path,
                                 const char *threat_name,
                                 const char *pattern,
@@ -100,6 +105,7 @@ static void add_initramfs_threat(initramfs_scan_result_t *result,
     if (!result || result->threats_detected >= MAX_INITRAMFS_THREATS) return;
 
     initramfs_finding_t *f = &result->findings[result->threats_detected++];
+    f->severity = severity;
     snprintf(f->file_path, sizeof(f->file_path), "%s", file_path ? file_path : "");
     snprintf(f->threat_name, sizeof(f->threat_name), "%s", threat_name ? threat_name : "Initramfs Anomaly");
     snprintf(f->matched_pattern, sizeof(f->matched_pattern), "%s", pattern ? pattern : "");
@@ -125,6 +131,10 @@ static bool pipes_to_shell(const char *line, size_t len) {
 }
 
 static void audit_script_content(const char *file_name, const char *content, size_t len, initramfs_scan_result_t *result) {
+    // A compiled binary (ELF goes to YARA) is not a script. A NUL only marks one when there is no "#!": dash and
+    // busybox ash run past NUL bytes, so "#!/bin/sh\n\0..." stays a script.
+    if (len >= 4 && memcmp(content, "\x7f" "ELF", 4) == 0) return;
+    if (!(len >= 2 && content[0] == '#' && content[1] == '!') && memchr(content, '\0', len < 512 ? len : 512)) return;
     result->scripts_audited++;
 
     const char *ptr = content;
@@ -143,7 +153,7 @@ static void audit_script_content(const char *file_name, const char *content, siz
                 const script_audit_rule_t *rule = &G_SCRIPT_RULES[r];
                 if (mem_contains(ptr, line_len, rule->pattern) &&
                     (!rule->needs_shell_pipe || pipes_to_shell(ptr, line_len))) {
-                    add_initramfs_threat(result, file_name, rule->threat_name, rule->pattern, line_no, rule->description);
+                    add_initramfs_threat(result, rule->severity, file_name, rule->threat_name, rule->pattern, line_no, rule->description);
                 }
             }
         }
@@ -208,7 +218,7 @@ static booto_error_t parse_cpio_archive(const uint8_t *buf, size_t len, size_t b
         yara_match_t m[YARA_MAX_MATCHES];
         int n = 0;
         if (filesize >= 4 && memcmp(data, "\x7f" "ELF", 4) == 0) yara_scan_buffer(data, filesize, m, YARA_MAX_MATCHES, &n);
-        for (int k = 0; k < n; k++) add_initramfs_threat(result, file_name, "YARA Rule Match", m[k].rule, 0, m[k].description);
+        for (int k = 0; k < n; k++) add_initramfs_threat(result, m[k].severity, file_name, "YARA Rule Match", m[k].rule, 0, m[k].description);
 
         if (strstr(file_name, "init") || strstr(file_name, ".sh") ||
             strstr(file_name, "scripts/") || strstr(file_name, "conf/")) {
@@ -313,7 +323,7 @@ booto_error_t initramfs_audit_file(const char *initrd_path, initramfs_scan_resul
     long fsize = ftell(fp);
     fseek(fp, 0, SEEK_SET);
 
-    if (fsize <= 0 || fsize > 150 * 1024 * 1024) {
+    if (fsize <= 0 || fsize > INITRD_FILE_CAP) {
         fclose(fp);
         return BOOTO_ERR_CORRUPT_DATA;
     }
