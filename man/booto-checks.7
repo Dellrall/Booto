@@ -388,10 +388,17 @@ entry adds a library directory in a temporary or hidden path.
 .TP
 .B PERSIST_SYSTEMD_EXEC
 A systemd unit runs a program from a temporary or hidden path, or code it
-fetched.
+fetched. Only programs are checked (the executable after the
+.BR - @+!:
+prefixes, later commands, and the
+.B sh -c
+payload); a temporary or hidden path passed as an argument
+(\fIrm -f /usr/lib/sysimage/rpm/.rebuilddb\fR) is not reported.
 .TP
 .B PERSIST_CRON
-A cron job or boot script does the same.
+A cron job or boot script does the same. The schedule, user field and
+.I VAR=value
+assignments are skipped before the program is checked.
 .TP
 .B PERSIST_SHELL_PROFILE
 A shell profile starts by running a temporary-path program, fetched code, or
