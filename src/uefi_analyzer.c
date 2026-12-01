@@ -357,14 +357,14 @@ static bool ext_is_efi(const char *name) {
 booto_error_t uefi_inspect_efi_file(const char *efi_path, uefi_scan_result_t *result) {
     if (!efi_path || !result) return BOOTO_ERR_INVALID_ARG;
 
-    result->efi_files_scanned++;
-
     pe_efi_info_t pe;
     booto_error_t err = uefi_parse_pe_file(efi_path, &pe);
     if (err != BOOTO_OK) {
         LOG_WARN("Could not parse PE/COFF file '%s' (err: %d)", efi_path, err);
+        result->files_unreadable++;
         return err;
     }
+    result->efi_files_scanned++;
 
     // 1. Check if binary is explicitly revoked in Secure Boot DBX
     if (pe.is_revoked_dbx) {
@@ -411,6 +411,16 @@ booto_error_t uefi_inspect_efi_file(const char *efi_path, uefi_scan_result_t *re
                         ext_is_efi(base) ? "Authenticode signature is intact but the image was modified after signing (patched loader)"
                                          : "Signed PE that is not a .efi file fails its image hash: firmware update capsules "
                                            "(Dell .rcv) do; a patched loader renamed to hide does too");
+    } else if (pe.authenticode_state == AUTHENTICODE_UNSUPPORTED && pe.subsystem >= 10 && pe.subsystem <= 13) {
+        // Only a SHA-1 (or SHA-384) signature: booto cannot check it covers this image, so it vouches for nothing.
+        add_uefi_threat(result,
+                        "Unverifiable Authenticode Signature",
+                        efi_path,
+                        pe.sha256,
+                        "UEFI_AUTHENTICODE_UNSUPPORTED",
+                        first_stage && pe.machine_type != 0x14c ? SEVERITY_HIGH : SEVERITY_MEDIUM,
+                        "Signed only with a digest booto does not re-hash (SHA-1 or SHA-384): the signature is not "
+                        "known to cover this image");
     } else if (pe.authenticode_state == AUTHENTICODE_INVALID) {
         add_uefi_threat(result,
                         "Invalid Authenticode Signature",
@@ -539,13 +549,16 @@ static void scan_esp_dir_recursive(const char *base_path, size_t root_len, uefi_
 
 booto_error_t uefi_inspect_esp_directory(const char *esp_dir, uefi_scan_result_t *result) {
     if (!esp_dir || !result) return BOOTO_ERR_INVALID_ARG;
-    booto_error_t rules_err = yara_rules_status();
+    // Per-file errors are counted during the walk; unusable rules fail the whole engine.
+    const rules_dbx_set_t *dbx;
+    booto_error_t rules_err = rules_get_dbx(&dbx);
+    if (rules_err == BOOTO_OK) rules_err = yara_rules_status();
     if (rules_err != BOOTO_OK) return rules_err;
 
     LOG_INFO("Scanning EFI System Partition (ESP) at: %s", esp_dir);
     scan_esp_dir_recursive(esp_dir, strlen(esp_dir), result, 0);
 
-    LOG_INFO("ESP scan complete: %d EFI files inspected, %d bootkits/anomalies flagged",
-             result->efi_files_scanned, result->bootkits_detected);
+    LOG_INFO("ESP scan complete: %d EFI files inspected, %d unreadable, %d bootkits/anomalies flagged",
+             result->efi_files_scanned, result->files_unreadable, result->bootkits_detected);
     return BOOTO_OK;
 }

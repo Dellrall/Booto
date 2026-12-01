@@ -65,6 +65,7 @@ typedef struct {
 
 typedef struct {
     int efi_files_scanned;
+    int files_unreadable;          /* MZ files that could not be read or parsed: the scan is incomplete */
     int bootkits_detected;
     uefi_threat_finding_t findings[MAX_UEFI_THREATS];
 } uefi_scan_result_t;

@@ -200,6 +200,9 @@ static void test_suspicious_verdict(void) {
     forensic_scan_report_t *r = calloc(1, sizeof(*r));
     for (int i = 0; i < SCAN_MOD_COUNT; i++) r->status[i] = SCAN_STATUS_OK;
     ASSERT_INT_EQ(forensic_scan_verdict(r), SCAN_VERDICT_CLEAN, "No findings, all engines ran: CLEAN");
+    r->uefi.files_unreadable = 1;
+    ASSERT_INT_EQ(forensic_scan_verdict(r), SCAN_VERDICT_INCOMPLETE, "An unreadable EFI file is INCOMPLETE, not CLEAN");
+    r->uefi.files_unreadable = 0;
     r->winboot.threats_detected = 1;
     r->winboot.findings[0].severity = SEVERITY_MEDIUM;
     r->total_threats = 1;
