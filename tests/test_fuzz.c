@@ -181,9 +181,11 @@ static void elf_sym(uint8_t *b, size_t idx, uint32_t name, uint8_t st_info, uint
 }
 
 static size_t build_elf(uint8_t *b) {
-    static const char shstrtab[] = "\0.shstrtab\0.symtab\0.strtab\0.modinfo\0.text";
+    // .strtab renamed: the parser must follow symtab.sh_link, as the kernel does.
+    static const char shstrtab[] = "\0.shstrtab\0.symtab\0.strtaX\0.modinfo\0.text";
     static const char strtab[] = "\0sys_call_table\0init_module\0hide_pid";
-    static const char modinfo[] = "license=GPL\0author=fuzz\0description=seed\0vermagic=6.1.0 SMP\0srcversion=ABC\0depends=";
+    // NUL padding before license= must be skipped, not read as the end.
+    static const char modinfo[] = "author=x\0\0\0license=GPL\0author=fuzz\0description=seed\0vermagic=6.1.0 SMP\0srcversion=ABC\0depends=";
 
     memset(b, 0, FUZZ_MAX_LEN);
     b[0] = 0x7F; b[1] = 'E'; b[2] = 'L'; b[3] = 'F';

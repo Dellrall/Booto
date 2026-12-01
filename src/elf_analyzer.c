@@ -53,7 +53,14 @@ void elf_parse_modinfo(const char *data, size_t size, elf_modinfo_t *out) {
     out->has_modinfo = true;
     /* elf_modinfo_entry returns 0 or at most size - off, so off never passes size. */
     size_t off = 0, n;
-    while (off < size && (n = elf_modinfo_entry(data + off, size - off, out)) != 0) off += n;
+    while (off < size) {
+        if (data[off] == '\0') {  // alignment padding between entries (\0\0), not the end of the section
+            off++;
+            continue;
+        }
+        if ((n = elf_modinfo_entry(data + off, size - off, out)) == 0) break;
+        off += n;
+    }
 }
 
 booto_error_t elf_parse_buffer(const uint8_t *buf, size_t len, elf_binary_info_t *info) {
@@ -112,7 +119,7 @@ booto_error_t elf_parse_buffer(const uint8_t *buf, size_t len, elf_binary_info_t
         }
     }
 
-    // 4. Record Section Headers
+    // 4. Record Section Headers: walk all of them, so tables past MAX_ELF_SECTIONS are still found.
     info->section_count = (ehdr->e_shnum > MAX_ELF_SECTIONS) ? MAX_ELF_SECTIONS : (int)ehdr->e_shnum;
 
     Elf64_Shdr symtab_copy, strtab_copy, modinfo_copy;
@@ -120,33 +127,47 @@ booto_error_t elf_parse_buffer(const uint8_t *buf, size_t len, elf_binary_info_t
     const Elf64_Shdr *strtab_hdr = NULL;
     const Elf64_Shdr *modinfo_hdr = NULL;
 
-    for (int i = 0; i < info->section_count; i++) {
+    for (int i = 0; i < (int)ehdr->e_shnum; i++) {
         Elf64_Shdr sh_copy;
         memcpy(&sh_copy, shdr_base + (size_t)i * sizeof(Elf64_Shdr), sizeof(sh_copy));
         const Elf64_Shdr *sh = &sh_copy;
-        elf_section_info_t *sec = &info->sections[i];
-
-        sec->type = sh->sh_type;
-        sec->flags = sh->sh_flags;
-        sec->offset = sh->sh_offset;
-        sec->size = sh->sh_size;
-        sec->addr = sh->sh_addr;
+        char name[sizeof(info->sections[0].name)];
 
         if (shstrtab && sh->sh_name < shstrtab_size) {
-            copy_table_string(sec->name, sizeof(sec->name), shstrtab, shstrtab_size, sh->sh_name);
+            copy_table_string(name, sizeof(name), shstrtab, shstrtab_size, sh->sh_name);
         } else {
-            snprintf(sec->name, sizeof(sec->name), "section_%d", i);
+            snprintf(name, sizeof(name), "section_%d", i);
+        }
+
+        if (i < MAX_ELF_SECTIONS) {
+            elf_section_info_t *sec = &info->sections[i];
+            sec->type = sh->sh_type;
+            sec->flags = sh->sh_flags;
+            sec->offset = sh->sh_offset;
+            sec->size = sh->sh_size;
+            sec->addr = sh->sh_addr;
+            memcpy(sec->name, name, sizeof(sec->name));
         }
 
         if (sh->sh_type == SHT_SYMTAB) {
             symtab_copy = sh_copy;
             symtab_hdr = &symtab_copy;
-        } else if (sh->sh_type == SHT_STRTAB && strcmp(sec->name, ".strtab") == 0) {
+        } else if (sh->sh_type == SHT_STRTAB && strcmp(name, ".strtab") == 0) {
             strtab_copy = sh_copy;
             strtab_hdr = &strtab_copy;
-        } else if (strcmp(sec->name, ".modinfo") == 0) {
+        } else if (strcmp(name, ".modinfo") == 0) {
             modinfo_copy = sh_copy;
             modinfo_hdr = &modinfo_copy;
+        }
+    }
+
+    // The kernel's module loader takes the symbol names from symtab.sh_link, whatever that section is called.
+    if (symtab_hdr && symtab_hdr->sh_link != 0 && symtab_hdr->sh_link < ehdr->e_shnum) {
+        Elf64_Shdr linked;
+        memcpy(&linked, shdr_base + (size_t)symtab_hdr->sh_link * sizeof(Elf64_Shdr), sizeof(linked));
+        if (linked.sh_type == SHT_STRTAB) {
+            strtab_copy = linked;
+            strtab_hdr = &strtab_copy;
         }
     }
 

@@ -45,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A target `/boot/efi` symlink is resolved inside the target, so `/boot/efi -> /run/live/medium/EFI` cannot point the UEFI scan at the live USB. A scan aimed directly at an ESP partition now inspects it instead of reporting UEFI N/A, and an ESP path longer than 118 characters is no longer truncated.
 - The package engine opens the dpkg, pacman and rpm databases inside the target only, so a symlinked `/var` or `/var/lib` cannot point it at the live system's database. A FIFO planted as a md5sums list, mtree or `rpmdb.sqlite` is counted unreadable instead of hanging the scan, md5sums lists over 64 MiB are refused, an overlong line no longer grows memory without bound, and the rpm database is found when the target is `/`.
 - The preload and persistence engine resolves `/var/log/wtmp`, shell histories, `/home`, rootkit file indicators and the YARA sweep folders inside the target, so a planted `/home -> /`, `/var -> /` or absolute `/tmp` link cannot make it report files from the live system. Home directories are no longer skipped on filesystems that do not record entry types (XFS `ftype=0`).
+- A kernel module with more than 128 sections, a renamed `.strtab`, more than 2048 symbols or NUL padding before `license=` in `.modinfo` no longer hides its symbols or license from the LKM checks: the parser reads every section header, finds the symbol names through the symbol table's link as the kernel does, and reads up to 65536 symbols.
 
 ## [1.12.2-beta] - 2026-11-22
 
