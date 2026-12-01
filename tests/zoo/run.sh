@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Scans every zoo case and compares the engines that reported a threat with the case's `expect` file
-# ("clean", or the one engine that must fire). Exits non-zero on any miss or false alarm.
+# ("clean", or the one engine that must fire). "benign <exit>" cases are stock systems with expected MEDIUM findings:
+# the exit code and the sorted "<severity> <rule>" list from the JSON report must equal the case's rules file.
+# Exits non-zero on any miss or false alarm.
 #   run.sh <booto> <zoo dir>
 set -uo pipefail
 BOOTO="$1"
@@ -12,11 +14,21 @@ printf -- '-----------------------+---------------+--------------------------+--
 for dir in "${ZOO}"/*/; do
     name="$(basename "${dir}")"
     expect="$(cat "${dir}expect")"
-    out="$("${BOOTO}" -c -t "${dir}disk.img" -s "${dir}root" 2>/dev/null)"
+    report="$(mktemp -d)"
+    out="$("${BOOTO}" -c -t "${dir}disk.img" -s "${dir}root" -p "${report}" --case-id zoo 2>/dev/null)"
     rc=$?
+    got="$(python3 -c 'import json, sys
+for f in json.load(open(sys.argv[1]))["findings"]: print(f["severity"], f["rule"].split()[0])' "${report}/case_zoo.json" | sort)"
+    rm -rf "${report}"
     # Module table rows: "name | status | threats | note"; keep the names whose threat count is above zero.
     flagged="$(printf '%s\n' "${out}" | awk -F' *[|] *' 'NF >= 4 && $3 + 0 > 0 { printf "%s%s", sep, $1; sep = ", " }')"
-    if [ "${expect}" = clean ]; then
+    if [ "${expect%% *}" = benign ]; then
+        clean=$((clean + 1))
+        want_rc="${expect#benign }"
+        flagged="$(printf '%s\n' "${got}" | paste -sd, -)"
+        want="$(paste -sd, - < "${dir}rules")"
+        [ "${rc}" -eq 1 ] && alarms=$((alarms + 1))
+    elif [ "${expect}" = clean ]; then
         clean=$((clean + 1))
         want_rc=0
         want=""
