@@ -11,6 +11,7 @@
 
 #include "windows_boot.h"
 #include "uefi_analyzer.h"
+#include "rules_loader.h"
 #include "logger.h"
 #include "firmware_auditor.h"
 #include "reg_hive.h"
@@ -132,14 +133,14 @@ static void check_file(winboot_scan_result_t *res, const char *path, bool core) 
     booto_error_t e = uefi_parse_pe_file(path, &pe);
     res->files_checked++;
     if (e == BOOTO_ERR_CORRUPT_DATA) { add(res, path, NULL, SEVERITY_HIGH, "is not a valid PE image"); return; }
-    if (e != BOOTO_OK) { res->not_checked++; return; }
+    if (e != BOOTO_OK) { res->not_checked++; res->core_unverified += core; return; }
     switch (pe.authenticode_state) {
         case AUTHENTICODE_HASH_MISMATCH:
             add(res, path, &pe, SEVERITY_CRITICAL, "was changed after it was signed"); break;
         case AUTHENTICODE_INVALID:
             add(res, path, &pe, SEVERITY_HIGH, "has a signature that does not verify"); break;
         case AUTHENTICODE_UNSUPPORTED:
-            res->not_checked++; break;
+            res->not_checked++; res->core_unverified += core; break;
         case AUTHENTICODE_NONE:
             if (core) add(res, path, &pe, SEVERITY_HIGH, "has no embedded signature");
             else res->drivers_unsigned++;
@@ -594,7 +595,9 @@ booto_error_t winboot_scan_rootfs(const char *root, winboot_scan_result_t *res) 
     memset(res, 0, sizeof(*res));
     char s32[512], path[512];
     if (!system32(root, s32, sizeof(s32))) return BOOTO_ERR_NOT_FOUND;
-    booto_error_t rules_err = yara_rules_status();
+    const rules_dbx_set_t *dbx;
+    booto_error_t rules_err = rules_get_dbx(&dbx);
+    if (rules_err == BOOTO_OK) rules_err = yara_rules_status();
     if (rules_err != BOOTO_OK) return rules_err;
 
     for (size_t i = 0; i < sizeof(CORE) / sizeof(CORE[0]); i++)

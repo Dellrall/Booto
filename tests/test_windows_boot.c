@@ -6,6 +6,9 @@
 #include "forensic_scan.h"
 #include "windows_boot.h"
 #include "hive_fixture.h"
+#define build_pe fixture_build_pe  // this file has its own build_pe
+#include "pe_fixture.h"
+#undef build_pe
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -102,6 +105,33 @@ static void test_scan(void) {
     ASSERT_INT_EQ(winboot_scan_rootfs("/nonexistent", r), BOOTO_ERR_NOT_FOUND, "No Windows dir");
     free(r);
     TEST_PASS("test_scan");
+}
+
+/* A core file booto cannot verify (SHA-1 only) is no finding, but it is counted so the verdict cannot be CLEAN. */
+static void test_core_unverified(void) {
+    TEST_START("test_core_unverified");
+    static uint8_t b[0x2000];
+    EVP_PKEY *key = EVP_RSA_gen(2048);
+    X509 *cert = fixture_cert(key);
+    size_t len = sign_pe_ex(b, sizeof(b), key, cert, true, NULL, 0);
+    put("WINDOWS/system32/winload.efi", b, len);
+    winboot_scan_result_t *r = calloc(1, sizeof(*r));
+    ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
+    ASSERT_INT_EQ(r->core_unverified, 1, "SHA-1-only winload is unverified");
+    ASSERT_TRUE(!has_finding(r, "winload.efi", ""), "Unverified is not a finding");
+    len = sign_pe_ex(b, sizeof(b), key, cert, true, NULL, 0);
+    put("WINDOWS/system32/Drivers/sha1.sys", b, len);
+    char p[512];
+    snprintf(p, sizeof(p), "%s/WINDOWS/system32/winload.efi", g_root);
+    unlink(p);
+    ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
+    ASSERT_INT_EQ(r->core_unverified, 0, "A SHA-1-only driver is not a core file");
+    snprintf(p, sizeof(p), "%s/WINDOWS/system32/Drivers/sha1.sys", g_root);
+    unlink(p);
+    free(r);
+    X509_free(cert);
+    EVP_PKEY_free(key);
+    TEST_PASS("test_core_unverified");
 }
 
 /* Crypto-agile TCG log: Spec ID (SHA-256 only), then one EFI application event whose digest is `fill`. */
@@ -379,6 +409,7 @@ int main(void) {
     }
     test_windows_root();
     test_scan();
+    test_core_unverified();
     test_orchestrator();
     test_measured_boot();
     test_boot_start();

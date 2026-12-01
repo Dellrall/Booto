@@ -203,6 +203,9 @@ static void test_suspicious_verdict(void) {
     r->uefi.files_unreadable = 1;
     ASSERT_INT_EQ(forensic_scan_verdict(r), SCAN_VERDICT_INCOMPLETE, "An unreadable EFI file is INCOMPLETE, not CLEAN");
     r->uefi.files_unreadable = 0;
+    r->winboot.core_unverified = 1;
+    ASSERT_INT_EQ(forensic_scan_verdict(r), SCAN_VERDICT_INCOMPLETE, "An unverified Windows core file is INCOMPLETE");
+    r->winboot.core_unverified = 0;
     r->winboot.threats_detected = 1;
     r->winboot.findings[0].severity = SEVERITY_MEDIUM;
     r->total_threats = 1;
