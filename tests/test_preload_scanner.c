@@ -309,6 +309,49 @@ static void test_persistence_sweep(void) {
     TEST_PASS("test_persistence_sweep");
 }
 
+// Only programs are path-checked: stock units and cron jobs pass dot-files and /tmp as arguments.
+static void test_command_word_not_arguments(void) {
+    TEST_START("test_command_word_not_arguments");
+    make_root();
+    write_file("/usr/lib/systemd/system/rpmdb-rebuild.service",
+               "[Service]\nExecStartPost=rm -f /usr/lib/sysimage/rpm/.rebuilddb\n");
+    write_file("/usr/lib/systemd/system/ssh-host-keys-migration.service",
+               "[Service]\nExecStart=touch /var/lib/.ssh-host-keys-migration\n");
+    write_file("/etc/cron.d/cleanup", "TMPDIR=/tmp/x\n0 3 * * * root rm -rf /tmp/old\n@daily root find /tmp -name .x -delete\n");
+    write_file("/etc/cron.daily/tidy", "#!/bin/sh\nTMPDIR=/tmp/x find /tmp -mtime +7 -delete\n[ -d /var/lib/.cache ] && rm -rf /tmp/.old\n");
+    write_file("/etc/anacrontab", "1 5 cron.daily run-parts --report /etc/cron.daily\n");
+
+    write_file("/etc/systemd/system/a.service", "[Service]\nExecStart=/tmp/.backdoor\n");
+    write_file("/etc/systemd/system/b.service", "[Service]\nExecStart=-/var/tmp/.kit --daemon\n");
+    write_file("/etc/systemd/system/c.service", "[Service]\nExecStart=/bin/sh -c \"/.evil\"\n");
+    write_file("/etc/systemd/system/d.service", "[Service]\nExecStart=/usr/bin/env /run/.e\n");
+    write_file("/etc/cron.d/miner", "*/5 * * * * root /tmp/.miner\n0 * * * * root cd / && nohup /dev/shm/.y &\n");
+    write_file("/var/spool/cron/crontabs/bob", "* * * * * sh -c '/tmp/.evil'\n");
+
+    preload_scan_result_t res;
+    booto_error_t err = preload_scan_rootfs(g_root, &res);
+    remove_tree();
+
+    ASSERT_INT_EQ(err, BOOTO_OK, "Scan must return BOOTO_OK");
+    static const char *const want[][2] = {
+        { "PERSIST_SYSTEMD_EXEC", "/tmp/.backdoor" }, { "PERSIST_SYSTEMD_EXEC", "/var/tmp/.kit" },
+        { "PERSIST_SYSTEMD_EXEC", "/.evil" },         { "PERSIST_CRON", "/tmp/.miner" },
+        { "PERSIST_CRON", "/dev/shm/.y" },            { "PERSIST_CRON", "/tmp/.evil" },
+        { "PERSIST_SYSTEMD_EXEC", "/run/.e" },
+    };
+    ASSERT_INT_EQ(res.threats_detected, 7, "Only programs run from temp/hidden paths; arguments are fine");
+    for (size_t w = 0; w < sizeof(want) / sizeof(want[0]); w++) {
+        bool found = false;
+        for (int i = 0; i < res.threats_detected; i++)
+            found |= strcmp(res.findings[i].rule_id, want[w][0]) == 0 &&
+                     strcmp(res.findings[i].target_library, want[w][1]) == 0 &&
+                     res.findings[i].severity == SEVERITY_CRITICAL;
+        if (!found) printf("missing %s %s\n", want[w][0], want[w][1]);
+        ASSERT_TRUE(found, "Hook reported as CRITICAL with the program it runs");
+    }
+    TEST_PASS("test_command_word_not_arguments");
+}
+
 static void test_known_rootkit_files(void) {
     TEST_START("test_known_rootkit_files");
     make_root();
@@ -474,6 +517,7 @@ int main(void) {
     test_udev_parent_path_not_hidden();
     test_merged_usr_not_doubled();
     test_persistence_sweep();
+    test_command_word_not_arguments();
     test_known_rootkit_files();
     test_yara_installed_programs();
     test_full_table_keeps_severity();

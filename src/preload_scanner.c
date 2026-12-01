@@ -325,26 +325,101 @@ static void first_abs_path(const char *s, char *out, size_t out_len) {
     if (p) first_program(p, out, out_len);
 }
 
-// Reports cmd when the program it runs lives in a temp/hidden path or it pipes fetched code into a shell.
-// Only the program is path-checked: vendor units and cron jobs pass /tmp as an argument all the time.
+typedef struct {
+    const char *p;
+    bool cmd;   // next word is in command position
+    bool shell; // last command was sh/bash/dash, so its -c argument is a command too
+} cmd_iter_t;
+
+// Copies the next word in command position of a shell (or Exec=) command into out: the first word, the first after
+// ; & | ( ) { } or `, after VAR=val and wrappers (nohup, sudo, if, ...), and the -c payload of sh/bash/dash. Quotes are
+// dropped, so "/root/.acme.sh"/acme.sh is one word and sh -c '/tmp/.x' reaches /tmp/.x.
+// shortcut: no real shell quoting (a ';' inside quotes splits) and wrapper options (sudo -u x) are not skipped.
+static bool next_command_word(cmd_iter_t *it, char *out, size_t out_len) {
+    static const char *const wrappers[] = { "exec", "nohup", "env", "nice", "setsid", "sudo", "command", "time",
+                                            "if", "then", "else", "elif", "do", "while", "until", "!" };
+    for (;;) {
+        while (*it->p && (isspace((unsigned char)*it->p) || *it->p == '"' || *it->p == '\'')) it->p++;
+        if (!*it->p) return false;
+        if (strchr(";&|(){}`", *it->p)) {
+            it->cmd = true;
+            it->shell = false;
+            it->p++;
+            continue;
+        }
+        size_t n = 0;
+        for (; *it->p && !isspace((unsigned char)*it->p) && !strchr(";&|(){}`", *it->p); it->p++)
+            if (*it->p != '"' && *it->p != '\'' && n + 1 < out_len) out[n++] = *it->p;
+        out[n] = '\0';
+        if (!it->cmd) {
+            if (it->shell && strcmp(out, "-c") == 0) it->cmd = true;
+            if (out[0] != '-') it->shell = false;
+            continue;
+        }
+        size_t var = strspn(out, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_");
+        if (var > 0 && !isdigit((unsigned char)out[0]) && out[var] == '=') continue;
+        const char *slash = strrchr(out, '/');
+        const char *base = slash ? slash + 1 : out;
+        bool wrapper = false;
+        for (size_t i = 0; i < sizeof(wrappers) / sizeof(wrappers[0]); i++) wrapper |= strcmp(base, wrappers[i]) == 0;
+        if (wrapper) continue;
+        it->cmd = false;
+        it->shell = strcmp(base, "sh") == 0 || strcmp(base, "bash") == 0 || strcmp(base, "dash") == 0;
+        return true;
+    }
+}
+
+// Reports cmd when a program it runs lives in a temp/hidden path or it pipes fetched code into a shell.
+// Only programs are path-checked: units and cron jobs pass /tmp and dot-files as arguments all the time
+// (rm -f /usr/lib/sysimage/rpm/.rebuilddb, find /tmp -delete).
 static void check_command(const char *rootfs, const char *file, const char *cmd, const char *threat_name,
                           const char *rule_id, const char *description, preload_scan_result_t *result) {
-    char program[256];
-    first_abs_path(cmd, program, sizeof(program));
-    if (is_suspicious_program(program) || runs_hidden_code(cmd))
+    cmd_iter_t it = { cmd, true, false };
+    char word[256], program[256] = "";
+    bool hit = false;
+    while (!hit && next_command_word(&it, word, sizeof(word))) {
+        hit = is_suspicious_program(word);
+        if (hit || (!program[0] && word[0] == '/')) snprintf(program, sizeof(program), "%s", word);
+    }
+    if (hit || runs_hidden_code(cmd))
         report_program(rootfs, file, program, threat_name, rule_id, description, result);
 }
 
 // ExecStart=/ExecStartPre=/... run as the unit's user (root by default) at boot or on activation.
 static void systemd_line(const char *rootfs, const char *file, const char *line, preload_scan_result_t *result) {
     const char *eq = strchr(line, '=');
-    if (strncmp(line, "Exec", 4) == 0 && eq)
-        check_command(rootfs, file, eq + 1, "systemd Unit Execution Hook", "PERSIST_SYSTEMD_EXEC",
-                      "systemd unit runs a temp/hidden-path program or fetched code", result);
+    if (strncmp(line, "Exec", 4) != 0 || !eq) return;
+    const char *cmd = eq + 1;
+    cmd += strspn(cmd, " \t-@+!:");  // systemd exec prefixes: ignore failure, argv0, full privileges, ...
+    check_command(rootfs, file, cmd, "systemd Unit Execution Hook", "PERSIST_SYSTEMD_EXEC",
+                  "systemd unit runs a temp/hidden-path program or fetched code", result);
 }
 
+static bool file_is(const char *path, const char *name) {
+    const char *slash = strrchr(path, '/');
+    return strcmp(slash ? slash + 1 : path, name) == 0;
+}
+
+static const char *skip_words(const char *s, int n) {
+    for (int i = 0; i < n; i++) {
+        s += strspn(s, " \t");
+        s += strcspn(s, " \t");
+    }
+    return s;
+}
+
+// Crontab lines start with a schedule (5 fields or @word) and, in /etc/crontab and /etc/cron.d, a user; anacrontab
+// with period, delay and job id. cron.daily scripts and rc.local are plain shell.
 static void cron_line(const char *rootfs, const char *file, const char *line, preload_scan_result_t *result) {
-    check_command(rootfs, file, line, "Scheduled Task Hook", "PERSIST_CRON",
+    size_t root_len = strlen(rootfs);
+    const char *rel = strlen(file) > root_len ? file + root_len : file;
+    bool spool = strncmp(rel, "/var/spool/cron/", 16) == 0;
+    bool system = strncmp(rel, "/etc/cron.d/", 12) == 0 || strcmp(rel, "/etc/crontab") == 0;
+    bool schedule = *line == '@' || isdigit((unsigned char)*line) || *line == '*';
+    const char *cmd = line;
+    if (file_is(rel, "anacrontab") && schedule) cmd = skip_words(line, 3);
+    else if ((spool || system) && schedule) cmd = skip_words(line, (*line == '@' ? 1 : 5) + (system ? 1 : 0));
+    check_command(rootfs, file, cmd, "Scheduled Task Hook", "PERSIST_CRON",
                   "cron job or boot script runs a temp/hidden-path program or fetched code", result);
 }
 
@@ -374,11 +449,6 @@ static void ssh_key_line(const char *rootfs, const char *file, const char *line,
     snprintf(value, sizeof(value), "%.*s", (int)strcspn(cmd + 9, "\""), cmd + 9);  /* not the key's base64 */
     check_command(rootfs, file, value, "SSH Forced Command", "PERSIST_SSH_FORCED_COMMAND",
                       "authorized_keys entry forces a temp/hidden-path program or fetched code on login", result);
-}
-
-static bool file_is(const char *path, const char *name) {
-    const char *slash = strrchr(path, '/');
-    return strcmp(slash ? slash + 1 : path, name) == 0;
 }
 
 // Copies colon field idx (0-based) of line into out; false when the line has fewer fields.
