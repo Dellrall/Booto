@@ -10,6 +10,8 @@
 #include <openssl/evp.h>
 #include <stdio.h>
 
+#define RULES_MAX_COPY_BYTES (1024 * 1024)
+
 static EVP_PKEY *g_fixture_key;
 static int g_fixture_key_trusted;
 
@@ -42,6 +44,23 @@ static void rules_fixture_sign(const char *path, const void *data, size_t len) {
     if (!f) return;
     fwrite(sig, 1, sig_len, f);
     fclose(f);
+}
+
+/* Copy the repo's rules/<name> into dir and sign the copy, so tests exercise the committed rules without the release key. */
+__attribute__((unused)) static void rules_fixture_sign_copy(const char *name, const char *dir) {
+    static char data[RULES_MAX_COPY_BYTES];
+    char path[512];
+    snprintf(path, sizeof(path), "rules/%s", name);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    size_t len = fread(data, 1, sizeof(data), f);
+    fclose(f);
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(data, 1, len, f);
+    fclose(f);
+    rules_fixture_sign(path, data, len);
 }
 
 #endif /* BOOTO_TEST_RULES_FIXTURE_H */

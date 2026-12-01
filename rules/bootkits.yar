@@ -1,3 +1,4 @@
+// booto_rules_version: 2
 /*
  * Booto YARA rules: matched against every PE image the UEFI and Windows boot checks read, every kernel module,
  * every ELF file inside the initramfs and every installed program and library, and the -x SPI flash dump. Each rule needs string metas "severity" (INFO..CRITICAL) and

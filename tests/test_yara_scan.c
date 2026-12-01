@@ -14,7 +14,8 @@
 static char g_dir[64];
 static char g_path[128];
 
-static void write_rules(const char *text, bool sign) {
+/* Write text as the rules file, exactly as given. */
+static void write_raw(const char *text, bool sign) {
     snprintf(g_path, sizeof(g_path), "%s/%s", g_dir, YARA_RULES_FILE);
     FILE *f = fopen(g_path, "wb");
     if (f) {
@@ -27,6 +28,13 @@ static void write_rules(const char *text, bool sign) {
     if (sign) rules_fixture_sign(g_path, text, strlen(text));
     else rules_fixture_init();
     rules_reset_cache();
+}
+
+/* Write rules behind a version line at the floor. */
+static void write_rules(const char *text, bool sign) {
+    static char buf[4096];
+    snprintf(buf, sizeof(buf), "// booto_rules_version: %d\n%s", RULES_MIN_VERSION, text);
+    write_raw(buf, sign);
 }
 
 static const char *RULE_OK =
@@ -74,6 +82,28 @@ static void test_rule_without_metas_refused(void) {
     TEST_PASS("a rule without severity/description metas is refused");
 }
 
+/* Anti-rollback: a correctly signed rules file without a version, or below RULES_MIN_VERSION, is refused. */
+static void test_rolled_back_rules_refused(void) {
+    TEST_START("signed rules without a version or below the floor are refused");
+    static char buf[1024];
+    write_raw(RULE_OK, true);
+    ASSERT_INT_EQ(yara_rules_status(), BOOTO_ERR_CORRUPT_DATA, "no version line");
+    snprintf(buf, sizeof(buf), "// booto_rules_version: %d\n%s", RULES_MIN_VERSION - 1, RULE_OK);
+    write_raw(buf, true);
+    ASSERT_INT_EQ(yara_rules_status(), BOOTO_ERR_CORRUPT_DATA, "older version");
+    yara_match_t m[YARA_MAX_MATCHES];
+    int n = -1;
+    ASSERT_INT_EQ(yara_scan_buffer(SAMPLE, sizeof(SAMPLE), m, YARA_MAX_MATCHES, &n), BOOTO_ERR_CORRUPT_DATA,
+                  "scan refused, not silently clean");
+    snprintf(buf, sizeof(buf), "// booto_rules_version: 99999999999999999999\n%s", RULE_OK);
+    write_raw(buf, true);
+    ASSERT_INT_EQ(yara_rules_status(), BOOTO_ERR_CORRUPT_DATA, "huge version");
+    snprintf(buf, sizeof(buf), "// booto_rules_version: %d\n%s", RULES_MIN_VERSION + 1, RULE_OK);
+    write_raw(buf, true);
+    ASSERT_INT_EQ(yara_rules_status(), BOOTO_OK, "newer version loads");
+    TEST_PASS("signed rules without a version or below the floor are refused");
+}
+
 static void test_absent_rules_match_nothing(void) {
     TEST_START("no rules file: scans match nothing");
     unlink(g_path);
@@ -85,11 +115,21 @@ static void test_absent_rules_match_nothing(void) {
     TEST_PASS("no rules file: scans match nothing");
 }
 
-/* The committed rules/bootkits.yar: signed with the release key, and its embedded-PE rule fires. */
-static void test_shipped_rules(void) {
-    TEST_START("shipped rules load and flag an embedded PE");
+/* The committed rules/bootkits.yar verifies against the release key and meets the version floor. */
+static void test_release_signature(void) {
+    TEST_START("committed rules carry a valid release signature");
     rules_fixture_done();
     setenv("BOOTO_RULES_DIR", "rules", 1);
+    rules_reset_cache();
+    ASSERT_INT_EQ(yara_rules_status(), BOOTO_OK, "release-signed rules load (re-sign with scripts/update_rules.sh)");
+    TEST_PASS("committed rules carry a valid release signature");
+}
+
+/* The committed rules/bootkits.yar, signed with the test key so its logic is checked even before a re-sign. */
+static void test_shipped_rules(void) {
+    TEST_START("shipped rules load and flag an embedded PE");
+    rules_fixture_sign_copy(YARA_RULES_FILE, g_dir);
+    setenv("BOOTO_RULES_DIR", g_dir, 1);
     rules_reset_cache();
     static uint8_t img[0x1000];
     const char stub[] = "This program cannot be run in DOS mode";
@@ -97,7 +137,7 @@ static void test_shipped_rules(void) {
     memcpy(img + 0x4E, stub, sizeof(stub) - 1);
     yara_match_t m[YARA_MAX_MATCHES];
     int n = -1;
-    ASSERT_INT_EQ(yara_scan_buffer(img, sizeof(img), m, YARA_MAX_MATCHES, &n), BOOTO_OK, "release-signed rules load");
+    ASSERT_INT_EQ(yara_scan_buffer(img, sizeof(img), m, YARA_MAX_MATCHES, &n), BOOTO_OK, "test-signed shipped rules load");
     ASSERT_INT_EQ(n, 0, "own DOS stub is not an embedded PE");
     memcpy(img + 0x800, "MZ", 2);
     memcpy(img + 0x800 + 0x4E, stub, sizeof(stub) - 1);
@@ -134,12 +174,15 @@ int main(void) {
     test_signed_rules_match();
     test_unsigned_rules_refused();
     test_rule_without_metas_refused();
+    test_rolled_back_rules_refused();
     test_absent_rules_match_nothing();
+    test_shipped_rules();
     char sig[160];
     snprintf(sig, sizeof(sig), "%s.sig", g_path);
+    unlink(g_path);
     unlink(sig);
     rmdir(g_dir);
-    test_shipped_rules();
+    test_release_signature();
     unsetenv("BOOTO_RULES_DIR");
     unsetenv("BOOTO_RULES_DIR_ONLY");
     yara_scan_reset();

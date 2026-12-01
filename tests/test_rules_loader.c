@@ -63,7 +63,7 @@ static const char *VALID_LKM =
     "  ]\n}\n";
 
 static const char *VALID_MBR =
-    "{\"signatures\": [{\"name\": \"T\", \"rule_id\": \"MBR_T\", \"target\": \"vbr_sector\", \"severity\": \"CRITICAL\",\n"
+    "{\"version\": 2, \"signatures\": [{\"name\": \"T\", \"rule_id\": \"MBR_T\", \"target\": \"vbr_sector\", \"severity\": \"CRITICAL\",\n"
     "  \"unknown_bootloader_only\": true, \"description\": \"d\", \"patterns_hex\": [\"DEad\", \"00ff10\"]}]}";
 
 static void test_valid_signed_file(void) {
@@ -147,7 +147,25 @@ static void test_malformed_json(void) {
         /* trailing comma */
         "{\"signatures\": [],}",
         /* missing rules array */
-        "{\"rules\": []}",
+        "{\"version\": 2, \"rules\": []}",
+        /* anti-rollback: missing version */
+        "{\"signatures\": []}",
+        /* older signed version below RULES_MIN_VERSION */
+        "{\"version\": 1, \"signatures\": []}",
+        /* version 0, negative, fraction, exponent, leading zero, string, null */
+        "{\"version\": 0, \"signatures\": []}",
+        "{\"version\": -3, \"signatures\": []}",
+        "{\"version\": 2.5, \"signatures\": []}",
+        "{\"version\": 2e3, \"signatures\": []}",
+        "{\"version\": 02, \"signatures\": []}",
+        "{\"version\": \"2\", \"signatures\": []}",
+        "{\"version\": null, \"signatures\": []}",
+        /* huge: more digits than fit, must not overflow */
+        "{\"version\": 99999999999999999999999, \"signatures\": []}",
+        /* duplicate version: a low second value must not slip past the first */
+        "{\"version\": 2, \"version\": 1, \"signatures\": []}",
+        /* truncated right after the version */
+        "{\"version\": 2",
     };
     for (size_t i = 0; i < sizeof(BAD) / sizeof(BAD[0]); i++) {
         char dir[] = "/tmp/booto_rules_XXXXXX";
@@ -245,6 +263,23 @@ static void test_repo_rules_match_builtin(void) {
     TEST_PASS("test_repo_rules_match_builtin");
 }
 
+static void test_yara_version_line(void) {
+    TEST_START("test_yara_version_line");
+    static const char ok[] = "// booto_rules_version: 2\nrule X { condition: true }";
+    ASSERT_INT_EQ(rules_yara_version(ok, sizeof(ok) - 1), 2, "version line read");
+    ASSERT_INT_EQ(rules_yara_version(ok, 25), -1, "no newline in bounds");
+    static const char *const bad[] = {
+        "rule X { condition: true }", "/* booto_rules_version: 2 */\n", "// booto_rules_version: \n",
+        "// booto_rules_version: 2x\n", "// booto_rules_version: 02\n", "// booto_rules_version: -2\n",
+        "// booto_rules_version: 9999999999\n", " // booto_rules_version: 2\n", "",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        ASSERT_INT_EQ(rules_yara_version(bad[i], strlen(bad[i])), -1, "malformed version line rejected");
+    }
+    ASSERT_INT_EQ(rules_yara_version(NULL, 0), -1, "NULL rejected");
+    TEST_PASS("test_yara_version_line");
+}
+
 static void test_volatility(void) {
     TEST_START("test_volatility");
     static const char json[] =
@@ -275,6 +310,7 @@ int main(void) {
     printf("\n--- Running Rules Loader Tests ---\n");
     test_repo_rules_match_builtin(); /* first: the other tests swap in a throwaway key */
     test_volatility();
+    test_yara_version_line();
     test_valid_signed_file();
     test_missing_signature();
     test_signature_mismatch();

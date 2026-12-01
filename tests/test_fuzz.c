@@ -386,6 +386,10 @@ static void target_volatility(const uint8_t *buf, size_t len) {
     (void)rules_parse_volatility((const char *)buf, len, rows, 4, &n);
 }
 
+static void target_yara_version(const uint8_t *buf, size_t len) {
+    (void)rules_yara_version((const char *)buf, len);
+}
+
 static void target_ifd(const uint8_t *buf, size_t len) {
     (void)firmware_ifd_descriptor_writable(buf, len);
 }
@@ -664,6 +668,18 @@ static void test_fuzz_tpm_log(void) {
     TEST_PASS("test_fuzz_tpm_log");
 }
 
+static void test_fuzz_yara_version(void) {
+    TEST_START("test_fuzz_yara_version");
+    static const char line[] = "// booto_rules_version: 2\nrule X { condition: true }";
+    size_t len = sizeof(line) - 1;
+    memcpy(g_seed_a, line, len);
+    ASSERT_INT_EQ(rules_yara_version(line, len), 2, "Version seed parses");
+    static const fuzz_region_t hot[] = {{20, 8}};
+    fuzz_seed_t seed = {g_seed_a, len, hot, 1};
+    ASSERT_TRUE(fuzz_run(target_yara_version, &seed, 1, 0x94D049BB133111EBULL), "YARA version fuzz run");
+    TEST_PASS("test_fuzz_yara_version");
+}
+
 static void test_fuzz_reg_hive(void) {
     TEST_START("test_fuzz_reg_hive");
     static uint8_t full[0x1000 + FUZZ_MAX_LEN];
@@ -802,6 +818,7 @@ int main(void) {
     test_fuzz_tpm_log();
     test_fuzz_ifd();
     test_fuzz_volatility();
+    test_fuzz_yara_version();
     test_fuzz_reg_hive();
     test_fuzz_evtx();
     test_fuzz_command();
