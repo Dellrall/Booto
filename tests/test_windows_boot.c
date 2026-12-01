@@ -108,6 +108,25 @@ static void test_scan(void) {
     TEST_PASS("test_scan");
 }
 
+/* A driver over the 64 MiB read cap (GPU drivers) is counted not_checked, not reported as a broken PE. */
+static void test_oversized_driver(void) {
+    TEST_START("test_oversized_driver");
+    char p[512];
+    snprintf(p, sizeof(p), "%s/WINDOWS/system32/Drivers/big.sys", g_root);
+    uint8_t b[0x400];
+    size_t len = build_pe(b, sizeof(b), false);
+    put("WINDOWS/system32/Drivers/big.sys", b, len);
+    ASSERT_INT_EQ(truncate(p, 65L * 1024 * 1024), 0, "Sparse 65 MiB driver");
+    winboot_scan_result_t *r = calloc(1, sizeof(*r));
+    ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
+    ASSERT_TRUE(!has_finding(r, "big.sys", "not a valid PE"), "Oversized driver is not called corrupt");
+    ASSERT_TRUE(r->not_checked >= 1, "Oversized driver counted not_checked");
+    ASSERT_TRUE(has_finding(r, "hal.dll", "not a valid PE"), "Non-PE core file still flagged");
+    unlink(p);
+    free(r);
+    TEST_PASS("test_oversized_driver");
+}
+
 /* A core file booto cannot verify (SHA-1 only) is no finding, but it is counted so the verdict cannot be CLEAN. */
 static void test_core_unverified(void) {
     TEST_START("test_core_unverified");
@@ -665,6 +684,7 @@ int main(void) {
     }
     test_windows_root();
     test_scan();
+    test_oversized_driver();
     test_core_unverified();
     test_orchestrator();
     test_measured_boot();

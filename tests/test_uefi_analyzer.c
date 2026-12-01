@@ -648,6 +648,24 @@ static void test_unverifiable_and_unreadable(void) {
     ASSERT_INT_EQ(uefi_inspect_esp_directory(dir, &res), BOOTO_OK, "ESP walk survives a broken PE");
     ASSERT_INT_EQ(res.efi_files_scanned, 1, "Only the parsed PE counts as scanned");
     ASSERT_INT_EQ(res.files_unreadable, 1, "The broken PE counts as unreadable");
+    pe_efi_info_t info;
+    char path[96];
+    snprintf(path, sizeof(path), "%s/EFI/BOOT/fallback.efi", dir);
+    ASSERT_INT_EQ(uefi_parse_pe_file(path, &info), BOOTO_ERR_CORRUPT_DATA, "A broken PE is corrupt");
+
+    // A PE past the 64 MiB cap (a GPU driver such as nvlddmkm.sys) is unread, not "not a valid PE".
+    snprintf(path, sizeof(path), "%s/big.sys", dir);
+    len = build_pe(b, sizeof(b), true, false);
+    FILE *fp = fopen(path, "wb");
+    ASSERT_TRUE(fp != NULL, "open big.sys");
+    fwrite(b, 1, len, fp);
+    ASSERT_INT_EQ(ftruncate(fileno(fp), 65L * 1024 * 1024), 0, "sparse 65 MiB file");
+    fclose(fp);
+    ASSERT_INT_EQ(uefi_parse_pe_file(path, &info), BOOTO_ERR_IO, "Oversized PE is unread, not corrupt");
+    memset(&res, 0, sizeof(res));
+    ASSERT_INT_EQ(uefi_inspect_efi_file(path, &res), BOOTO_ERR_IO, "Oversized PE is not inspected");
+    ASSERT_INT_EQ(res.files_unreadable, 1, "Oversized PE counts as unreadable");
+    ASSERT_INT_EQ(res.bootkits_detected, 0, "Oversized PE is no finding");
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     if (system(cmd) != 0) perror("rm");
     TEST_PASS("test_unverifiable_and_unreadable");

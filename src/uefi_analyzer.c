@@ -228,7 +228,7 @@ static void sbat_check(const uint8_t *sbat, uint32_t size, char *out, size_t out
     }
 }
 
-// Read a whole EFI binary (at most 64 MB) into a malloc'd buffer.
+// Read a whole EFI binary (at most 64 MB) into a malloc'd buffer. Larger files fail with BOOTO_ERR_IO.
 static booto_error_t read_efi(const char *path, uint8_t **out, long *out_len) {
     FILE *fp = fopen_regular(path);
     if (!fp) return BOOTO_ERR_IO;
@@ -239,7 +239,8 @@ static booto_error_t read_efi(const char *path, uint8_t **out, long *out_len) {
 
     if (fsize <= 0 || fsize > 64 * 1024 * 1024) { // Max 64 MB for EFI binaries
         fclose(fp);
-        return BOOTO_ERR_CORRUPT_DATA;
+        // Too large is unread, not corrupt: a 100 MB GPU driver (nvlddmkm.sys) is not "not a valid PE"
+        return fsize <= 0 ? BOOTO_ERR_CORRUPT_DATA : BOOTO_ERR_IO;
     }
 
     uint8_t *buf = (uint8_t *)malloc((size_t)fsize);
