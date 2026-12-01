@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The initramfs engine audits every image in `/boot`, not only Debian's `initrd.img`: Fedora/RHEL/Arch `initramfs-*`, openSUSE `initrd-*`, Alpine `initramfs-lts` and `initrd.gz`, up to 8 per scan (more leaves the scan INCOMPLETE), each file once however many symlinks point at it. When the target has no images, a separate `/boot` partition on the same disk is found, mounted read-only and audited. Findings name the image they came from.
+
 ### Fixed
 - Stock systemd udev rules that pass a parent device (`%p/..`, as in `71-seat.rules` and `60-steam-input.rules`) are no longer reported as `PERSIST_UDEV_RUN`: only a path component that starts with a dot and is not `.` or `..` counts as hidden, and `/tmp`, `/var/tmp` and `/dev/shm` must be whole path components.
 - Stock systemd units and cron jobs that pass a dot-file or `/tmp` path as an argument (Fedora `rpmdb-rebuild.service`, `ssh-host-keys-migration.service`, `rm -rf /tmp/old`) are no longer reported as `PERSIST_SYSTEMD_EXEC` / `PERSIST_CRON`: only the programs a line runs are path-checked, after systemd exec prefixes, cron schedules and `VAR=value` assignments.

@@ -33,6 +33,8 @@ typedef struct {
     int scripts_audited;
     int threats_detected;
     initramfs_finding_t findings[MAX_INITRAMFS_THREATS];
+    int images_audited;    /**< set by the scan orchestrator: images merged into this result */
+    int images_skipped;    /**< images found past the orchestrator's cap, not audited */
 } initramfs_scan_result_t;
 
 /**
