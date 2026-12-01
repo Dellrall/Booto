@@ -29,7 +29,8 @@ typedef enum {
     BOOTLOADER_WINDOWS_NT,
     BOOTLOADER_WINDOWS_LEGACY,
     BOOTLOADER_LILO,
-    BOOTLOADER_CUSTOM_CLEAN
+    BOOTLOADER_CUSTOM_CLEAN,
+    BOOTLOADER_VERACRYPT
 } bootloader_type_t;
 
 #pragma pack(push, 1)
@@ -62,6 +63,7 @@ typedef struct {
     uint32_t first_partition_lba;
     uint32_t mbr_gap_sectors;
     bool has_mbr_gap_payload;
+    const char *whole_disk_fs; // set when sector 0 opens an unpartitioned filesystem or LUKS container, not an MBR
 } mbr_analysis_info_t;
 
 typedef struct {
@@ -86,7 +88,7 @@ typedef struct {
 /**
  * @brief Parse and audit a 512-byte MBR sector buffer.
  * @param buffer Pointer to 512-byte sector data.
- * @param len Length of buffer (must be at least 512 bytes).
+ * @param len Length of buffer (at least 512 bytes; 0x10048 lets a whole-disk ext/Btrfs be recognized).
  * @param device_path Path or identifier of the source device.
  * @param result Output structure to record findings and analysis metadata.
  * @return BOOTO_OK on success, negative error code on failure.

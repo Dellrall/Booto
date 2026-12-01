@@ -30,6 +30,7 @@ const char *mbr_bootloader_to_string(bootloader_type_t type) {
         case BOOTLOADER_WINDOWS_LEGACY: return "Windows Legacy MBR (NT 5 / XP)";
         case BOOTLOADER_LILO:           return "LILO Bootloader";
         case BOOTLOADER_CUSTOM_CLEAN:   return "Custom Standard Bootstrap";
+        case BOOTLOADER_VERACRYPT:      return "VeraCrypt / TrueCrypt Boot Loader";
         default:                        return "Unknown / Custom Bootstrap";
     }
 }
@@ -123,13 +124,31 @@ static bootloader_type_t detect_known_bootloader(const uint8_t *code, size_t len
         return BOOTLOADER_WINDOWS_LEGACY;
     }
 
-    // 6. Check LILO
+    // 6. VeraCrypt / TrueCrypt system encryption: its decompressor and loader live in the gap after this sector.
+    if (mem_search(code, len, (const uint8_t *)"VeraCrypt Boot Loader", 21) ||
+        mem_search(code, len, (const uint8_t *)"TrueCrypt Boot Loader", 21)) {
+        return BOOTLOADER_VERACRYPT;
+    }
+
+    // 7. Check LILO
     if (mem_search(code, len, (const uint8_t *)"LILO", 4)) {
         return BOOTLOADER_LILO;
     }
 
     // A bare real-mode prologue (cli; xor ax,ax / jmp short; nop) opens bootkits too: it stays UNKNOWN.
     return BOOTLOADER_UNKNOWN;
+}
+
+// Bytes from LBA 0 that reach the Btrfs superblock magic (0x10040), the deepest whole-disk magic checked.
+#define MBR_PROBE_SIZE 0x10048
+
+// Unpartitioned whole-disk filesystem or LUKS container ("superfloppy"): sector 0 is not an MBR.
+static const char *whole_disk_fs(const uint8_t *buf, size_t len) {
+    if (memcmp(buf, "LUKS\xba\xbe", 6) == 0) return "Whole-disk LUKS container (no MBR)";
+    if (memcmp(buf, "XFSB", 4) == 0) return "Whole-disk XFS filesystem (no MBR)";
+    if (len >= 1082 && buf[1080] == 0x53 && buf[1081] == 0xEF) return "Whole-disk ext2/3/4 filesystem (no MBR)";
+    if (len >= MBR_PROBE_SIZE && memcmp(&buf[0x10040], "_BHRfS_M", 8) == 0) return "Whole-disk Btrfs filesystem (no MBR)";
+    return NULL;
 }
 
 booto_error_t mbr_audit_buffer(const uint8_t *buffer, size_t len, const char *device_path, mbr_scan_result_t *result) {
@@ -154,6 +173,8 @@ booto_error_t mbr_audit_buffer(const uint8_t *buffer, size_t len, const char *de
     uint16_t sig = (uint16_t)((uint16_t)buffer[MBR_SIGNATURE_OFFSET] |
                               ((uint16_t)buffer[MBR_SIGNATURE_OFFSET + 1] << 8));
     info->has_valid_signature = (sig == MBR_BOOT_SIGNATURE);
+    // BIOS boots no sector 0 without 0x55AA, so a filesystem magic there means its bytes are no partition table.
+    if (!info->has_valid_signature) info->whole_disk_fs = whole_disk_fs(buffer, len);
 
     // 2. Parse MBR Disk Signature (at offset 440 / 0x1B8, 4 bytes)
     info->disk_signature = (uint32_t)buffer[0x1B8] |
@@ -166,7 +187,7 @@ booto_error_t mbr_audit_buffer(const uint8_t *buffer, size_t len, const char *de
     uint32_t lowest_partition_lba = 0xFFFFFFFFU;
     bool has_partition_corruption = false;
 
-    for (int i = 0; i < MBR_PARTITION_COUNT; i++) {
+    for (int i = 0; i < MBR_PARTITION_COUNT && !info->whole_disk_fs; i++) {
         const mbr_partition_record_t *entry = &ptable[i];
 
         // Check active / bootable flag: standard values are 0x00 (inactive) or 0x80 (active)
@@ -193,7 +214,7 @@ booto_error_t mbr_audit_buffer(const uint8_t *buffer, size_t len, const char *de
 
     // 4. Identify Standard Bootloader
     info->detected_bootloader = detect_known_bootloader(buffer, MBR_BOOTSTRAP_SIZE);
-    info->bootloader_name = mbr_bootloader_to_string(info->detected_bootloader);
+    info->bootloader_name = info->whole_disk_fs ? info->whole_disk_fs : mbr_bootloader_to_string(info->detected_bootloader);
 
     LOG_INFO("MBR on %s audited (Sig: 0x%04X, Bootloader: %s, Partitions: %d, Gap: %u sectors)",
              info->device_path, sig, info->bootloader_name, info->valid_partition_count, info->mbr_gap_sectors);
@@ -222,7 +243,7 @@ booto_error_t mbr_audit_buffer(const uint8_t *buffer, size_t len, const char *de
 
     // C. Known Bootkit Signatures and bootstrap heuristics (rules_loader: mbr_bootkit_signatures.json)
     apply_pattern_rules(rules, RULES_MBR_TARGET_BOOTSTRAP, buffer, MBR_BOOTSTRAP_SIZE,
-                        info->detected_bootloader != BOOTLOADER_UNKNOWN,
+                        info->detected_bootloader != BOOTLOADER_UNKNOWN || info->whole_disk_fs,
                         info->device_path, info->bootstrap_sha256, 0, result);
 
     return BOOTO_OK;
@@ -323,9 +344,13 @@ booto_error_t mbr_audit_gap_buffer(const uint8_t *gap_data, size_t gap_len, uint
         sha256_buffer_hex(gap_data, gap_len, gap_sha256);
         result->mbr_info.has_mbr_gap_payload = true;
 
+        // A VeraCrypt/TrueCrypt MBR loads its compressed loader from here; still shown for the owner to confirm.
+        bool fde = result->mbr_info.detected_bootloader == BOOTLOADER_VERACRYPT;
         add_mbr_threat(result, "Hidden Executable Payload in MBR Gap", dev_str, gap_sha256,
-                       "MBR_GAP_ANOMALOUS_PAYLOAD", start_lba, SEVERITY_HIGH,
-                       code_like
+                       "MBR_GAP_ANOMALOUS_PAYLOAD", start_lba, fde ? SEVERITY_MEDIUM : SEVERITY_HIGH,
+                       fde ? "Track 0 slack space holds a payload behind a VeraCrypt/TrueCrypt MBR: expected for its "
+                             "system encryption loader; confirm the disk is VeraCrypt/TrueCrypt encrypted"
+                       : code_like
                            ? "Unpartitioned Track 0 slack space contains unrecognized real-mode code with INT 13h / IVT hook patterns"
                            : "Unpartitioned Track 0 slack space contains unrecognized high-entropy (packed/encrypted) payload");
     }
@@ -394,16 +419,24 @@ booto_error_t mbr_audit_device(const char *block_dev, mbr_scan_result_t *result)
         return e == ENOENT ? BOOTO_ERR_NOT_FOUND : BOOTO_ERR_IO;
     }
 
-    // 1. Read Master Boot Record (Sector 0)
-    uint8_t mbr_buf[MBR_SECTOR_SIZE];
-    ssize_t bytes_read = read(fd, mbr_buf, sizeof(mbr_buf));
-    if (bytes_read != (ssize_t)sizeof(mbr_buf)) {
+    // 1. Read Master Boot Record (Sector 0), plus what lies up to the Btrfs magic on a disk large enough
+    uint8_t *probe = malloc(MBR_PROBE_SIZE);
+    if (!probe) {
+        close(fd);
+        return BOOTO_ERR_OUT_OF_MEMORY;
+    }
+    ssize_t bytes_read = pread(fd, probe, MBR_PROBE_SIZE, 0);
+    if (bytes_read < MBR_SECTOR_SIZE) {
         LOG_ERROR("Failed to read Sector 0 from '%s'", block_dev);
+        free(probe);
         close(fd);
         return BOOTO_ERR_IO;
     }
+    uint8_t mbr_buf[MBR_SECTOR_SIZE];
+    memcpy(mbr_buf, probe, sizeof(mbr_buf));
 
-    booto_error_t err = mbr_audit_buffer(mbr_buf, sizeof(mbr_buf), block_dev, result);
+    booto_error_t err = mbr_audit_buffer(probe, (size_t)bytes_read, block_dev, result);
+    free(probe);
     if (err != BOOTO_OK) {
         close(fd);
         return err;
@@ -434,7 +467,7 @@ booto_error_t mbr_audit_device(const char *block_dev, mbr_scan_result_t *result)
 
     // 3. Audit VBRs of discovered partitions
     const mbr_partition_record_t *ptable = (const mbr_partition_record_t *)(const void *)&mbr_buf[MBR_PARTITION_TABLE_OFFSET];
-    for (int i = 0; i < MBR_PARTITION_COUNT; i++) {
+    for (int i = 0; i < MBR_PARTITION_COUNT && !result->mbr_info.whole_disk_fs; i++) {
         if (ptable[i].partition_type != 0x00 && ptable[i].lba_start > 0) {
             uint8_t vbr_buf[MBR_SECTOR_SIZE];
             off_t offset = (off_t)ptable[i].lba_start * MBR_SECTOR_SIZE;

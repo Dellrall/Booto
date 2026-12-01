@@ -500,8 +500,19 @@ static void test_fuzz_mbr_auditor(void) {
     ASSERT_INT_EQ(mbr_audit_buffer(g_seed_a, len, "/dev/fuzz_disk", &res), BOOTO_OK, "MBR seed audits");
     ASSERT_INT_EQ(res.mbr_info.valid_partition_count, 2, "MBR seed partition table parsed");
 
-    fuzz_seed_t seed = {g_seed_a, len, hot, 1};
-    ASSERT_TRUE(fuzz_run(target_mbr, &seed, 1, 0x2545F4914F6CDD1DULL), "MBR fuzz run");
+    // Whole-disk LUKS/ext seed: no 0x55AA, magics at 0 and 1080, junk where the partition table would be.
+    memset(g_seed_b, 0, 2048);
+    memcpy(g_seed_b, "LUKS\xba\xbe", 6);
+    memset(g_seed_b + 0x1BE, 0xAC, 64);
+    g_seed_b[1080] = 0x53;
+    g_seed_b[1081] = 0xEF;
+    memset(&res, 0, sizeof(res));
+    ASSERT_INT_EQ(mbr_audit_buffer(g_seed_b, 2048, "/dev/fuzz_disk", &res), BOOTO_OK, "Whole-disk seed audits");
+    ASSERT_TRUE(res.mbr_info.whole_disk_fs != NULL, "Whole-disk seed recognized");
+    static const fuzz_region_t hot_fs[] = {{0, 8}, {0x1FE, 2}, {1078, 6}};
+
+    fuzz_seed_t seeds[] = {{g_seed_a, len, hot, 1}, {g_seed_b, 2048, hot_fs, 3}};
+    ASSERT_TRUE(fuzz_run(target_mbr, seeds, 2, 0x2545F4914F6CDD1DULL), "MBR fuzz run");
     TEST_PASS("test_fuzz_mbr_auditor");
 }
 

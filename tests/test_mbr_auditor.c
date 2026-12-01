@@ -444,6 +444,99 @@ static void test_bootloader_classification(void) {
     TEST_PASS("test_bootloader_classification");
 }
 
+#define PROBE_LEN 0x10048
+
+/* Unpartitioned whole-disk LUKS/XFS/ext/Btrfs: noise where a partition table would be is not an MBR finding. */
+static void test_whole_disk_superfloppy(void) {
+    TEST_START("test_whole_disk_superfloppy");
+    uint8_t *disk = calloc(1, PROBE_LEN);
+    ASSERT_TRUE(disk != NULL, "alloc");
+    static const struct { size_t off; const char *magic; size_t len; } fs[] = {
+        { 0, "LUKS\xba\xbe", 6 }, { 0, "XFSB", 4 }, { 1080, "\x53\xEF", 2 }, { 0x10040, "_BHRfS_M", 8 },
+    };
+    mbr_scan_result_t res;
+    for (size_t i = 0; i < sizeof(fs) / sizeof(fs[0]); i++) {
+        memset(disk, 0, PROBE_LEN);
+        fill_random(&disk[8], 504, (uint32_t)(0x1234 + i)); // keyslots/salts where status bytes and LBAs would sit
+        disk[510] = 0x00;                                   // no 0x55AA: BIOS would not boot this sector
+        memcpy(&disk[fs[i].off], fs[i].magic, fs[i].len);
+        memset(&res, 0, sizeof(res));
+        ASSERT_INT_EQ(mbr_audit_buffer(disk, PROBE_LEN, "/dev/sdb", &res), BOOTO_OK, "audit");
+        ASSERT_TRUE(res.mbr_info.whole_disk_fs != NULL, "Whole-disk filesystem recognized");
+        ASSERT_INT_EQ(res.threats_detected, 0, "Whole-disk filesystem is not an MBR bootkit");
+    }
+
+    // Malicious: the same noise behind a boot signature is a real (corrupt) MBR, magic or not.
+    disk[510] = 0x55;
+    disk[511] = 0xAA;
+    memcpy(disk, "LUKS\xba\xbe", 6);
+    disk[MBR_PARTITION_TABLE_OFFSET] = 0x42;
+    memset(&res, 0, sizeof(res));
+    ASSERT_INT_EQ(mbr_audit_buffer(disk, PROBE_LEN, "/dev/sdb", &res), BOOTO_OK, "audit");
+    ASSERT_TRUE(res.mbr_info.whole_disk_fs == NULL, "Bootable sector 0 is never a superfloppy");
+    ASSERT_STR_EQ(res.findings[0].rule_id, "MBR_CORRUPT_PARTITION_TABLE", "Corrupt table still flagged");
+    ASSERT_INT_EQ(res.findings[0].severity, SEVERITY_HIGH, "and HIGH");
+
+    // Device path: a whole-disk Btrfs image is read deep enough to see its magic; no gap or VBR reads follow.
+    disk[510] = disk[511] = 0;
+    memset(disk, 0, 8);
+    char path[] = "/tmp/test_booto_sfd_XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT_TRUE(fd >= 0, "temp image created");
+    ASSERT_TRUE(write(fd, disk, PROBE_LEN) == PROBE_LEN, "image written");
+    close(fd);
+    ASSERT_INT_EQ(mbr_audit_device(path, &res), BOOTO_OK, "Whole-disk Btrfs audits");
+    ASSERT_INT_EQ(res.threats_detected, 0, "Whole-disk Btrfs device is clean");
+    ASSERT_INT_EQ(res.vbr_scanned, 0, "Noise is not read as partitions");
+    unlink(path);
+    free(disk);
+    TEST_PASS("test_whole_disk_superfloppy");
+}
+
+/* A VeraCrypt/TrueCrypt MBR keeps its loader in the gap: MEDIUM. Other gap code and bootkit signatures stay HIGH/CRITICAL. */
+static void test_veracrypt_gap_medium(void) {
+    TEST_START("test_veracrypt_gap_medium");
+    static const uint8_t stub[] = { 0xFA, 0x31, 0xC0, 0x8E, 0xD0, 0xBC, 0x00, 0x7C, 0xFB, 0x8E, 0xD8, 0xA1, 0x4C, 0x00,
+                                    0xC7, 0x06, 0x4C, 0x00, 0x40, 0x7E, 0xB8, 0x01, 0x02, 0xCD, 0x13, 0xEA, 0x00, 0x7C,
+                                    0x00, 0x00 };
+    uint8_t gap[2048];
+    memset(gap, 0, sizeof(gap));
+    memcpy(&gap[512], stub, sizeof(stub));
+    fill_random(&gap[1024], 1024, 0xC0FFEE); // compressed loader
+
+    uint8_t mbr[512];
+    mbr_scan_result_t res;
+    const char *loaders[] = { "\xEB\x3C\x90 VeraCrypt Boot Loader\r\n", "\xEB\x3C\x90 TrueCrypt Boot Loader\r\n" };
+    for (int i = 0; i < 2; i++) {
+        mbr_with(mbr, (const uint8_t *)loaders[i], strlen(loaders[i]));
+        memset(&res, 0, sizeof(res));
+        ASSERT_INT_EQ(mbr_audit_buffer(mbr, sizeof(mbr), "/dev/sda", &res), BOOTO_OK, "audit");
+        ASSERT_INT_EQ(res.mbr_info.detected_bootloader, BOOTLOADER_VERACRYPT, "VeraCrypt/TrueCrypt loader recognized");
+        ASSERT_INT_EQ(res.threats_detected, 0, "Loader MBR itself is clean");
+        ASSERT_INT_EQ(mbr_audit_gap_buffer(gap, sizeof(gap), 1, "/dev/sda", &res), BOOTO_OK, "gap audit");
+        ASSERT_INT_EQ(res.threats_detected, 1, "Gap payload still reported");
+        ASSERT_INT_EQ(res.findings[0].severity, SEVERITY_MEDIUM, "Gap behind VeraCrypt MBR is MEDIUM");
+    }
+
+    // Malicious: the same gap behind an unknown MBR stays HIGH.
+    static const uint8_t prologue[] = { 0xFA, 0x33, 0xC0, 0x8E, 0xD0 };
+    mbr_with(mbr, prologue, sizeof(prologue));
+    memset(&res, 0, sizeof(res));
+    ASSERT_INT_EQ(mbr_audit_buffer(mbr, sizeof(mbr), "/dev/sda", &res), BOOTO_OK, "audit");
+    ASSERT_INT_EQ(mbr_audit_gap_buffer(gap, sizeof(gap), 1, "/dev/sda", &res), BOOTO_OK, "gap audit");
+    ASSERT_INT_EQ(res.findings[res.threats_detected - 1].severity, SEVERITY_HIGH, "Gap behind unknown MBR is HIGH");
+
+    // Malicious: a bootkit that carries the VeraCrypt string is still CRITICAL by signature.
+    static const uint8_t rovnix[] = { 0xFA, 0x33, 0xC0, 0x8E, 0xD0, 0x8E, 0xD8, 0x8E, 0xC0, 0xBC, 0x00, 0x7C, 0xCD, 0x13 };
+    mbr_with(mbr, rovnix, sizeof(rovnix));
+    memcpy(&mbr[0x100], "VeraCrypt Boot Loader", 21);
+    memset(&res, 0, sizeof(res));
+    ASSERT_INT_EQ(mbr_audit_buffer(mbr, sizeof(mbr), "/dev/sda", &res), BOOTO_OK, "audit");
+    ASSERT_STR_EQ(res.findings[0].rule_id, "MBR_BOOTKIT_ROVNIX", "Bootkit signature still matches");
+    ASSERT_INT_EQ(res.findings[0].severity, SEVERITY_CRITICAL, "and stays CRITICAL");
+    TEST_PASS("test_veracrypt_gap_medium");
+}
+
 int main(void) {
     printf("\n--- Running MBR/VBR Bootkit Auditor Tests ---\n");
     test_clean_grub2_mbr();
@@ -461,6 +554,8 @@ int main(void) {
     test_device_open_failure_is_error();
     test_device_deep_gap_and_short_read();
     test_bootloader_classification();
+    test_whole_disk_superfloppy();
+    test_veracrypt_gap_medium();
     TEST_SUMMARY();
     return 0;
 }
