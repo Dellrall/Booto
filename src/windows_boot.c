@@ -359,7 +359,7 @@ static void check_run_keys(winboot_scan_result_t *res, const char *hive, const r
     static const char *const keys[] = { "Microsoft\\Windows\\CurrentVersion\\Run", "Microsoft\\Windows\\CurrentVersion\\RunOnce",
                                         "Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
                                         "Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce" };
-    char name[128], v[512], reason[96];
+    char name[256], v[512], reason[96];  // value names up to reg_hive's 255 bytes
     for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
         uint32_t key = key_path(h, base, keys[k]);
         for (uint32_t i = 0; key && reg_hive_value_name_at(h, key, i, name, sizeof(name)); i++) {

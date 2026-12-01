@@ -375,6 +375,29 @@ static void test_winlogon_entries(void) {
     TEST_PASS("test_winlogon_entries");
 }
 
+/* A Run value whose name is 128-255 bytes long is still read. */
+static void test_long_run_name(void) {
+    TEST_START("test_long_run_name");
+    char name[201];
+    memset(name, 'A', 200);
+    name[200] = '\0';
+    winboot_scan_result_t *r = calloc(1, sizeof(*r));
+    for (int bad = 0; bad < 2; bad++) {
+        hv_t h;
+        hv_init(&h, g_hive, sizeof(g_hive));
+        uint32_t v = hv_string(&h, name, bad ? "powershell -w hidden -enc AAAA" : "C:\\Program Files\\Vendor\\tray.exe");
+        uint32_t run = hv_key(&h, "Run", NULL, 0, &v, 1);
+        uint32_t cv = hv_key(&h, "CurrentVersion", &run, 1, NULL, 0);
+        uint32_t w = hv_key(&h, "Windows", &cv, 1, NULL, 0);
+        uint32_t ms = hv_key(&h, "Microsoft", &w, 1, NULL, 0);
+        put("WINDOWS/system32/config/SOFTWARE", g_hive, hv_root(&h, hv_key(&h, "ROOT", &ms, 1, NULL, 0)));
+        ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
+        ASSERT_TRUE(has_rule(r, "WIN_RUN_KEY", "powershell") == (bad == 1), "Long-named Run value checked");
+    }
+    free(r);
+    TEST_PASS("test_long_run_name");
+}
+
 /* A root without System32/drivers still gets the persistence checks. */
 static void test_no_drivers_dir(void) {
     TEST_START("test_no_drivers_dir");
@@ -503,6 +526,7 @@ int main(void) {
     test_evtx();
     test_persistence();
     test_winlogon_entries();
+    test_long_run_name();
     test_no_drivers_dir();
     test_ransomware();
     char cmd[128];
