@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unplugging a USB mouse or tablet no longer makes the TUI spin at 100% CPU: the dead device is closed and dropped. A pointer whose axis range spans the full 32-bit range maps to the screen without overflowing.
 - In the Storage pane, Space and Enter with no drives found say so instead of reading a missing drive. Enter on a BitLocker volume opens its unlock like F3, and a second unlock or a second read-only open is refused with a message instead of stacking on the same mount point.
 - On a very small terminal, split panes keep a positive size and stay below the top bar. The INCOMPLETE banner no longer counts engines with nothing to check as failed, a pane that grows taller drops scrolling it no longer needs, the findings columns stay inside a narrow pane, and a click on a pane's bottom border does nothing.
+- A dual-signed PE (a SHA-1 signature with the SHA-256 one nested in it, or a second certificate entry) is verified by its SHA-256 signature instead of only the first entry, so its later signatures count and a patched image that keeps one stale signature is still a hash mismatch.
 
 ## [1.12.2-beta] - 2026-11-22
 

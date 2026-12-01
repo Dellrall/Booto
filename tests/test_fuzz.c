@@ -19,6 +19,9 @@
 #include "hive_fixture.h"
 #include "windows_boot.h"
 #include "ntfs_undelete.h"
+#define build_pe fixture_build_pe // this file has its own build_pe seed
+#include "pe_fixture.h"
+#undef build_pe
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -457,8 +460,21 @@ static void test_fuzz_uefi_parser(void) {
     ASSERT_INT_EQ(uefi_parse_pe_buffer(g_seed_b, len32, &info), BOOTO_OK, "PE32 seed parses");
     ASSERT_TRUE(!info.is_pe32_plus && info.has_authenticode, "PE32 seed reaches cert table");
 
-    fuzz_seed_t seeds[] = {{g_seed_a, len64, hot, 2}, {g_seed_b, len32, hot, 2}};
-    ASSERT_TRUE(fuzz_run(target_pe, seeds, 2, 0xD1B54A32D192ED03ULL), "PE fuzz run");
+    // A dual-signed image reaches the nested-signature walk in each_sig.
+    static uint8_t dual[FUZZ_MAX_LEN];
+    EVP_PKEY *key = EVP_RSA_gen(2048);
+    X509 *cert = fixture_cert(key);
+    size_t lend = sign_pe_dual(dual, sizeof(dual), key, cert);
+    X509_free(cert);
+    EVP_PKEY_free(key);
+    ASSERT_TRUE(lend > 0, "Dual-signed seed built");
+    ASSERT_INT_EQ(uefi_parse_pe_buffer(dual, lend, &info), BOOTO_OK, "Dual-signed seed parses");
+    authenticode_verify(dual, lend, &info);
+    ASSERT_INT_EQ(info.authenticode_state, AUTHENTICODE_VALID, "Dual-signed seed verifies by its nested signature");
+    static const fuzz_region_t hot_dual[] = {{0x300, 0x10}, {0x308, FUZZ_MAX_LEN - 0x308}};
+
+    fuzz_seed_t seeds[] = {{g_seed_a, len64, hot, 2}, {g_seed_b, len32, hot, 2}, {dual, lend, hot_dual, 2}};
+    ASSERT_TRUE(fuzz_run(target_pe, seeds, 3, 0xD1B54A32D192ED03ULL), "PE fuzz run");
     TEST_PASS("test_fuzz_uefi_parser");
 }
 
