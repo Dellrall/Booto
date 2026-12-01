@@ -6,6 +6,8 @@
 #include "disk_mount.h"
 
 #include <errno.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -304,6 +306,55 @@ static void test_exec_argv_stdin_verbatim(void) {
     TEST_PASS("test_exec_argv_stdin_verbatim");
 }
 
+static char g_big[1 << 20]; /* larger than a pipe buffer, so writing to an exited child hits EPIPE */
+
+static void *slow_reader(void *arg) {
+    const char *const argv[] = {"sleep", "0.3", NULL};
+    *(booto_error_t *)arg = disk_exec_argv(argv, g_big, sizeof(g_big), NULL);
+    return NULL;
+}
+
+static void test_exec_sigpipe_thread_local(void) {
+    TEST_START("test_exec_sigpipe_thread_local");
+    memset(g_big, 'A', sizeof(g_big));
+    /* CI runners (e.g. Node.js) often start jobs with SIGPIPE already ignored: establish SIG_DFL first. */
+    struct sigaction dfl = {0}, orig;
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(SIGPIPE, &dfl, &orig);
+
+    /* While another thread is blocked feeding a child, a fork here must still inherit SIG_DFL. */
+    booto_error_t slow = BOOTO_ERR_GENERIC;
+    pthread_t t;
+    bool ignored = false;
+    ASSERT_TRUE(pthread_create(&t, NULL, slow_reader, &slow) == 0, "start writer thread");
+    for (int i = 0; i < 60; i++) {
+        struct sigaction cur;
+        sigaction(SIGPIPE, NULL, &cur);
+        ignored |= cur.sa_handler == SIG_IGN;
+        usleep(10000);
+    }
+    pthread_join(t, NULL);
+    ASSERT_TRUE(!ignored, "SIGPIPE never ignored process-wide while a write is in flight");
+    ASSERT_INT_EQ(slow, BOOTO_OK, "Writer thread survives EPIPE");
+
+    const char *const argv[] = {"true", NULL};
+    sigset_t before, after, pending;
+    pthread_sigmask(SIG_SETMASK, NULL, &before);
+    booto_error_t err = disk_exec_argv(argv, g_big, sizeof(g_big), NULL);
+    pthread_sigmask(SIG_SETMASK, NULL, &after);
+    sigpending(&pending);
+    struct sigaction sa;
+    sigaction(SIGPIPE, NULL, &sa);
+
+    ASSERT_INT_EQ(err, BOOTO_OK, "Child exiting before reading stdin is not fatal to us");
+    ASSERT_TRUE(sa.sa_handler == SIG_DFL, "Process-wide SIGPIPE disposition never changes");
+    ASSERT_TRUE(sigismember(&after, SIGPIPE) == sigismember(&before, SIGPIPE), "Thread mask restored");
+    ASSERT_TRUE(!sigismember(&pending, SIGPIPE), "Raised SIGPIPE consumed, not left pending");
+    sigaction(SIGPIPE, &orig, NULL);
+    TEST_PASS("test_exec_sigpipe_thread_local");
+}
+
 static void test_exec_argv_not_found(void) {
     TEST_START("test_exec_argv_not_found");
     const char *const argv[] = {"booto_definitely_missing_binary_xyz", NULL};
@@ -402,6 +453,7 @@ int main(void) {
     test_fs_magic_probing();
     test_luks_invalid_mapper_name();
     test_exec_argv_stdin_verbatim();
+    test_exec_sigpipe_thread_local();
     test_exec_argv_not_found();
     test_ensure_private_dir();
     test_resolve_in_root();

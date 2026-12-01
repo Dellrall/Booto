@@ -23,6 +23,7 @@
 #include <linux/fs.h>
 #include <linux/openat2.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,12 +39,33 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* Block SIGPIPE in this thread only, so an early-exiting child yields EPIPE. The process-wide
+   disposition stays untouched: a concurrent fork in another thread never execs with SIG_IGN. */
+static void sigpipe_block(sigset_t *old) {
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &s, old);
+}
+
+/* Drop any SIGPIPE our writes raised, then restore the caller's mask. */
+static void sigpipe_restore(const sigset_t *old) {
+    if (!sigismember(old, SIGPIPE)) {
+        sigset_t s;
+        sigemptyset(&s);
+        sigaddset(&s, SIGPIPE);
+        const struct timespec zero = {0, 0};
+        while (sigtimedwait(&s, NULL, &zero) == SIGPIPE) {}
+    }
+    pthread_sigmask(SIG_SETMASK, old, NULL);
+}
+
 booto_error_t disk_exec_argv(const char *const argv[], const char *stdin_data, size_t stdin_len, int *exit_status) {
     if (exit_status) *exit_status = -1;
     if (!argv || !argv[0]) return BOOTO_ERR_INVALID_ARG;
 
     int pfd[2] = {-1, -1};
-    if (stdin_data && pipe(pfd) != 0) return BOOTO_ERR_IO;
+    if (stdin_data && pipe2(pfd, O_CLOEXEC) != 0) return BOOTO_ERR_IO;
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -68,12 +90,8 @@ booto_error_t disk_exec_argv(const char *const argv[], const char *stdin_data, s
 
     if (stdin_data) {
         close(pfd[0]);
-        /* Ignore SIGPIPE so an early-exiting child only yields EPIPE here. */
-        struct sigaction ign, old;
-        memset(&ign, 0, sizeof(ign));
-        ign.sa_handler = SIG_IGN;
-        sigemptyset(&ign.sa_mask);
-        sigaction(SIGPIPE, &ign, &old);
+        sigset_t old;
+        sigpipe_block(&old);
         size_t off = 0;
         while (off < stdin_len) {
             ssize_t w = write(pfd[1], stdin_data + off, stdin_len - off);
@@ -84,7 +102,7 @@ booto_error_t disk_exec_argv(const char *const argv[], const char *stdin_data, s
             off += (size_t)w;
         }
         close(pfd[1]);
-        sigaction(SIGPIPE, &old, NULL);
+        sigpipe_restore(&old);
     }
 
     int status = 0;
@@ -127,8 +145,8 @@ static booto_error_t exec_capture(const char *const argv[], const uint8_t *stdin
     if (!argv || !argv[0] || !out || !out_len || (!stdin_data && stdin_len > 0)) return BOOTO_ERR_INVALID_ARG;
 
     int in_pfd[2], out_pfd[2];
-    if (pipe(in_pfd) != 0) return BOOTO_ERR_IO;
-    if (pipe(out_pfd) != 0) {
+    if (pipe2(in_pfd, O_CLOEXEC) != 0) return BOOTO_ERR_IO;
+    if (pipe2(out_pfd, O_CLOEXEC) != 0) {
         close(in_pfd[0]); close(in_pfd[1]);
         return BOOTO_ERR_IO;
     }
@@ -156,12 +174,8 @@ static booto_error_t exec_capture(const char *const argv[], const uint8_t *stdin
     int wfd = in_pfd[1];
     int rfd = out_pfd[0];
 
-    /* Ignore SIGPIPE so an early-exiting child only yields EPIPE here. */
-    struct sigaction ign, old;
-    memset(&ign, 0, sizeof(ign));
-    ign.sa_handler = SIG_IGN;
-    sigemptyset(&ign.sa_mask);
-    sigaction(SIGPIPE, &ign, &old);
+    sigset_t old;
+    sigpipe_block(&old);
 
     if (stdin_len == 0) {
         close(wfd);
@@ -238,7 +252,7 @@ static booto_error_t exec_capture(const char *const argv[], const uint8_t *stdin
     do {
         wr = waitpid(pid, &status, 0);
     } while (wr < 0 && errno == EINTR);
-    sigaction(SIGPIPE, &old, NULL);
+    sigpipe_restore(&old);
 
     if (err == BOOTO_OK) {
         if (wr < 0) err = BOOTO_ERR_GENERIC;
