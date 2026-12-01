@@ -313,16 +313,29 @@ static uint32_t key_path(const reg_hive_t *h, uint32_t key, const char *rel) {
     return key;
 }
 
-/* Every comma-separated entry of v is exe, by name or as the last part of a path. */
+/* One entry (len bytes, maybe quoted) is exe by bare name or in the Windows or System32 folder, with no arguments:
+ * "evil.exe \\explorer.exe" or C:\\Users\\Public\\explorer.exe is not. */
+static bool system_entry(const char *v, size_t len, const char *exe) {
+    static const char *const dirs[] = { "", "%SystemRoot%\\", "%SystemRoot%\\system32\\", "\\Windows\\",
+                                        "\\Windows\\system32\\" };
+    size_t first = 0, elen = strlen(exe);
+    if (len >= 2 && v[0] == '"' && v[len - 1] == '"') { v++; len -= 2; }
+    if (len >= 2 && isalpha((unsigned char)v[0]) && v[1] == ':') { v += 2; len -= 2; first = 3; }  // a drive only before \\Windows
+    for (size_t k = first; k < sizeof(dirs) / sizeof(dirs[0]); k++) {
+        size_t dlen = strlen(dirs[k]);
+        if (len == dlen + elen && strncasecmp(v, dirs[k], dlen) == 0 && strncasecmp(v + dlen, exe, elen) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* Every comma-separated entry of v is exe (see system_entry). */
 static bool only_entries(const char *v, const char *exe) {
-    size_t elen = strlen(exe);
     while (*v) {
         while (*v == ' ' || *v == ',') v++;
         size_t len = strcspn(v, ",");
         while (len > 0 && v[len - 1] == ' ') len--;
-        if (len > 0 && !(len >= elen && strncasecmp(v + len - elen, exe, elen) == 0 &&
-                         (len == elen || v[len - elen - 1] == '\\')))
-            return false;
+        if (len > 0 && !system_entry(v, len, exe)) return false;
         v += len;
         while (*v && *v != ',') v++;
     }

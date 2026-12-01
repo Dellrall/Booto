@@ -336,6 +336,40 @@ static void test_persistence(void) {
     TEST_PASS("test_persistence");
 }
 
+/* SOFTWARE hive holding only Winlogon Shell and Userinit. */
+static size_t winlogon_hive(const char *shell, const char *userinit) {
+    hv_t h;
+    hv_init(&h, g_hive, sizeof(g_hive));
+    uint32_t wl[] = { hv_string(&h, "Shell", shell), hv_string(&h, "Userinit", userinit) };
+    uint32_t w = hv_key(&h, "Winlogon", NULL, 0, wl, 2);
+    uint32_t cv = hv_key(&h, "CurrentVersion", &w, 1, NULL, 0);
+    uint32_t nt = hv_key(&h, "Windows NT", &cv, 1, NULL, 0);
+    uint32_t ms = hv_key(&h, "Microsoft", &nt, 1, NULL, 0);
+    return hv_root(&h, hv_key(&h, "ROOT", &ms, 1, NULL, 0));
+}
+
+/* Shell and Userinit pass only as the bare name or under the Windows folder, with nothing else on the line. */
+static void test_winlogon_entries(void) {
+    TEST_START("test_winlogon_entries");
+    static const struct { const char *shell, *userinit; bool bad; } cases[] = {
+        { "explorer.exe", "C:\\Windows\\system32\\userinit.exe,", false },
+        { "\"C:\\WINDOWS\\explorer.exe\"", "%SystemRoot%\\system32\\userinit.exe", false },
+        { "\\Windows\\explorer.exe", "userinit.exe, D:\\Windows\\System32\\userinit.exe", false },
+        { "evil.exe \\explorer.exe", "cmd.exe /c evil.bat & \\userinit.exe,", true },
+        { "C:\\Users\\Public\\explorer.exe", "C:\\Users\\Public\\userinit.exe", true },
+        { "C:explorer.exe", "%SystemRoot%\\Temp\\userinit.exe", true },
+    };
+    winboot_scan_result_t *r = calloc(1, sizeof(*r));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        put("WINDOWS/system32/config/SOFTWARE", g_hive, winlogon_hive(cases[i].shell, cases[i].userinit));
+        ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
+        ASSERT_TRUE(has_rule(r, "WIN_WINLOGON_SHELL", "") == cases[i].bad, cases[i].shell);
+        ASSERT_TRUE(has_rule(r, "WIN_WINLOGON_USERINIT", "") == cases[i].bad, cases[i].userinit);
+    }
+    free(r);
+    TEST_PASS("test_winlogon_entries");
+}
+
 /* A root without System32/drivers still gets the persistence checks. */
 static void test_no_drivers_dir(void) {
     TEST_START("test_no_drivers_dir");
@@ -463,6 +497,7 @@ int main(void) {
     test_bcd();
     test_evtx();
     test_persistence();
+    test_winlogon_entries();
     test_no_drivers_dir();
     test_ransomware();
     char cmd[128];
