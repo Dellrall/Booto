@@ -639,6 +639,9 @@ A core boot file signed by someone else is a replacement.
 Core boot files always carry one.
 .TP
 .BR "is not a valid PE image" " (HIGH)"
+A file over 64 MiB (a GPU driver such as
+.IR nvlddmkm.sys )
+is not read and not reported: it is counted as not checked.
 .PP
 Every
 .I .sys
