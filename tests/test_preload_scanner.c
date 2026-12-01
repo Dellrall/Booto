@@ -198,6 +198,89 @@ static void test_oversized_conf_incomplete(void) {
     TEST_PASS("test_oversized_conf_incomplete");
 }
 
+typedef struct {
+    const char *rule, *target;
+    booto_severity_t sev;
+} want_t;
+
+// Exactly the findings in want, each with its target and grade, in any order.
+static void expect_findings(const preload_scan_result_t *res, const want_t *want, size_t n) {
+    for (int i = 0; i < res->threats_detected && i < MAX_PRELOAD_THREATS; i++)
+        printf("  got %s %s (%d) in %s\n", res->findings[i].rule_id, res->findings[i].target_library,
+               res->findings[i].severity, res->findings[i].file_path);
+    ASSERT_INT_EQ(res->threats_detected, (int)n, "One finding per hook; stock lines are silent");
+    for (size_t w = 0; w < n; w++) {
+        bool found = false;
+        for (int i = 0; i < res->threats_detected; i++)
+            found |= strcmp(res->findings[i].rule_id, want[w].rule) == 0 &&
+                     strcmp(res->findings[i].target_library, want[w].target) == 0 && res->findings[i].severity == want[w].sev;
+        if (!found) printf("missing %s %s\n", want[w].rule, want[w].target);
+        ASSERT_TRUE(found, "Hook reported with its grade");
+    }
+}
+
+static void test_pam_stacks(void) {
+    TEST_START("test_pam_stacks");
+    make_root();
+    /* Stock Debian 12 and Fedora stacks: silent. */
+    write_file("/etc/pam.d/common-auth",
+               "# here are the per-package modules (the \"Primary\" block)\n"
+               "auth\t[success=1 default=ignore]\tpam_unix.so nullok\n"
+               "auth\trequisite\t\t\tpam_deny.so\n"
+               "auth\trequired\t\t\tpam_permit.so\n");
+    write_file("/etc/pam.d/common-session",
+               "session\t[default=1]\t\t\tpam_permit.so\nsession\trequisite\t\t\tpam_deny.so\n"
+               "session\trequired\t\t\tpam_permit.so\n-session optional pam_systemd.so\n");
+    write_file("/etc/pam.d/su", "auth       sufficient pam_rootok.so\n@include common-auth\n");
+    write_file("/etc/pam.d/lightdm-greeter", "auth      required pam_permit.so\nauth      optional pam_gnome_keyring.so\n");
+    write_file("/etc/pam.d/gdm-autologin",
+               "auth    requisite       pam_nologin.so\nauth    required        pam_permit.so\n@include common-account\n");
+    write_file("/etc/pam.d/system-auth",
+               "auth        required      pam_env.so\nauth        sufficient    pam_unix.so nullok\n"
+               "auth        [default=1 ignore=ignore success=ok] pam_usertype.so isregular\n"
+               "auth        required      pam_deny.so\n"
+               "auth        required      /usr/lib64/security/pam_faillock.so preauth\n"
+               "session     optional      pam_exec.so quiet /usr/bin/logger -t login\n");
+    write_file("/etc/pam.d/password-auth", "auth    include  system-auth\naccount substack system-auth\n");
+    write_file("/etc/pam.d/anaconda", "auth sufficient pam_permit.so\n");
+    write_file("/usr/lib/x86_64-linux-gnu/security/pam_unix.so", "\x7f" "ELF hooks by diamorphine");
+    char lib[96];
+    snprintf(lib, sizeof(lib), "%s/lib", g_root);
+    ASSERT_INT_EQ(symlink("usr/lib", lib), 0, "Create merged-usr symlink");
+
+    /* Backdoors. */
+    write_file("/etc/pam.d/sshd", "AUTH SUFFICIENT pam_permit.so # let everyone in\n@include common-auth\n");
+    write_file("/etc/pam.d/sudo", "auth sufficient pam_unix.so\nauth required pam_permit.so\n");
+    write_file("/etc/pam.d/login", "auth \\\n  [success=done default=ignore] \\\n  pam_permit.so\n");
+    write_file("/etc/pam.d/passwd",
+               "auth optional pam_exec.so quiet expose_authtok /tmp/.x/log.sh\n"
+               "password optional pam_exec.so /bin/sh -c /var/tmp/.k\n"
+               "-auth required /tmp/.pam/pam_evil.so\n"
+               "account required /usr/local/lib/pam_custom.so\n"
+               "auth required ../../dev/shm/p.so\n");
+
+    preload_scan_result_t res;
+    booto_error_t err = preload_scan_rootfs(g_root, &res);
+    remove_tree();
+
+    ASSERT_INT_EQ(err, BOOTO_OK, "Scan must return BOOTO_OK");
+    static const want_t want[] = {
+        { "PERSIST_PAM_EXEC", "/usr/bin/logger", SEVERITY_MEDIUM },
+        { "PERSIST_PAM_PERMIT", "pam_permit.so", SEVERITY_MEDIUM },  // anaconda
+        { "PERSIST_PAM_PERMIT", "pam_permit.so", SEVERITY_HIGH },    // sshd: sufficient, any case
+        { "PERSIST_PAM_PERMIT", "pam_permit.so", SEVERITY_HIGH },    // sudo: pam_unix only sufficient
+        { "PERSIST_PAM_PERMIT", "pam_permit.so", SEVERITY_HIGH },    // login: split with '\\'
+        { "PERSIST_PAM_EXEC", "/tmp/.x/log.sh", SEVERITY_CRITICAL },
+        { "PERSIST_PAM_EXEC", "/bin/sh", SEVERITY_CRITICAL },
+        { "PERSIST_PAM_MODULE_PATH", "/tmp/.pam/pam_evil.so", SEVERITY_CRITICAL },
+        { "PERSIST_PAM_MODULE_PATH", "/usr/local/lib/pam_custom.so", SEVERITY_MEDIUM },
+        { "PERSIST_PAM_MODULE_PATH", "../../dev/shm/p.so", SEVERITY_CRITICAL },
+        { "BOOTO_YARA_LINUX_ROOTKIT_FAMILY", "", SEVERITY_HIGH },  // once, though /lib and /usr/lib both list it
+    };
+    expect_findings(&res, want, sizeof(want) / sizeof(want[0]));
+    TEST_PASS("test_pam_stacks");
+}
+
 static void test_modprobe_install_hook(void) {
     TEST_START("test_modprobe_install_hook");
     make_root();
@@ -629,6 +712,7 @@ int main(void) {
     test_full_table_keeps_severity();
     test_account_triage();
     test_intermediate_symlinks_in_root();
+    test_pam_stacks();
     TEST_SUMMARY();
     return 0;
 }

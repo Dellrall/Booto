@@ -38,10 +38,12 @@ typedef struct {
  *        LD_PRELOAD in <root>/etc/environment, suspicious ld.so.conf.d search paths, modprobe.d
  *        install hooks (PERSIST_MODPROBE_INSTALL), udev RUN hooks (PERSIST_UDEV_RUN), systemd Exec lines
  *        (PERSIST_SYSTEMD_EXEC), cron jobs and rc.local (PERSIST_CRON), shell profiles (PERSIST_SHELL_PROFILE)
- *        and authorized_keys forced commands (PERSIST_SSH_FORCED_COMMAND) that run temp/hidden-path programs
+ *        authorized_keys forced commands (PERSIST_SSH_FORCED_COMMAND), PAM stacks (PERSIST_PAM_PERMIT, PERSIST_PAM_EXEC,
+ *        PERSIST_PAM_MODULE_PATH) that run temp/hidden-path programs
  *        or code fetched at run time (curl/wget/base64 piped into a shell), and known rootkit install
  *        paths from rootkit_file_iocs.json (IOC_*), and the signed YARA rules over every ELF file directly in the
- *        program, library and temp folders (bin, sbin, lib, usr/local, tmp, ...). Account triage: a second UID 0
+ *        program, library, PAM module and temp folders (bin, sbin, lib, lib/security, usr/local, tmp, ...).
+ *        Account triage: a second UID 0
  *        account (ACCT_UID0_ALIAS), an empty shadow password (ACCT_EMPTY_PASSWORD), sudoers NOPASSWD: ALL
  *        (ACCT_SUDO_NOPASSWD_ALL), zeroed wtmp records (ACCT_WTMP_ZEROED) and shell history linked to /dev/null
  *        (ACCT_HISTORY_DEVNULL).
