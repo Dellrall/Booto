@@ -43,7 +43,8 @@ static const size_t G_SCRIPT_RULES_COUNT = sizeof(G_SCRIPT_RULES) / sizeof(G_SCR
 
 #define CPIO_HDR_LEN        110U
 #define CPIO_MAX_SEGMENTS   64
-#define CPIO_MAX_DECOMP_DEPTH 2
+/* The kernel unpacks one compression layer per segment (init/initramfs.c); one layer also caps RAM at one INITRD_DECOMP_CAP. */
+#define CPIO_MAX_DECOMP_DEPTH 1
 #define INITRD_DECOMP_CAP   ((size_t)1024 * 1024 * 1024)
 
 typedef struct {
@@ -112,7 +113,7 @@ static void add_initramfs_threat(initramfs_scan_result_t *result,
 // True when the line pipes into sh or bash ("| sh", "|/bin/bash -s"), not into sha256sum or shuf.
 static bool pipes_to_shell(const char *line, size_t len) {
     for (size_t i = 0; i < len; i++) {
-        if (line[i] != '|' || (i + 1 < len && line[i + 1] == '|')) continue;
+        if (line[i] != '|' || (i + 1 < len && line[i + 1] == '|') || (i > 0 && line[i - 1] == '|')) continue;
         size_t j = i + 1;
         while (j < len && (line[j] == ' ' || line[j] == '\t')) j++;
         if (len - j >= 5 && memcmp(&line[j], "/bin/", 5) == 0) j += 5;
@@ -256,7 +257,7 @@ static booto_error_t audit_segments(const uint8_t *buf, size_t len, int depth, i
             return BOOTO_ERR_CORRUPT_DATA;
         }
         if (depth >= CPIO_MAX_DECOMP_DEPTH) {
-            LOG_ERROR("Initramfs compression nesting exceeds %d levels", CPIO_MAX_DECOMP_DEPTH);
+            LOG_ERROR("Initramfs segment at offset %zu is compressed twice; the kernel cannot boot it", off);
             return BOOTO_ERR_CORRUPT_DATA;
         }
 
