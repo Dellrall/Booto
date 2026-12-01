@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- The live ISO now installs kernel security updates that change the kernel ABI and boots the newest kernel with its matching initrd, instead of the oldest one.
 - `build_iso.sh` unmounts host `/proc`, `/sys` and `/dev` binds left under the workspace by a killed earlier build before deleting it, instead of recursing into the host `/dev`.
 - A kernel module installed as a symlink (for example `rk.ko -> /var/tmp/.x/rk.ko`) is now resolved and inspected inside the target, instead of being skipped because the link target did not exist on the live system.
 - `--undelete` refuses an NTFS volume whose `$MFT` run list is sparse or reaches past the real end of the device, instead of walking billions of empty records.
