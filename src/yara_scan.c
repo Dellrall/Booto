@@ -41,6 +41,13 @@ static booto_error_t load(void) {
     booto_error_t err = rules_read_signed(YARA_RULES_FILE, &src, &len, path, sizeof(path));
     if (err == BOOTO_ERR_NOT_FOUND) return BOOTO_OK;
     if (err != BOOTO_OK) return err;
+    int version = rules_yara_version(src, len);
+    if (version < RULES_MIN_VERSION) {
+        LOG_ERROR("YARA rules '%s' have version %d, below the minimum %d; refusing rolled-back rules", path, version,
+                  RULES_MIN_VERSION);
+        free(src);
+        return BOOTO_ERR_CORRUPT_DATA;
+    }
 
     YR_COMPILER *c = NULL;
     err = BOOTO_ERR_CORRUPT_DATA;

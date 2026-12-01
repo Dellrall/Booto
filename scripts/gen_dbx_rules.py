@@ -11,6 +11,7 @@ Output: the rules JSON (uefi_dbx_revocations.json) and, optionally, the C includ
 Offline and deterministic: same input, same bytes. Standard library only.
 """
 import json
+import os
 import re
 import sys
 
@@ -60,7 +61,7 @@ def main(argv):
     with open(argv[1], encoding="utf-8") as f:
         rules = list(entries(json.load(f)))
     with open(argv[2], "w", encoding="ascii", newline="\n") as f:
-        json.dump({"revocations": rules}, f, indent=2)
+        json.dump({"version": int(os.environ["BOOTO_RULES_VERSION"]), "revocations": rules}, f, indent=2)
         f.write("\n")
     if len(argv) == 4:
         with open(argv[3], "w", encoding="ascii", newline="\n") as f:

@@ -13,6 +13,10 @@
 # ==============================================================================
 set -euo pipefail
 
+# Monotonic rules version, written into every file. Bump it with RULES_MIN_VERSION in include/rules_loader.h and the
+# first line of rules/bootkits.yar whenever a rule is removed or narrowed, so older signed packs are refused.
+RULES_VERSION=2
+
 # Fall back to ./rules only without an explicit target: a named directory is created, never swapped for ./rules.
 RULES_DIR="${1:-/persistence/rules}"
 if [ -z "${1:-}" ] && [ ! -d "${RULES_DIR}" ]; then
@@ -31,13 +35,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DBX_INC=()
 [ -d "${REPO_ROOT}/src" ] && DBX_INC=("${REPO_ROOT}/src/dbx_builtin.inc")
-DBX_COUNT="$(python3 "${SCRIPT_DIR}/gen_dbx_rules.py" "${REPO_ROOT}/rules/sources/dbx_info_msft_latest.json" \
+DBX_COUNT="$(BOOTO_RULES_VERSION="${RULES_VERSION}" python3 "${SCRIPT_DIR}/gen_dbx_rules.py" "${REPO_ROOT}/rules/sources/dbx_info_msft_latest.json" \
     "${RULES_DIR}/uefi_dbx_revocations.json" "${DBX_INC[@]}")"
 
 # 2. Linux LKM / Ring-0 rootkit symbol signatures
 echo "[+] Writing LKM Ring-0 rootkit signatures..."
-cat << 'EOF_LKM' > "${RULES_DIR}/lkm_rootkit_signatures.json"
-{
+{ printf '{\n  "version": %s,\n' "${RULES_VERSION}"; cat << 'EOF_LKM'; } > "${RULES_DIR}/lkm_rootkit_signatures.json"
   "signatures": [
     {
       "name": "Syscall Table Hooking",
@@ -152,8 +155,7 @@ EOF_LKM
 #    target: "mbr_bootstrap" (sector 0, first 446 bytes) | "vbr_sector" (partition boot sector, 512 bytes)
 #    unknown_bootloader_only: fire only when no known bootloader was identified in the MBR
 echo "[+] Writing MBR/VBR bootkit signatures..."
-cat << 'EOF_MBR' > "${RULES_DIR}/mbr_bootkit_signatures.json"
-{
+{ printf '{\n  "version": %s,\n' "${RULES_VERSION}"; cat << 'EOF_MBR'; } > "${RULES_DIR}/mbr_bootkit_signatures.json"
   "signatures": [
     {
       "name": "Rovnix / Carberp MBR Bootkit",
@@ -215,8 +217,7 @@ EOF_MBR
 
 # 4. Known rootkit file paths (presence under the target root is the indicator; mirrors G_BUILTIN_IOC)
 echo "[+] Writing known rootkit file indicators..."
-cat << 'EOF_IOC' > "${RULES_DIR}/rootkit_file_iocs.json"
-{
+{ printf '{\n  "version": %s,\n' "${RULES_VERSION}"; cat << 'EOF_IOC'; } > "${RULES_DIR}/rootkit_file_iocs.json"
   "files": [
     {
       "name": "Jynx2 LD_PRELOAD Rootkit",
@@ -297,8 +298,12 @@ if [ -n "${BOOTO_RULES_SIGNING_KEY:-}" ]; then
         openssl pkeyutl -sign -rawin -inkey "${BOOTO_RULES_SIGNING_KEY}" \
             -in "${RULES_DIR}/${f}.json" -out "${RULES_DIR}/${f}.json.sig"
     done
-    # bootkits.yar is written by hand, not generated; re-sign it with the pack.
+    # bootkits.yar is written by hand, not generated; re-sign it with the pack once its version line matches.
     if [ -f "${RULES_DIR}/bootkits.yar" ]; then
+        if [ "$(head -n 1 "${RULES_DIR}/bootkits.yar")" != "// booto_rules_version: ${RULES_VERSION}" ]; then
+            echo "[-] ${RULES_DIR}/bootkits.yar must start with '// booto_rules_version: ${RULES_VERSION}'" >&2
+            exit 1
+        fi
         openssl pkeyutl -sign -rawin -inkey "${BOOTO_RULES_SIGNING_KEY}" \
             -in "${RULES_DIR}/bootkits.yar" -out "${RULES_DIR}/bootkits.yar.sig"
     fi

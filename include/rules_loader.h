@@ -25,6 +25,12 @@
 #define RULES_MAX_PATTERN_BYTES 64
 #define RULES_MAX_IOC_PATHS 8
 
+/* Anti-rollback floor: every signed rules file carries a version (JSON top-level "version": N; bootkits.yar first
+ * line "// booto_rules_version: N"). A file with no version or one below this floor is refused even though its
+ * signature verifies, so an older signed pack dropped in /persistence/rules cannot replace newer rules. Bump it with
+ * RULES_VERSION in scripts/update_rules.sh whenever a rule is removed or narrowed. */
+#define RULES_MIN_VERSION 2
+
 typedef enum { RULES_SOURCE_BUILTIN, RULES_SOURCE_FILE } rules_source_t;
 
 /* uefi_dbx_revocations.json: {"revocations":[{sha256,threat,cve,severity,description}]}
@@ -116,6 +122,10 @@ booto_error_t rules_get_ioc(const rules_ioc_set_t **out); /* rootkit_file_iocs.j
 /* Find `file` on the rules search path, read it (NUL-terminated, at most 1 MiB) and check its "<file>.sig".
  * BOOTO_ERR_NOT_FOUND when absent everywhere; BOOTO_ERR_CORRUPT_DATA when unsigned or altered. Caller frees *buf. */
 booto_error_t rules_read_signed(const char *file, char **buf, size_t *len, char *path, size_t path_cap);
+
+/* Version from the "// booto_rules_version: N" first line of bootkits.yar (untrusted bytes; only that line is read).
+ * -1 when the line is missing or malformed. */
+int rules_yara_version(const char *src, size_t len);
 
 /* Tests: forget cached sets (and the YARA rules) so the next rules_get_* reloads. */
 void rules_reset_cache(void);

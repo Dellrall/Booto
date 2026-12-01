@@ -651,15 +651,44 @@ static bool parse_mbr_entry(jp_t *p, void *vset) {
 
 typedef bool (*entry_parser_t)(jp_t *p, void *set);
 
-/* Document: one top-level object holding exactly one `array_key` array of entry objects. */
-static bool parse_document(const char *buf, size_t len, const char *array_key, entry_parser_t parse_entry, void *set) {
+/* Rules version at s[*pos]: 1 to 9 decimal digits, no sign, fraction or leading zero; -1 when malformed. */
+static int read_version(const char *s, size_t len, size_t *pos) {
+    size_t start = *pos;
+    int v = 0;
+    while (*pos < len && s[*pos] >= '0' && s[*pos] <= '9') {
+        if (*pos - start >= 9) return -1;
+        v = v * 10 + (s[*pos] - '0');
+        (*pos)++;
+    }
+    if (*pos == start || (s[start] == '0' && *pos - start > 1)) return -1;
+    return v;
+}
+
+int rules_yara_version(const char *src, size_t len) {
+    static const char prefix[] = "// booto_rules_version: ";
+    size_t pos = sizeof(prefix) - 1;
+    if (!src || len < pos || memcmp(src, prefix, pos) != 0) return -1;
+    int v = read_version(src, len, &pos);
+    return pos < len && src[pos] == '\n' ? v : -1;
+}
+
+/* Document: one top-level object with an integer "version" and exactly one `array_key` array of entry objects.
+ * *version stays -1 when the key is absent. */
+static bool parse_document(const char *buf, size_t len, const char *array_key, entry_parser_t parse_entry, void *set,
+                           int *version) {
     jp_t p = { buf, len, 0, 0 };
     char key[32];
     bool first = true;
     bool found = false;
     int r;
+    *version = -1;
     if (!jp_enter(&p, '{')) return false;
     while ((r = jp_member(&p, &first, key, sizeof(key))) == 1) {
+        if (strcmp(key, "version") == 0) {
+            jp_ws(&p);
+            if (*version >= 0 || (*version = read_version(p.s, p.len, &p.pos)) < 0) return false;
+            continue;
+        }
         if (strcmp(key, array_key) != 0) {
             if (!jp_skip(&p)) return false;
             continue;
@@ -799,8 +828,13 @@ static booto_error_t load_rules(const char *file, const char *array_key, entry_p
         return err == BOOTO_ERR_NOT_FOUND ? BOOTO_ERR_IO : err;
     }
     err = verify_signature(path, buf, len);
-    if (err == BOOTO_OK && !parse_document(buf, len, array_key, parse_entry, set)) {
+    int version = -1;
+    if (err == BOOTO_OK && !parse_document(buf, len, array_key, parse_entry, set, &version)) {
         LOG_ERROR("Rules file '%s' is malformed or violates the schema", path);
+        err = BOOTO_ERR_CORRUPT_DATA;
+    } else if (err == BOOTO_OK && version < RULES_MIN_VERSION) {
+        LOG_ERROR("Rules file '%s' has version %d, below the minimum %d; refusing rolled-back rules", path, version,
+                  RULES_MIN_VERSION);
         err = BOOTO_ERR_CORRUPT_DATA;
     }
     free(buf);

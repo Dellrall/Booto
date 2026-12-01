@@ -552,6 +552,14 @@ The file was changed or not signed by the Booto release key. The engine that nee
 rules. Restore the file or run
 .BR "booto \-u" .
 .TP
+.B Rules file '\fIfile\fB' has version \fIN\fB, below the minimum \fIM\fB
+A correctly signed rule file is older than the oldest pack this
+.B booto
+accepts, or carries no version. Older packs are refused so a rule that was
+narrowed or removed cannot be brought back by copying an old signed file; the
+engine that needs it fails closed. Install a current rule pack with
+.BR "booto \-u" .
+.TP
 .B Rootkit file indicators unavailable
 The IOC rule file could not be loaded; known install paths were not checked.
 .TP
@@ -611,7 +619,15 @@ Signed rule files:
 .IR uefi_dbx_revocations.json ,
 each with a
 .I .sig
-Ed25519 signature. Searched after
+Ed25519 signature, and
+.IR bootkits.yar .
+Each carries a rules version (a
+.B \(dqversion\(dq
+key, or a first line
+.B // booto_rules_version: \fIN\fB
+in the YARA file); a file below the minimum built into
+.B booto
+is refused. Searched after
 .B BOOTO_RULES_DIR
 and
 .IR /persistence/rules ,

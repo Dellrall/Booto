@@ -161,7 +161,7 @@ static void test_dbx_revocation_matching(void) {
     snprintf(json_path, sizeof(json_path), "%s/uefi_dbx_revocations.json", dir);
     snprintf(sig_path, sizeof(sig_path), "%s.sig", json_path);
     int n = snprintf(json, sizeof(json),
-                     "{\"revocations\":[{\"threat\":\"Test Bootkit\",\"cve\":\"CVE-0000-0000\","
+                     "{\"version\":2,\"revocations\":[{\"threat\":\"Test Bootkit\",\"cve\":\"CVE-0000-0000\","
                      "\"sha256\":\"%s\",\"severity\":\"HIGH\",\"description\":\"test\"}]}\n", hash);
     FILE *fp = fopen(json_path, "wb");
     ASSERT_TRUE(fp != NULL, "open json");

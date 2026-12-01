@@ -347,7 +347,7 @@ static void test_yara_on_elf_entry(void) {
     ASSERT_TRUE(mkdtemp(dir) != NULL, "temp rules dir");
     char path[96];
     snprintf(path, sizeof(path), "%s/%s", dir, YARA_RULES_FILE);
-    static const char rule[] = "rule T_ELF { meta: severity = \"HIGH\" description = \"marked ELF\" "
+    static const char rule[] = "// booto_rules_version: 2\nrule T_ELF { meta: severity = \"HIGH\" description = \"marked ELF\" "
                                "strings: $a = \"EVILMARK\" condition: uint32(0) == 0x464C457F and $a }";
     FILE *f = fopen(path, "wb");
     ASSERT_TRUE(f != NULL, "write rules");
