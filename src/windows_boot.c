@@ -19,23 +19,26 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
-/* NTFS names are case-insensitive but ntfs3 lookups are not: find <dir>/<name> by any case. */
+/* NTFS names are case-insensitive but ntfs3 lookups are not: find <dir>/<name> by any case. A symlink, or a path
+ * that does not fit in out, is not found: a link planted on the target could lead outside it. */
 static bool ci_child(const char *dir, const char *name, char *out, size_t n) {
     DIR *d = opendir(dir);
     if (!d) return false;
     struct dirent *de;
     bool found = false;
+    struct stat st;
     while (!found && (de = readdir(d)) != NULL) {
-        if (strcasecmp(de->d_name, name) == 0) {
-            snprintf(out, n, "%.300s/%.200s", dir, de->d_name);
-            found = true;
-        }
+        if (strcasecmp(de->d_name, name) != 0) continue;
+        int w = snprintf(out, n, "%s/%s", dir, de->d_name);
+        found = w >= 0 && (size_t)w < n && lstat(out, &st) == 0 && !S_ISLNK(st.st_mode);
     }
     closedir(d);
     return found;
@@ -68,9 +71,20 @@ static bool ci_dir(const char *dir, const char *rel, char *out, size_t n) { retu
 
 #define HIVE_CAP (256u << 20)
 
+/* path opened for reading only if it is a regular file, not a symlink, FIFO or device that could hang the read
+ * or lead outside the target; NULL otherwise. */
+static FILE *open_regular(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return NULL;
+    struct stat st;
+    FILE *fp = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "rb") : NULL;
+    if (!fp) close(fd);
+    return fp;
+}
+
 /* Whole file in a malloc'd buffer, or NULL. */
 static uint8_t *read_hive(const char *path, size_t *len) {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = open_regular(path);
     if (!fp) return NULL;
     uint8_t *buf = NULL;
     struct stat st;
@@ -436,7 +450,7 @@ static void check_startup(winboot_scan_result_t *res, const char *dir) {
 
 /* The note names a Tor .onion site, in ASCII or UTF-16LE. */
 static bool note_has_onion(const char *path) {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = open_regular(path);
     if (!fp) return false;
     uint8_t *buf = malloc(RANSOM_NOTE_MAX);
     size_t len = buf ? fread(buf, 1, RANSOM_NOTE_MAX, fp) : 0;
@@ -604,19 +618,20 @@ booto_error_t winboot_scan_rootfs(const char *root, winboot_scan_result_t *res) 
     for (size_t i = 0; i < sizeof(CORE) / sizeof(CORE[0]); i++)
         if (ci_child(s32, CORE[i], path, sizeof(path))) check_file(res, path, true);
 
-    char drv[512];
-    if (!ci_child(s32, "drivers", drv, sizeof(drv))) return BOOTO_OK;
-    DIR *d = opendir(drv);
-    if (!d) return BOOTO_ERR_IO;
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        size_t len = strlen(de->d_name);
-        if (len < 5 || strcasecmp(de->d_name + len - 4, ".sys") != 0) continue;
-        snprintf(path, sizeof(path), "%.300s/%.200s", drv, de->d_name);
-        struct stat st;
-        if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) check_file(res, path, false);
+    char drv[512] = "";  // without System32/drivers the boot-start, persistence and log checks still run
+    if (ci_child(s32, "drivers", drv, sizeof(drv))) {
+        DIR *d = opendir(drv);
+        if (!d) return BOOTO_ERR_IO;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            size_t len = strlen(de->d_name);
+            if (len < 5 || strcasecmp(de->d_name + len - 4, ".sys") != 0) continue;
+            snprintf(path, sizeof(path), "%.300s/%.200s", drv, de->d_name);
+            struct stat st;
+            if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) check_file(res, path, false);
+        }
+        closedir(d);
     }
-    closedir(d);
     char win[512];
     if (ci_child(root, "Windows", win, sizeof(win))) {
         check_boot_start(res, root, win, drv);
@@ -661,7 +676,7 @@ booto_error_t winboot_measured_has(const char *root, const char *authenticode_he
 
     char path[800];
     snprintf(path, sizeof(path), "%s/%s", mb, newest);
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = open_regular(path);
     if (!fp) return BOOTO_ERR_IO;
     uint8_t *buf = malloc(MEASURED_LOG_CAP);
     if (!buf) {

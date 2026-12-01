@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The initramfs audit no longer flags `curl ... || sh fallback` (a logical OR) as a download piped into a shell, and refuses a segment compressed twice (which the kernel cannot boot) instead of holding two 1 GiB decompression buffers at once.
 - The bodyfile and hash list print `/bin/...` for a root given with a trailing slash, as `/`, or as a one-character relative path such as `.`, instead of `//bin/...` or `./bin/...`.
 - A flagged file that fails to read no longer blocks the Inspect view from capturing the next flagged file.
+- The Windows engine no longer follows a symlink planted on the target, or blocks on a FIFO planted as a registry hive, event log or measured-boot log, and a Windows install without `System32\drivers` still gets the boot-start, persistence, ransomware and event log checks instead of skipping them.
 
 ## [1.12.2-beta] - 2026-11-22
 
