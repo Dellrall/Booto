@@ -176,6 +176,28 @@ static void test_measured_boot(void) {
     put("WINDOWS/Logs/MeasuredBoot/0000000003-0000000000.log", b, 40);
     ASSERT_INT_EQ(winboot_measured_has(g_root, hex, &found, name, sizeof(name)), BOOTO_ERR_CORRUPT_DATA,
                   "Truncated log is malformed");
+
+    // A planted FIFO must not hang the read, nor a symlink lead outside the target.
+    char p[600], q[600];
+    snprintf(p, sizeof(p), "%s/WINDOWS/Logs/MeasuredBoot/0000000004-0000000000.log", g_root);
+    ASSERT_TRUE(mkfifo(p, 0600) == 0, "FIFO created");
+    ASSERT_INT_EQ(winboot_measured_has(g_root, hex, &found, name, sizeof(name)), BOOTO_ERR_IO, "FIFO log refused");
+    unlink(p);
+    snprintf(q, sizeof(q), "%s/outside.log", g_root);
+    len = build_log(b, 0x11);
+    put("outside.log", b, len);
+    ASSERT_TRUE(symlink(q, p) == 0, "Symlink created");
+    ASSERT_INT_EQ(winboot_measured_has(g_root, hex, &found, name, sizeof(name)), BOOTO_ERR_IO, "Symlinked log refused");
+    ASSERT_TRUE(!found, "Symlinked log not read");
+    unlink(p);
+    unlink(q);
+    snprintf(p, sizeof(p), "%s/WINDOWS/Logs", g_root);
+    snprintf(q, sizeof(q), "%s/Logs.real", g_root);
+    ASSERT_TRUE(rename(p, q) == 0 && symlink(q, p) == 0, "Logs dir replaced by a symlink");
+    ASSERT_INT_EQ(winboot_measured_has(g_root, hex, &found, name, sizeof(name)), BOOTO_ERR_NOT_FOUND,
+                  "Symlinked Logs dir not followed");
+    unlink(p);
+    ASSERT_TRUE(rename(q, p) == 0, "Logs dir restored");
     TEST_PASS("test_measured_boot");
 }
 
@@ -314,6 +336,31 @@ static void test_persistence(void) {
     TEST_PASS("test_persistence");
 }
 
+/* A root without System32/drivers still gets the persistence checks. */
+static void test_no_drivers_dir(void) {
+    TEST_START("test_no_drivers_dir");
+    char saved[sizeof(g_root)];
+    memcpy(saved, g_root, sizeof(g_root));
+    snprintf(g_root, sizeof(g_root), "%s", "/tmp/test_booto_wnd_XXXXXX");
+    ASSERT_TRUE(mkdtemp(g_root) != NULL, "Second root created");
+    mk("Windows");
+    mk("Windows/System32");
+    mk("Windows/System32/config");
+    uint8_t b[0x400];
+    size_t len = build_pe(b, sizeof(b), false);
+    put("Windows/System32/ntoskrnl.exe", b, len);
+    put("Windows/System32/config/SOFTWARE", g_hive, software_hive(true));
+    winboot_scan_result_t *r = calloc(1, sizeof(*r));
+    ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
+    ASSERT_TRUE(has_rule(r, "WIN_WINLOGON_SHELL", ""), "SOFTWARE hive checked without a drivers dir");
+    free(r);
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_root);
+    if (system(cmd) != 0) fprintf(stderr, "warning: cleanup of %s failed\n", g_root);
+    memcpy(g_root, saved, sizeof(g_root));
+    TEST_PASS("test_no_drivers_dir");
+}
+
 static void test_ransomware(void) {
     TEST_START("test_ransomware");
     mk("Users");
@@ -416,6 +463,7 @@ int main(void) {
     test_bcd();
     test_evtx();
     test_persistence();
+    test_no_drivers_dir();
     test_ransomware();
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_root);
