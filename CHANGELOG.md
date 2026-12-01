@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `WIN_RUN_KEY` and `WIN_SERVICE_COMMAND` match a script host only as a whole program name, so paths such as `C:\Users\alice\powershell_notes\readme.txt` are no longer reported; quoted hosts (`"cmd.exe" /c`, `"powershell.exe"`) and commands under `%TEMP%`, `%PUBLIC%` or `%APPDATA%` are now reported.
 - A healthy `Security.evtx` over 256 MiB is no longer reported as `WIN_EVTX_LOG_MISSING`: event logs are now read one 64 KiB chunk at a time, and `WIN_EVTX_LOG_CLEARED` searches only the records before each chunk's free-space offset, not stale slack after it.
 - `LKM_UNSIGNED` judges each `/lib/modules/<kver>/` on its own, so an unsigned self-built kernel installed beside a signed distro kernel is no longer flagged, and unsigned out-of-tree modules under `extra/`, `extramodules/`, `weak-updates/` and `misc/` (akmods, Arch extramodules, RHEL weak-updates, VirtualBox, ZFS, NVIDIA) are MEDIUM instead of HIGH; unsigned in-tree modules of a signed kernel stay HIGH.
+- A disk that holds a whole-disk LUKS container or an XFS, ext2/3/4 or Btrfs filesystem from sector 0 (no partition table, no 0x55AA) is no longer reported as a corrupt MBR, and its bytes are not read as partitions, gap or VBRs; known bootkit signatures still apply. A payload in the MBR gap behind a VeraCrypt or TrueCrypt boot loader MBR is `MBR_GAP_ANOMALOUS_PAYLOAD` MEDIUM instead of HIGH; behind any other MBR it stays HIGH.
 
 ## [1.12.3-beta] - 2026-12-02
 

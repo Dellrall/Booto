@@ -42,6 +42,9 @@ bugs.
 .SH MBR AND VBR
 Run on raw sectors of
 .BR \-t " \fIdev\fR."
+A disk without 0x55AA that holds a whole-disk LUKS container or an XFS,
+ext2/3/4 or Btrfs filesystem from sector 0 has no MBR: no MBR, gap or VBR
+finding is made from its bytes, only known bootkit signatures still apply.
 .TP
 .BR MBR_INVALID_BOOT_SIGNATURE " (HIGH)"
 Sector 0 does not end with 0x55AA. The MBR was overwritten or wiped. Common
@@ -55,10 +58,12 @@ edited by hand or by malware.
 More than one partition is marked bootable. Legal for some old tools, but
 also a way to redirect booting.
 .TP
-.BR MBR_GAP_ANOMALOUS_PAYLOAD " (HIGH)"
+.BR MBR_GAP_ANOMALOUS_PAYLOAD " (HIGH; MEDIUM behind a VeraCrypt/TrueCrypt MBR)"
 The sectors between the MBR and the first partition hold data that is neither
 zero nor a known GRUB or Syslinux stage. Bootkits hide their second stage
-here.
+here. VeraCrypt and TrueCrypt system encryption keep their loader here too:
+behind an MBR that carries their boot loader string the finding is MEDIUM;
+confirm the disk is encrypted with them.
 .TP
 .BR MBR_BOOTKIT_ROVNIX " (CRITICAL)"
 Rovnix/Carberp boot code that jumps to hidden sectors before the partition
