@@ -92,35 +92,35 @@ static void apply_pattern_rules(const rules_mbr_set_t *rules, rules_mbr_target_t
 static bootloader_type_t detect_known_bootloader(const uint8_t *code, size_t len) {
     if (len < MBR_BOOTSTRAP_SIZE) return BOOTLOADER_UNKNOWN;
 
-    // 1. Check GRUB 2
-    if (mem_search(code, len, (const uint8_t *)"GRUB ", 5) ||
-        mem_search(code, len, (const uint8_t *)"Welcome to GRUB!", 16) ||
-        (code[0] == 0xEB && (code[1] == 0x63 || code[1] == 0x5E || code[1] == 0x48) && code[2] == 0x90)) {
+    // 1. GRUB Legacy stage1 opens with jmp 0x4A (EB 48 90); GRUB 2 boot.img carries the same strings after EB 63 90.
+    bool grub_strings = mem_search(code, len, (const uint8_t *)"GRUB \x00", 6) ||
+                        mem_search(code, len, (const uint8_t *)"Geom\x00Hard Disk", 14);
+    if (grub_strings && code[0] == 0xEB && code[1] == 0x48 && code[2] == 0x90) {
+        return BOOTLOADER_GRUB_LEGACY;
+    }
+
+    // 2. Check GRUB 2: a string, never the jump alone, which any bootkit can copy.
+    if (grub_strings || mem_search(code, len, (const uint8_t *)"GRUB ", 5) ||
+        mem_search(code, len, (const uint8_t *)"Welcome to GRUB!", 16)) {
         return BOOTLOADER_GRUB2;
     }
 
-    // 2. Check Syslinux
+    // 3. Check Syslinux
     if (mem_search(code, len, (const uint8_t *)"SYSLINUX", 8) ||
         mem_search(code, len, (const uint8_t *)"ISOLINUX", 8) ||
         mem_search(code, len, (const uint8_t *)"EXTLINUX", 8)) {
         return BOOTLOADER_SYSLINUX;
     }
 
-    // 3. Check Windows NT 6.x (Vista / 7 / 8 / 10 / 11)
+    // 4. Check Windows NT 6.x (Vista / 7 / 8 / 10 / 11)
     if (mem_search(code, len, (const uint8_t *)"Invalid partition table", 23) ||
         mem_search(code, len, (const uint8_t *)"Missing operating system", 24)) {
         return BOOTLOADER_WINDOWS_NT;
     }
 
-    // 4. Check Windows Legacy (NT 5.x / XP)
+    // 5. Check Windows Legacy (NT 5.x / XP)
     if (mem_search(code, len, (const uint8_t *)"A disk read error occurred", 26)) {
         return BOOTLOADER_WINDOWS_LEGACY;
-    }
-
-    // 5. Check GRUB Legacy
-    if (mem_search(code, len, (const uint8_t *)"GRUB \x00", 6) ||
-        mem_search(code, len, (const uint8_t *)"Geom\x00Hard Disk", 14)) {
-        return BOOTLOADER_GRUB_LEGACY;
     }
 
     // 6. Check LILO
@@ -128,13 +128,7 @@ static bootloader_type_t detect_known_bootloader(const uint8_t *code, size_t len
         return BOOTLOADER_LILO;
     }
 
-    // Check if standard clean startup jump
-    if ((code[0] == 0xFA && code[1] == 0x33 && code[2] == 0xC0) || // cli; xor ax, ax
-        (code[0] == 0x33 && code[1] == 0xC0 && code[2] == 0x8E) || // xor ax, ax; mov ds, ax
-        (code[0] == 0xEB && code[2] == 0x90)) {                     // jmp short xx; nop
-        return BOOTLOADER_CUSTOM_CLEAN;
-    }
-
+    // A bare real-mode prologue (cli; xor ax,ax / jmp short; nop) opens bootkits too: it stays UNKNOWN.
     return BOOTLOADER_UNKNOWN;
 }
 
@@ -304,7 +298,7 @@ booto_error_t mbr_audit_gap_buffer(const uint8_t *gap_data, size_t gap_len, uint
     double entropy = gap_nonzero_entropy(gap_data, gap_len, &region_len);
     if (region_len == 0) {
         LOG_INFO("MBR gap (LBA %llu..%llu) is clean (all zero bytes)",
-                 (unsigned long long)start_lba, (unsigned long long)(start_lba + (gap_len / MBR_SECTOR_SIZE) - 1));
+                 (unsigned long long)start_lba, (unsigned long long)(start_lba + (gap_len + MBR_SECTOR_SIZE - 1) / MBR_SECTOR_SIZE - 1));
         return BOOTO_OK;
     }
 
