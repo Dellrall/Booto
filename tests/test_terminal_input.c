@@ -99,6 +99,13 @@ static void test_click_zones(void) {
     term_clear();
     e = (input_event_t){.type = KEY_MOUSE_CLICK, .mouse_x = 12, .mouse_y = 3};
     ASSERT_TRUE(!term_apply_click_zone(&e), "term_clear drops last frame's zones");
+    term_add_click_zone(10, 20, 3, KEY_F10, 0);
+    term_clear_click_zones();
+    term_add_click_zone(30, 40, 3, KEY_ENTER, 0);
+    e = (input_event_t){.type = KEY_MOUSE_CLICK, .mouse_x = 12, .mouse_y = 3};
+    ASSERT_TRUE(!term_apply_click_zone(&e), "A zone dropped before a modal no longer acts");
+    e = (input_event_t){.type = KEY_MOUSE_CLICK, .mouse_x = 32, .mouse_y = 3};
+    ASSERT_TRUE(term_apply_click_zone(&e) && e.type == KEY_ENTER, "The modal's own zone still acts");
     TEST_PASS("test_click_zones");
 }
 

@@ -847,6 +847,9 @@ int tui_app_run(booto_context_t *ctx) {
         }
         term_set_pointer_glyph(!hover ? 0 : hover->split_dir == SPLIT_VERTICAL ? TERM_G_ARROW_LR : TERM_G_ARROW_UD);
 
+        /* Behind a modal or the / search, a click on a tab or bar hint must not act (power off, type into a passphrase). */
+        if (modal || app.finding_searching) term_clear_click_zones();
+
         // 3. Render Modal Overlays if active
         if (app.show_exit_modal) {
             render_exit_modal(&app, rows, cols);
