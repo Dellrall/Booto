@@ -183,18 +183,46 @@ static booto_error_t scan_environment(const char *rootfs, preload_scan_result_t 
     return BOOTO_OK;
 }
 
+// End of a path segment inside a config line or command.
+static bool is_path_end(char c) {
+    return c == '\0' || strchr("/ \t\r\n\"';&|", c) != NULL;
+}
+
+static size_t segment_len(const char *p) {
+    size_t n = 0;
+    while (!is_path_end(p[n])) n++;
+    return n;
+}
+
+// A segment that starts with '.' other than "." and "..": %p/.. in stock udev rules is a parent, /tmp/.x and /.../x hide.
+static bool has_hidden_segment(const char *s) {
+    for (const char *p = strstr(s, "/."); p; p = strstr(p + 1, "/.")) {
+        size_t n = segment_len(p + 1);
+        if (n > 2 || (n == 2 && p[2] != '.')) return true;
+    }
+    return false;
+}
+
+// dir as a whole path component: /tmp/x and "/tmp" count, /tmpfiles and /usr/sbin/tmpwatch do not.
+static bool has_dir(const char *s, const char *dir) {
+    size_t n = strlen(dir);
+    for (const char *p = strstr(s, dir); p; p = strstr(p + 1, dir))
+        if (is_path_end(p[n])) return true;
+    return false;
+}
+
 static bool is_temp_path(const char *s) {
-    return strstr(s, "/tmp") || strstr(s, "/dev/shm") || strstr(s, "/var/tmp");
+    return has_dir(s, "/tmp") || has_dir(s, "/dev/shm") || has_dir(s, "/var/tmp");
 }
 
 static bool is_suspicious_path(const char *s) {
-    return is_temp_path(s) || strstr(s, "/.");
+    return is_temp_path(s) || has_hidden_segment(s);
 }
 
 // A program run from a temp dir or a hidden (dot) path; prefixes, so /usr/sbin/tmpwatch is not a temp path.
 static bool is_suspicious_program(const char *p) {
     return strncmp(p, "/tmp/", 5) == 0 || strncmp(p, "/var/tmp/", 9) == 0 || strncmp(p, "/dev/shm/", 9) == 0 ||
-           strstr(p, "/.");
+           has_hidden_segment(p);
 }
 
 // curl/wget/base64 output piped into a shell: the code that runs is fetched or unpacked at run time, never on disk.
