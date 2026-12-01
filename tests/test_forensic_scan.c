@@ -246,7 +246,11 @@ static void test_highest_severity(void) {
     forensic_scan_fill_case_summary(r, "CASE-S", "tester", &sum);
     ASSERT_STR_EQ(sum.highest_severity, "HIGH", "Highest severity across engines wins");
     r->pkg.threats_detected = 1;
+    r->pkg.findings[0].severity = SEVERITY_MEDIUM;
     r->total_threats = 3;
+    forensic_scan_fill_case_summary(r, "CASE-S", "tester", &sum);
+    ASSERT_STR_EQ(sum.highest_severity, "HIGH", "A MEDIUM package config change does not outrank HIGH");
+    r->pkg.findings[0].severity = SEVERITY_CRITICAL;
     forensic_scan_fill_case_summary(r, "CASE-S", "tester", &sum);
     ASSERT_STR_EQ(sum.highest_severity, "CRITICAL", "Package tampering is CRITICAL");
     memset(r, 0, sizeof(*r));
@@ -288,6 +292,13 @@ static void test_suspicious_verdict(void) {
     ASSERT_INT_EQ(forensic_scan_verdict(r), SCAN_VERDICT_SUSPICIOUS, "A full table of MEDIUM findings is SUSPICIOUS");
     r->mbr.threats_detected = r->total_threats = MAX_MBR_THREATS + 1;
     ASSERT_INT_EQ(forensic_scan_verdict(r), SCAN_VERDICT_THREATS, "A dropped MBR finding may be the HIGH one: THREATS");
+    memset(r, 0, sizeof(*r));
+    for (int i = 0; i < SCAN_MOD_COUNT; i++) r->status[i] = SCAN_STATUS_OK;
+    r->pkg.threats_detected = r->total_threats = 1;
+    r->pkg.findings[0].severity = SEVERITY_MEDIUM;
+    ASSERT_INT_EQ(forensic_scan_verdict(r), SCAN_VERDICT_SUSPICIOUS, "A changed package config file is SUSPICIOUS");
+    r->pkg.findings[0].severity = SEVERITY_CRITICAL;
+    ASSERT_INT_EQ(forensic_scan_verdict(r), SCAN_VERDICT_THREATS, "A changed package binary is THREATS");
     ASSERT_STR_EQ(forensic_scan_verdict_str(SCAN_VERDICT_SUSPICIOUS), "SUSPICIOUS", "Verdict name");
     free(r);
     TEST_PASS("test_suspicious_verdict");
@@ -307,6 +318,8 @@ static void test_finding_list(void) {
     r->mbr.findings[0].severity = SEVERITY_HIGH;
     r->pkg.threats_detected = MAX_PKG_THREATS + 5;
     snprintf(r->pkg.findings[0].file_path, sizeof(r->pkg.findings[0].file_path), "/usr/bin/ls");
+    r->pkg.findings[0].severity = SEVERITY_CRITICAL;
+    r->pkg.findings[1].severity = SEVERITY_MEDIUM;
     r->winboot.threats_detected = 1;
     snprintf(r->winboot.findings[0].reason, sizeof(r->winboot.findings[0].reason), "bad signature");
     r->winboot.findings[0].severity = SEVERITY_MEDIUM;
@@ -320,6 +333,8 @@ static void test_finding_list(void) {
     ASSERT_INT_EQ(f.engine, SCAN_MOD_PKG, "Engine is packages");
     ASSERT_INT_EQ(f.severity, SEVERITY_CRITICAL, "Package tampering is CRITICAL");
     ASSERT_STR_EQ(f.hash, "", "No hash when the file is gone");
+    ASSERT_TRUE(forensic_scan_finding(r, 2, &f), "Second package finding");
+    ASSERT_INT_EQ(f.severity, SEVERITY_MEDIUM, "Package finding keeps its own severity");
     ASSERT_TRUE(forensic_scan_finding(r, n - 1, &f), "Last finding exists");
     ASSERT_INT_EQ(f.engine, SCAN_MOD_WINBOOT, "Windows finding last");
     ASSERT_STR_EQ(f.rule, "bad signature", "Windows reason shown as the rule");

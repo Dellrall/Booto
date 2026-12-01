@@ -155,7 +155,7 @@ static void test_pacman_mtree(void) {
 }
 
 typedef struct {
-    uint8_t index[16 * 8], data[1024];
+    uint8_t index[16 * 12], data[2048];
     uint32_t il, dl;
 } hdr_t;
 
@@ -273,6 +273,102 @@ static void test_rpm_sqlite(void) {
     TEST_PASS("test_rpm_sqlite");
 }
 
+/* Stock Fedora: multilib WRONGCOLOR copies, %ghost, %config, %verify(not md5) caches and alternatives symlinks are
+ * not tampering; a trojaned binary and an alternatives link into /tmp or a hidden path still are. */
+static void test_rpm_file_flags(void) {
+    TEST_START("test_rpm_file_flags");
+    make_root();
+    static const char *const names[] = {"sudo", "gdbus", "gconv-modules.cache", "macros", "ld", "cc1", "as", "grubenv"};
+    static const char *const dirs_of[] = {"/usr/bin/", "/usr/bin/", "/usr/lib64/gconv/", "/usr/lib/rpm/redhat/",
+                                          "/usr/bin/", "/usr/bin/", "/usr/bin/", "/boot/grub2/"};
+    /* state, flags (CONFIG 0x1, GHOST 0x40), verify flags (FILEDIGEST 0x1) */
+    static const uint8_t state[] = {0, 4, 0, 0, 0, 0, 0, 0};
+    static const uint32_t fflag[] = {0, 0, 0x1, 0x1, 0, 0, 0, 0x41};
+    static const uint32_t vflag[] = {~0u, ~0u, ~0x1u, ~0u, ~0x1u, ~0x1u, ~0x1u, ~0x1u};
+    enum { N = 8 };
+    char orig[65], cmd[512];
+    sha256_buffer_hex((const uint8_t *)"original\n", 9, orig);
+    put("usr/bin/sudo", "trojaned sudo\n");
+    put("usr/bin/gdbus", "x86_64 build\n");
+    put("usr/lib64/gconv/gconv-modules.cache", "regenerated cache\n");
+    put("usr/lib/rpm/redhat/macros", "admin edit\n");
+    put("boot/grub2/grubenv", "saved_entry=1\n");
+    put("etc/alternatives/.keep", "");
+    snprintf(cmd, sizeof(cmd),
+             "cd '%s' && ln -s /etc/alternatives/ld usr/bin/ld && ln -s /usr/bin/ld.bfd etc/alternatives/ld && "
+             "ln -s /etc/alternatives/cc1 usr/bin/cc1 && ln -s /tmp/.evil etc/alternatives/cc1 && "
+             "ln -s /tmp/.evil usr/bin/as",
+             g_root);
+    ASSERT_INT_EQ(system(cmd), 0, "plant symlinks");
+
+    hdr_t h = {0};
+    hdr_add(&h, 1000, 6, 1, "pkgs", 5);
+    char strs[1024];
+    size_t o = 0;
+    for (int i = 0; i < N; i++) o += (size_t)snprintf(strs + o, sizeof(strs) - o, "%s%c", orig, 0);
+    hdr_add(&h, 1035, 8, N, strs, o);
+    uint8_t idx[N * 4], ff[N * 4], vf[N * 4];
+    o = 0;
+    for (int i = 0; i < N; i++) {
+        put32(idx + i * 4, (uint32_t)i);
+        put32(ff + i * 4, fflag[i]);
+        put32(vf + i * 4, vflag[i]);
+        o += (size_t)snprintf(strs + o, sizeof(strs) - o, "%s%c", names[i], 0);
+    }
+    hdr_add(&h, 1116, 4, N, idx, sizeof(idx));
+    hdr_add(&h, 1117, 8, N, strs, o);
+    o = 0;
+    for (int i = 0; i < N; i++) o += (size_t)snprintf(strs + o, sizeof(strs) - o, "%s%c", dirs_of[i], 0);
+    hdr_add(&h, 1118, 8, N, strs, o);
+    hdr_add(&h, 1029, 1, N, state, sizeof(state));
+    hdr_add(&h, 1037, 4, N, ff, sizeof(ff));
+    hdr_add(&h, 1045, 4, N, vf, sizeof(vf));
+    uint8_t algo[4];
+    put32(algo, 8);
+    hdr_add(&h, 5011, 4, 1, algo, sizeof(algo));
+    uint8_t blob[4096];
+    size_t len = hdr_blob(&h, blob);
+    write_rpmdb("usr/lib/sysimage/rpm/rpmdb.sqlite", blob, len);
+
+    pkg_scan_result_t *res = calloc(1, sizeof(*res));
+    ASSERT_INT_EQ(pkg_integrity_scan_rootfs(g_root, res), BOOTO_OK, "Scan succeeds");
+    ASSERT_INT_EQ(res->files_checked, 2, "sudo and the %config macros hashed; nothing else");
+    ASSERT_INT_EQ(res->threats_detected, 4, "sudo, macros, cc1 and as flagged");
+    const char *want[] = {"/usr/bin/sudo", "/usr/lib/rpm/redhat/macros", "/usr/bin/cc1", "/usr/bin/as"};
+    const booto_severity_t sev[] = {SEVERITY_CRITICAL, SEVERITY_MEDIUM, SEVERITY_CRITICAL, SEVERITY_CRITICAL};
+    for (int i = 0; i < 4; i++) {
+        ASSERT_STR_EQ(res->findings[i].file_path, want[i], "Finding in header order");
+        ASSERT_INT_EQ(res->findings[i].severity, sev[i], "Trojan and temp-path symlinks CRITICAL, %config MEDIUM");
+    }
+
+    /* ASan job: every truncation and byte flip of the flagged header is rejected or parsed in bounds. */
+    for (size_t cut = 1; cut < len; cut += 5) {
+        write_rpmdb("usr/lib/sysimage/rpm/rpmdb.sqlite", blob, cut);
+        pkg_integrity_scan_rootfs(g_root, res);
+    }
+    for (size_t i = 0; i < len; i++) {
+        uint8_t bad[4096];
+        memcpy(bad, blob, len);
+        bad[i] ^= 0xA5;
+        write_rpmdb("usr/lib/sysimage/rpm/rpmdb.sqlite", bad, len);
+        pkg_integrity_scan_rootfs(g_root, res);
+    }
+
+    /* Without the flag tags every file is verified in full: an absent or malformed tag never hides a change. */
+    h.il -= 4;
+    hdr_add(&h, 5011, 4, 1, algo, sizeof(algo));
+    write_rpmdb("usr/lib/sysimage/rpm/rpmdb.sqlite", blob, hdr_blob(&h, blob));
+    ASSERT_INT_EQ(pkg_integrity_scan_rootfs(g_root, res), BOOTO_OK, "Scan succeeds");
+    ASSERT_INT_EQ(res->threats_detected, 8, "All eight files flagged");
+    for (int i = 0; i < res->threats_detected && i < MAX_PKG_THREATS; i++)
+        ASSERT_INT_EQ(res->findings[i].severity, SEVERITY_CRITICAL, "No flags: CRITICAL");
+
+    free(res);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_root);
+    ASSERT_INT_EQ(system(cmd), 0, "cleanup");
+    TEST_PASS("test_rpm_file_flags");
+}
+
 /* Planted FIFOs, an overlong md5sums line and an escaping intermediate symlink: no hang, no host DB, no silent pass. */
 static void test_hostile_db_files(void) {
     TEST_START("test_hostile_db_files");
@@ -316,6 +412,7 @@ int main(void) {
     test_no_dpkg_database();
     test_pacman_mtree();
     test_rpm_sqlite();
+    test_rpm_file_flags();
     test_hostile_db_files();
     TEST_SUMMARY();
     return 0;
