@@ -176,6 +176,28 @@ static void test_unreadable_preload_is_error(void) {
     TEST_PASS("test_unreadable_preload_is_error");
 }
 
+static void test_oversized_conf_incomplete(void) {
+    TEST_START("test_oversized_conf_incomplete");
+    make_root();
+    char *big = malloc(1024 * 1024 + 2);
+    ASSERT_TRUE(big != NULL, "alloc");
+    memset(big, '#', 1024 * 1024 + 1);
+    big[1024 * 1024 + 1] = '\0';
+    write_file("/etc/cron.d/huge", big);
+    free(big);
+    write_file("/etc/cron.d/job", "* * * * * root /tmp/.x\n");
+
+    preload_scan_result_t res;
+    booto_error_t err = preload_scan_rootfs(g_root, &res);
+    remove_tree();
+
+    ASSERT_INT_EQ(err, BOOTO_ERR_IO, "An oversized hook file leaves the scan incomplete");
+    ASSERT_INT_EQ(res.files_unreadable, 1, "Counted as unreadable");
+    ASSERT_INT_EQ(res.threats_detected, 1, "Other files are still audited");
+    ASSERT_STR_EQ(res.findings[0].rule_id, "PERSIST_CRON", "Rule ID");
+    TEST_PASS("test_oversized_conf_incomplete");
+}
+
 static void test_modprobe_install_hook(void) {
     TEST_START("test_modprobe_install_hook");
     make_root();
@@ -594,6 +616,7 @@ int main(void) {
     test_ld_preload_long_line();
     test_environment_ld_preload();
     test_unreadable_preload_is_error();
+    test_oversized_conf_incomplete();
     test_modprobe_install_hook();
     test_udev_run_hook();
     test_udev_parent_path_not_hidden();

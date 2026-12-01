@@ -277,10 +277,54 @@ static bool runs_hidden_code(const char *s) {
 }
 
 typedef void (*conf_line_fn)(const char *rootfs, const char *file, const char *line, preload_scan_result_t *result);
+typedef void (*conf_file_fn)(const char *rootfs, const char *file, char *buf, size_t len, const void *arg,
+                             preload_scan_result_t *result);
 
-// Feeds every non-comment line (leading space trimmed, newline cut) of each <rootfs><rel_dir>/*<suffix> file to fn.
-static void scan_conf_dir(const char *rootfs, const char *rel_dir, const char *suffix, conf_line_fn fn,
-                          preload_scan_result_t *result) {
+enum { JOIN_NONE, JOIN_SPACE, JOIN_DELETE };
+
+// Next non-blank, non-comment line of [*cur, end), leading space trimmed, '\r' dropped, NUL-terminated in place
+// (end must be writable). join: a line ending in '\' goes on into the next, the pair becoming a space (systemd, PAM)
+// or nothing (shell); a comment line never continues, so "# x \" cannot swallow the line after it.
+// shortcut: a comment line inside a systemd continuation ends it, where systemd skips it; fine for hand-written units.
+static char *next_line(char **cur, char *end, int join) {
+    while (*cur < end) {
+        char *r = *cur;
+        while (r < end && *r != '\n' && isspace((unsigned char)*r)) r++;
+        char *line = r, *w = r;
+        bool comment = r < end && *r == '#';
+        for (; r < end && *r != '\n'; r++) {
+            if (*r != '\r') *w++ = *r;
+            size_t bs = 0;  // "\\" at the end is an escaped backslash, not a continuation
+            while (w - bs > line && w[-1 - (ptrdiff_t)bs] == '\\') bs++;
+            if (r + 1 < end && r[1] == '\n' && join && !comment && bs % 2 == 1) {
+                w--;
+                if (join == JOIN_SPACE) *w++ = ' ';
+                r++;  // the newline
+            }
+        }
+        *cur = r < end ? r + 1 : end;
+        *w = '\0';
+        if (*line && !comment) return line;
+    }
+    return NULL;
+}
+
+typedef struct {
+    conf_line_fn fn;
+    int join;
+} line_job_t;
+
+static void feed_lines(const char *rootfs, const char *file, char *buf, size_t len, const void *arg,
+                       preload_scan_result_t *result) {
+    const line_job_t *job = arg;
+    char *cur = buf, *line;
+    while ((line = next_line(&cur, buf + len, job->join))) job->fn(rootfs, file, line, result);
+}
+
+// Hands every regular file <rootfs><rel_dir>/*<suffix>, read whole (1 MiB cap) inside rootfs, to fn. A file that
+// resolves but cannot be read, or is oversized, counts in files_unreadable so the scan is INCOMPLETE, not CLEAN.
+static void for_each_conf_file(const char *rootfs, const char *rel_dir, const char *suffix, conf_file_fn fn,
+                               const void *arg, preload_scan_result_t *result) {
     char conf_dir[512], real_dir[PATH_MAX];
     snprintf(conf_dir, sizeof(conf_dir), "%.400s%s", rootfs, rel_dir);
 
@@ -305,24 +349,34 @@ static void scan_conf_dir(const char *rootfs, const char *rel_dir, const char *s
         char full_file[1024], rel_file[700], real_file[PATH_MAX];
         snprintf(full_file, sizeof(full_file), "%.500s/%.255s", conf_dir, entry->d_name);
         snprintf(rel_file, sizeof(rel_file), "%.400s/%.255s", rel_dir, entry->d_name);
+        // Masked units and generators (links to /dev/null) and dangling links are not files: skipped.
         if (disk_resolve_in_root(rootfs, rel_file, S_IFREG, real_file, sizeof(real_file)) != BOOTO_OK) continue;
 
-        FILE *fp = fopen(real_file, "r");
-        if (!fp) continue;
-
-        result->files_scanned++;
-        char line[1024];
-        // shortcut: a line over 1023 bytes is read as two lines and backslash continuations are not joined; fine for hand-written hooks.
-        while (fgets(line, sizeof(line), fp)) {
-            char *ptr = line;
-            while (*ptr && isspace((unsigned char)*ptr)) ptr++;
-            ptr[strcspn(ptr, "\r\n")] = '\0';
-            if (*ptr == '#' || *ptr == '\0') continue;
-            fn(rootfs, full_file, ptr, result);
+        char *buf = NULL;
+        size_t len = 0;
+        booto_error_t err = read_config_file(rootfs, rel_file, &buf, &len);
+        if (err != BOOTO_OK) {
+            LOG_ERROR("Cannot read '%s' (err: %d); its hooks are not audited", full_file, err);
+            result->files_unreadable++;
+            continue;
         }
-        fclose(fp);
+        result->files_scanned++;
+        fn(rootfs, full_file, buf, len, arg, result);
+        free(buf);
     }
     closedir(dir);
+}
+
+static void scan_conf_dir_join(const char *rootfs, const char *rel_dir, const char *suffix, conf_line_fn fn, int join,
+                               preload_scan_result_t *result) {
+    line_job_t job = { fn, join };
+    for_each_conf_file(rootfs, rel_dir, suffix, feed_lines, &job, result);
+}
+
+// Feeds every non-comment line (leading space trimmed, newline cut) of each <rootfs><rel_dir>/*<suffix> file to fn.
+static void scan_conf_dir(const char *rootfs, const char *rel_dir, const char *suffix, conf_line_fn fn,
+                          preload_scan_result_t *result) {
+    scan_conf_dir_join(rootfs, rel_dir, suffix, fn, JOIN_NONE, result);
 }
 
 static void ld_conf_line(const char *rootfs, const char *file, const char *line, preload_scan_result_t *result) {
@@ -847,6 +901,7 @@ booto_error_t preload_scan_rootfs(const char *target_rootfs, preload_scan_result
     if (err == BOOTO_OK) err = env_err;
     if (err == BOOTO_OK) err = ioc_err;
     if (err == BOOTO_OK) err = yara_err;
+    if (err == BOOTO_OK && result->files_unreadable > 0) err = BOOTO_ERR_IO;
 
     LOG_INFO("Preload scanner complete: %d config files audited, %d userland threats flagged",
              result->files_scanned, result->threats_detected);

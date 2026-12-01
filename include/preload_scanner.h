@@ -28,6 +28,7 @@ typedef struct {
 
 typedef struct {
     int files_scanned;
+    int files_unreadable; /* config files present but unreadable or over 1 MiB: their hooks are not audited */
     int threats_detected;
     preload_finding_t findings[MAX_PRELOAD_THREATS];
 } preload_scan_result_t;
@@ -46,7 +47,8 @@ typedef struct {
  *        (ACCT_HISTORY_DEVNULL).
  * @param target_rootfs Path to mounted target rootfs (e.g. /tmp/booto_target_mnt).
  * @param result Output structure to record findings.
- * @return BOOTO_OK on success; BOOTO_ERR_IO if a present preload/environment file cannot be read,
+ * @return BOOTO_OK on success; BOOTO_ERR_IO if a present preload/environment file or any audited config file cannot be
+ *         read (files_unreadable counts the latter),
  *         BOOTO_ERR_CORRUPT_DATA if it exceeds 1 MiB or the IOC or YARA rules fail their seal, other negative codes on failure.
  */
 booto_error_t preload_scan_rootfs(const char *target_rootfs, preload_scan_result_t *result);

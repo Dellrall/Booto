@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Common UEFI setups are graded MEDIUM instead of HIGH, still reported: an unsigned fallback `EFI/BOOT/BOOT*.EFI` (systemd-boot, rEFInd, Ventoy), unsigned or OEM-signed boot tools under `EFI/HP`, `EFI/Dell`, `EFI/Lenovo` and `EFI/APPLE`, and `.cap`/`.rcv` firmware capsules with an unparsed signature (`UEFI_AUTHENTICODE_INVALID`). Unsigned `bootmgfw.efi` and x86-64 shims stay HIGH. Linux EFI-stub kernels and Unified Kernel Images are no longer reported as `UEFI_PACKED_CODE_SECTION`.
 - Windows drivers and EFI files over 64 MiB (`nvlddmkm.sys`, `amdkmdag.sys`) are counted as not checked instead of reported HIGH as "is not a valid PE image"; truncated or corrupt PE files are still reported.
 - `UEFI_SBAT_REVOKED` checks against shim's SbatLevel 2025051000 (`grub,5`, `grub.peimage,2`, `grub.proxmox,2`), so GRUB builds vulnerable to the 2025 CVEs are reported.
+- The persistence sweep reads each config, unit, cron and profile file whole (up to 1 MiB) instead of in 1023-byte lines, so a long line can no longer split a hook in two; a hook file that cannot be read or is over 1 MiB now leaves the preload engine INCOMPLETE instead of being skipped silently.
 
 ## [1.12.3-beta] - 2026-12-02
 
