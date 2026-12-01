@@ -26,6 +26,7 @@
 #define WIN_CERT_TYPE_PKCS_SIGNED_DATA 0x0002
 #define AUTHENTICODE_MAX_SIGS 8 // a bound for hostile tables; real images carry one or two
 #define SPC_INDIRECT_DATA_OID "1.3.6.1.4.1.311.2.1.4"
+#define SPC_NESTED_SIGNATURE_OID "1.3.6.1.4.1.311.2.4.1"
 
 #include "ms_roots.inc"
 
@@ -103,7 +104,11 @@ static authenticode_state_t check_p7(PKCS7 *p7, const pe_efi_info_t *info) {
     ASN1_OCTET_STRING *digest = alg ? d2i_ASN1_OCTET_STRING(NULL, &p, end - p) : NULL;
 
     authenticode_state_t state = AUTHENTICODE_INVALID;
-    BIO *in = digest ? BIO_new_mem_buf(body, (int)body_len) : NULL;
+    BIO *mem = digest ? BIO_new_mem_buf(body, (int)body_len) : NULL;
+    // PKCS7_verify copies a memory BIO into one it leaks when PKCS7_dataInit fails; a filter on top skips that copy.
+    BIO *buf_f = mem ? BIO_new(BIO_f_buffer()) : NULL;
+    BIO *in = buf_f ? BIO_push(buf_f, mem) : NULL;
+    if (!in) BIO_free(mem);
     // NOVERIFY: integrity of the signature only; trust in the signer is the db audit's job.
     if (in && PKCS7_verify(p7, NULL, NULL, in, NULL, PKCS7_NOVERIFY | PKCS7_BINARY) == 1) {
         const ASN1_OBJECT *alg_oid;
@@ -117,31 +122,65 @@ static authenticode_state_t check_p7(PKCS7 *p7, const pe_efi_info_t *info) {
             state = strcasecmp(hex, info->authenticode_sha256) == 0 ? AUTHENTICODE_VALID : AUTHENTICODE_HASH_MISMATCH;
         }
     }
-    BIO_free(in);
+    BIO_free_all(in);
     ASN1_OCTET_STRING_free(digest);
     X509_ALGOR_free(alg);
     return state;
 }
 
-/* The PKCS#7 in the n-th WIN_CERTIFICATE (entries are 8-byte aligned), or NULL. The parser bounds-checked the table. */
-static PKCS7 *cert_table_p7(const uint8_t *buf, const pe_efi_info_t *info, int n) {
-    if (!info->has_authenticode) return NULL;
-    uint32_t off = 0;
-    for (;;) {
-        if (info->cert_table_size - off < 8) return NULL;
+/* Calls fn on each signature: every PKCS#7 WIN_CERTIFICATE (entries are 8-byte aligned) and the signatures nested
+ * in it (signtool's dual signing puts SHA-256 there under a SHA-1 one). A PKCS#7 entry that does not decode is passed
+ * as NULL; other certificate types are skipped. Stops when fn returns true, after AUTHENTICODE_MAX_SIGS signatures,
+ * or at the end of the table, which the parser bounds-checked. */
+static void each_sig(const uint8_t *buf, const pe_efi_info_t *info, bool (*fn)(PKCS7 *p7, void *user), void *user) {
+    if (!info->has_authenticode) return;
+    int sigs = 0;
+    for (uint32_t off = 0; info->cert_table_size - off >= 8 && sigs < AUTHENTICODE_MAX_SIGS;) {
         const uint8_t *wc = buf + info->cert_table_rva + off;
         uint32_t dw_len = (uint32_t)wc[0] | ((uint32_t)wc[1] << 8) | ((uint32_t)wc[2] << 16) | ((uint32_t)wc[3] << 24);
         uint16_t cert_type = (uint16_t)(wc[6] | (wc[7] << 8));
-        if (dw_len < 8 || dw_len > info->cert_table_size - off) return NULL;
-        if (n-- == 0) {
-            if (cert_type != WIN_CERT_TYPE_PKCS_SIGNED_DATA) return NULL;
-            const unsigned char *der = wc + 8;
-            return d2i_PKCS7(NULL, &der, (long)(dw_len - 8));
-        }
+        if (dw_len < 8 || dw_len > info->cert_table_size - off) return;
         uint32_t step = (dw_len + 7u) & ~7u;
-        if (step < dw_len || step > info->cert_table_size - off) return NULL;
-        off += step;
+        off = step < dw_len || step > info->cert_table_size - off ? info->cert_table_size : off + step;
+        if (cert_type != WIN_CERT_TYPE_PKCS_SIGNED_DATA) continue;
+        const unsigned char *der = wc + 8;
+        PKCS7 *p7 = d2i_PKCS7(NULL, &der, (long)(dw_len - 8));
+        sigs++;
+        bool stop = fn(p7, user);
+        STACK_OF(PKCS7_SIGNER_INFO) *sis = p7 && PKCS7_type_is_signed(p7) ? PKCS7_get_signer_info(p7) : NULL;
+        for (int i = 0; !stop && i < sk_PKCS7_SIGNER_INFO_num(sis); i++) {
+            STACK_OF(X509_ATTRIBUTE) *attrs = sk_PKCS7_SIGNER_INFO_value(sis, i)->unauth_attr;
+            for (int a = 0; !stop && a < sk_X509_ATTRIBUTE_num(attrs); a++) {
+                X509_ATTRIBUTE *attr = sk_X509_ATTRIBUTE_value(attrs, a);
+                if (!oid_is(X509_ATTRIBUTE_get0_object(attr), SPC_NESTED_SIGNATURE_OID)) continue;
+                for (int v = 0; !stop && v < X509_ATTRIBUTE_count(attr) && sigs < AUTHENTICODE_MAX_SIGS; v++) {
+                    ASN1_TYPE *t = X509_ATTRIBUTE_get0_type(attr, v);
+                    if (!t || t->type != V_ASN1_SEQUENCE) continue;
+                    const unsigned char *nd = ASN1_STRING_get0_data(t->value.sequence);
+                    PKCS7 *nested = d2i_PKCS7(NULL, &nd, ASN1_STRING_length(t->value.sequence));
+                    sigs++;
+                    stop = fn(nested, user);
+                    PKCS7_free(nested);
+                }
+            }
+        }
+        PKCS7_free(p7);
+        if (stop) return;
     }
+}
+
+typedef struct {
+    const pe_efi_info_t *info;
+    const unsigned char *ca;
+    size_t ca_len;
+    bool ok;
+} chains_ctx_t;
+
+static bool sig_chains(PKCS7 *p7, void *user) {
+    chains_ctx_t *c = user;
+    const unsigned char *const roots[] = { c->ca };
+    c->ok = p7 && check_p7(p7, c->info) == AUTHENTICODE_VALID && signer_chains(p7, roots, &c->ca_len, 1);
+    return c->ok;
 }
 
 // Shim tries every signature: Fedora signs grub with its 2025 CA first and its 2020 CA (the one in shim) second.
@@ -149,18 +188,38 @@ bool authenticode_chains_to(const uint8_t *buf, size_t len, const pe_efi_info_t 
                             size_t ca_len) {
     (void)len;
     if (!buf || !info || !ca_der || info->authenticode_state != AUTHENTICODE_VALID) return false;
-    const unsigned char *const roots[] = { ca_der };
-    bool ok = false;
-    for (int i = 0; i < AUTHENTICODE_MAX_SIGS && !ok; i++) {
-        PKCS7 *p7 = cert_table_p7(buf, info, i);
-        if (!p7) break;
-        ok = check_p7(p7, info) == AUTHENTICODE_VALID && signer_chains(p7, roots, &ca_len, 1);
-        PKCS7_free(p7);
-    }
+    chains_ctx_t c = { info, ca_der, ca_len, false };
+    each_sig(buf, info, sig_chains, &c);
     ERR_clear_error();
-    return ok;
+    return c.ok;
 }
 
+/* Outcomes other than VALID by weight: a mismatch is tamper evidence, a broken entry next, then a digest not checked. */
+static int state_rank(authenticode_state_t s) {
+    return s == AUTHENTICODE_HASH_MISMATCH ? 3 : s == AUTHENTICODE_INVALID ? 2 : s == AUTHENTICODE_UNSUPPORTED ? 1 : 0;
+}
+
+typedef struct {
+    const pe_efi_info_t *info;
+    authenticode_state_t worst; // highest state_rank among signatures that are not VALID
+    bool valid, microsoft;
+} verify_ctx_t;
+
+static bool sig_verify(PKCS7 *p7, void *user) {
+    verify_ctx_t *c = user;
+    authenticode_state_t s = p7 ? check_p7(p7, c->info) : AUTHENTICODE_INVALID;
+    if (s == AUTHENTICODE_VALID) {
+        c->valid = true;
+        c->microsoft = c->microsoft || signer_is_microsoft(p7);
+    } else if (state_rank(s) > state_rank(c->worst)) {
+        c->worst = s;
+    }
+    return false;
+}
+
+// One verifying signature makes the image VALID, so a stale or SHA-1 extra signature does not taint it. Every real
+// signature covers the same image hash: one that verifies over another digest means the image was patched and a
+// signature appended, so a mismatch outranks VALID.
 void authenticode_verify(const uint8_t *buf, size_t len, pe_efi_info_t *info) {
     if (!buf || !info) return;
     info->authenticode_state = AUTHENTICODE_NONE;
@@ -168,10 +227,12 @@ void authenticode_verify(const uint8_t *buf, size_t len, pe_efi_info_t *info) {
     if (!info->has_authenticode) return;
     (void)len;
 
-    info->authenticode_state = AUTHENTICODE_INVALID;
-    PKCS7 *p7 = cert_table_p7(buf, info, 0);
-    if (p7) info->authenticode_state = check_p7(p7, info);
-    if (info->authenticode_state == AUTHENTICODE_VALID) info->authenticode_microsoft = signer_is_microsoft(p7);
-    PKCS7_free(p7);
+    verify_ctx_t c = { info, AUTHENTICODE_NONE, false, false };
+    each_sig(buf, info, sig_verify, &c);
+    if (c.worst == AUTHENTICODE_HASH_MISMATCH || !c.valid)
+        info->authenticode_state = c.worst != AUTHENTICODE_NONE ? c.worst : AUTHENTICODE_INVALID; // no PKCS#7 entry
+    else
+        info->authenticode_state = AUTHENTICODE_VALID;
+    info->authenticode_microsoft = info->authenticode_state == AUTHENTICODE_VALID && c.microsoft;
     ERR_clear_error();
 }

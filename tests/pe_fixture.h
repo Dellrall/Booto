@@ -56,23 +56,33 @@ static X509 *fixture_cert(EVP_PKEY *key) {
     return cert;
 }
 
-/* Sign build_pe's unsigned image the way signtool/sbsign does: SpcIndirectDataContent with the SHA-256
- * Authenticode digest, PKCS#7 SignedData by key/cert, appended as a WIN_CERTIFICATE. */
-static size_t sign_pe_with(uint8_t *b, size_t cap, EVP_PKEY *key, X509 *cert) {
+/* Sign build_pe's unsigned image the way signtool/sbsign does: SpcIndirectDataContent with the Authenticode
+ * digest, PKCS#7 SignedData by key/cert, appended as a WIN_CERTIFICATE. sha1 puts a SHA-1 DigestInfo there (left
+ * zero: booto does not re-hash SHA-1) instead of the SHA-256 one; nested (a DER PKCS#7) is added the way signtool
+ * dual-signs, as an spcNestedSignature unauthenticated attribute. */
+static size_t sign_pe_ex(uint8_t *b, size_t cap, EVP_PKEY *key, X509 *cert, bool sha1, const uint8_t *nested,
+                         size_t nested_len) {
     size_t len = build_pe(b, cap, true, false);
     pe_efi_info_t info;
     if (uefi_parse_pe_buffer(b, len, &info) != BOOTO_OK) return 0;
-    uint8_t idc[] = {
-        0x30, 0x41,                                                       // SpcIndirectDataContent
-        0x30, 0x0c, 0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x0f, // SPC_PE_IMAGE_DATA
-        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00,
-        0x04, 0x20,                                                       // sha256 digest follows
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    for (int i = 0; i < 32; i++) {
+    static const uint8_t spc_pe[] = { 0x30, 0x0c, 0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x0f };
+    static const uint8_t alg256[] = { 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00 };
+    static const uint8_t alg1[] = { 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00 };
+    const uint8_t *alg = sha1 ? alg1 : alg256;
+    size_t alg_len = sha1 ? sizeof(alg1) : sizeof(alg256), dlen = sha1 ? 20 : 32, di_len = alg_len + 2 + dlen;
+    uint8_t idc[2 + sizeof(spc_pe) + 2 + sizeof(alg256) + 2 + 32] = { 0 };
+    size_t n = 0;
+    idc[n++] = 0x30; idc[n++] = (uint8_t)(sizeof(spc_pe) + 2 + di_len);  // SpcIndirectDataContent
+    memcpy(idc + n, spc_pe, sizeof(spc_pe)); n += sizeof(spc_pe);               // SPC_PE_IMAGE_DATA
+    idc[n++] = 0x30; idc[n++] = (uint8_t)di_len;                       // DigestInfo
+    memcpy(idc + n, alg, alg_len); n += alg_len;
+    idc[n++] = 0x04; idc[n++] = (uint8_t)dlen;
+    for (size_t i = 0; i < dlen && !sha1; i++) {
         unsigned v;
         sscanf(info.authenticode_sha256 + i * 2, "%2x", &v);
-        idc[sizeof(idc) - 32 + (size_t)i] = (uint8_t)v;
+        idc[n + i] = (uint8_t)v;
     }
+    n += dlen;
 
     PKCS7 *p7 = PKCS7_new(), *inner = PKCS7_new();
     PKCS7_set_type(p7, NID_pkcs7_signed);
@@ -83,13 +93,18 @@ static size_t sign_pe_with(uint8_t *b, size_t cap, EVP_PKEY *key, X509 *cert) {
     inner->type = spc;
     inner->d.other = ASN1_TYPE_new();
     ASN1_STRING *seq = ASN1_STRING_new();
-    ASN1_STRING_set(seq, idc, sizeof(idc));
+    ASN1_STRING_set(seq, idc, (int)n);
     ASN1_TYPE_set(inner->d.other, V_ASN1_SEQUENCE, seq);
     PKCS7_set_content(p7, inner);
     BIO *bio = PKCS7_dataInit(p7, NULL);
-    BIO_write(bio, idc + 2, sizeof(idc) - 2);  // signed bytes exclude the outer SEQUENCE header
+    BIO_write(bio, idc + 2, (int)n - 2);       // signed bytes exclude the outer SEQUENCE header
     PKCS7_dataFinal(p7, bio);
     BIO_free_all(bio);
+    if (nested) {
+        ASN1_OBJECT *nest = OBJ_txt2obj("1.3.6.1.4.1.311.2.4.1", 1);
+        X509at_add1_attr_by_OBJ(&si->unauth_attr, nest, V_ASN1_SEQUENCE, nested, (int)nested_len);
+        ASN1_OBJECT_free(nest);
+    }
 
     unsigned char *der = NULL;
     int der_len = i2d_PKCS7(p7, &der);
@@ -111,8 +126,20 @@ static size_t sign_pe_with(uint8_t *b, size_t cap, EVP_PKEY *key, X509 *cert) {
     return table ? 0x300 + table : 0;
 }
 
+static size_t sign_pe_with(uint8_t *b, size_t cap, EVP_PKEY *key, X509 *cert) {
+    return sign_pe_ex(b, cap, key, cert, false, NULL, 0);
+}
+
+/* signtool dual signing: a SHA-1 signature with the SHA-256 one nested in it. Inline: not every includer uses it. */
+static inline size_t sign_pe_dual(uint8_t *b, size_t cap, EVP_PKEY *key, X509 *cert) {
+    static uint8_t inner[0x1000];
+    if (!sign_pe_with(inner, sizeof(inner), key, cert)) return 0;
+    size_t der_len = ((size_t)inner[0x300] | ((size_t)inner[0x301] << 8)) - 8;
+    return sign_pe_ex(b, cap, key, cert, true, inner + 0x308, der_len);
+}
+
 /* The same, by a throwaway self-signed key. */
-static size_t sign_pe(uint8_t *b, size_t cap) {
+static inline size_t sign_pe(uint8_t *b, size_t cap) {
     EVP_PKEY *key = EVP_RSA_gen(2048);
     X509 *cert = fixture_cert(key);
     size_t len = sign_pe_with(b, cap, key, cert);

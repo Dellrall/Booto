@@ -321,6 +321,50 @@ static void test_authenticode_signature(void) {
     TEST_PASS("test_authenticode_signature");
 }
 
+// signtool dual signing: a SHA-1 signature with the SHA-256 one nested in it, as on older Windows boot files.
+static void test_authenticode_dual_signature(void) {
+    TEST_START("test_authenticode_dual_signature");
+    static uint8_t b[0x2000], b256[0x1000];
+    EVP_PKEY *key = EVP_RSA_gen(2048);
+    X509 *cert = fixture_cert(key);
+    size_t len = sign_pe_ex(b, sizeof(b), key, cert, true, NULL, 0);
+    ASSERT_INT_EQ(verify_state(b, len), AUTHENTICODE_UNSUPPORTED, "SHA-1-only signature is unsupported, not valid");
+
+    len = sign_pe_dual(b, sizeof(b), key, cert);
+    ASSERT_TRUE(len > 0, "Dual-signed image built");
+    ASSERT_INT_EQ(verify_state(b, len), AUTHENTICODE_VALID, "Nested SHA-256 signature verifies the image");
+    pe_efi_info_t info;
+    ASSERT_INT_EQ(uefi_parse_pe_buffer(b, len, &info), BOOTO_OK, "Dual-signed image parses");
+    authenticode_verify(b, len, &info);
+    unsigned char *cert_der = NULL;
+    int cert_len = i2d_X509(cert, &cert_der);
+    ASSERT_TRUE(authenticode_chains_to(b, len, &info, cert_der, (size_t)cert_len), "Nested signature chains to its CA");
+    OPENSSL_free(cert_der);
+
+    b[0x250] ^= 0x01;
+    ASSERT_INT_EQ(verify_state(b, len), AUTHENTICODE_HASH_MISMATCH, "Patched dual-signed image is a mismatch");
+
+    // Second layout: the SHA-256 signature as certificate entry 1, after an entry booto cannot use.
+    size_t l1 = sign_pe_ex(b, sizeof(b), key, cert, true, NULL, 0), l2 = sign_pe_with(b256, sizeof(b256), key, cert);
+    ASSERT_TRUE(l1 > 0 && l2 > 0 && l1 + l2 - 0x300 <= sizeof(b), "Both signatures made");
+    memcpy(b + l1, b256 + 0x300, l2 - 0x300);
+    len = l1 + l2 - 0x300;
+    size_t dir = 0x84 + 20 + 112 + 32 + 4, table = len - 0x300;
+    b[dir] = (uint8_t)table; b[dir + 1] = (uint8_t)(table >> 8);
+    ASSERT_INT_EQ(verify_state(b, len), AUTHENTICODE_VALID, "SHA-256 signature in entry 1 verifies the image");
+    b[0x306] = 0x01;                               // entry 0 becomes WIN_CERT_TYPE_X509
+    ASSERT_INT_EQ(uefi_parse_pe_buffer(b, len, &info), BOOTO_OK, "Two-entry image parses");
+    authenticode_verify(b, len, &info);
+    ASSERT_INT_EQ(info.authenticode_state, AUTHENTICODE_VALID, "Non-PKCS#7 entry 0 is skipped");
+    cert_der = NULL;
+    cert_len = i2d_X509(cert, &cert_der);
+    ASSERT_TRUE(authenticode_chains_to(b, len, &info, cert_der, (size_t)cert_len), "Entry 1 chains past entry 0");
+    OPENSSL_free(cert_der);
+    X509_free(cert);
+    EVP_PKEY_free(key);
+    TEST_PASS("test_authenticode_dual_signature");
+}
+
 static void test_esp_scan_by_magic(void) {
     TEST_START("test_esp_scan_by_magic");
     uint8_t b[0x400];
@@ -526,6 +570,7 @@ int main(void) {
     test_unsigned_needs_efi_subsystem();
     test_nx_compat();
     test_authenticode_signature();
+    test_authenticode_dual_signature();
     test_real_hardware_false_positives();
     test_esp_scan_by_magic();
     test_esp_layout_and_sbat();
