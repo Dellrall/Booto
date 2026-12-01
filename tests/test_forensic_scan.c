@@ -107,6 +107,68 @@ static void test_rootfs_esp_used(void) {
     TEST_PASS("test_rootfs_esp_used");
 }
 
+/* A target /boot/efi -> <outside dir> is resolved inside the root, so files outside the target are never scanned. */
+static void test_rootfs_esp_symlink_escape(void) {
+    TEST_START("test_rootfs_esp_symlink_escape");
+    char out[] = "/tmp/test_booto_outesp_XXXXXX";
+    ASSERT_TRUE(mkdtemp(out) != NULL, "Create outside ESP");
+    char p[256], efi[300], link[300];
+    snprintf(p, sizeof(p), "%s/EFI", out);
+    mkdir(p, 0700);
+    snprintf(efi, sizeof(efi), "%s/EFI/BOOTX64.EFI", out);
+    uint8_t pe[0x400];
+    size_t len = build_pe(pe, sizeof(pe));
+    FILE *fp = fopen(efi, "wb");
+    ASSERT_TRUE(fp != NULL, "Create outside BOOTX64.EFI");
+    size_t wr = fwrite(pe, 1, len, fp);
+    fclose(fp);
+    ASSERT_TRUE(wr == len, "Write outside BOOTX64.EFI");
+    snprintf(link, sizeof(link), "%s/boot/efi", g_root);
+    rmdir(link);
+    ASSERT_TRUE(symlink(out, link) == 0, "Plant /boot/efi -> outside");
+
+    forensic_scan_report_t *r = calloc(1, sizeof(*r));
+    ASSERT_INT_EQ(forensic_scan_run(NULL, g_root, NULL, NULL, NULL, NULL, r), BOOTO_OK, "Scan must run");
+    ASSERT_INT_EQ(r->uefi.efi_files_scanned, 0, "Outside EFI file not scanned");
+    ASSERT_INT_EQ(r->status[SCAN_MOD_UEFI], SCAN_STATUS_NA, "Escaping /boot/efi: no ESP");
+    ASSERT_STR_EQ(r->esp_dev, "", "No ESP recorded");
+    free(r);
+    unlink(link);
+    mkdir(link, 0700);
+    unlink(efi);
+    rmdir(p);
+    rmdir(out);
+    TEST_PASS("test_rootfs_esp_symlink_escape");
+}
+
+/* A root path past the old 118-char cut: esp_dev keeps the whole <root>/boot/efi. */
+static void test_long_root_esp_dev(void) {
+    TEST_START("test_long_root_esp_dev");
+    char root[400], cmd[1024], efi[512];
+    snprintf(root, sizeof(root), "%s/%s/%s", g_root, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    snprintf(cmd, sizeof(cmd), "mkdir -p '%s/boot/efi/EFI/BOOT'", root);
+    ASSERT_INT_EQ(system(cmd), 0, "Create long root");
+    snprintf(efi, sizeof(efi), "%s/boot/efi/EFI/BOOT/BOOTX64.EFI", root);
+    uint8_t pe[0x400];
+    size_t len = build_pe(pe, sizeof(pe));
+    FILE *fp = fopen(efi, "wb");
+    ASSERT_TRUE(fp != NULL && fwrite(pe, 1, len, fp) == len, "Write BOOTX64.EFI");
+    fclose(fp);
+
+    forensic_scan_report_t *r = calloc(1, sizeof(*r));
+    ASSERT_INT_EQ(forensic_scan_run(NULL, root, NULL, NULL, NULL, NULL, r), BOOTO_OK, "Scan must run");
+    char want[512];
+    snprintf(want, sizeof(want), "%s/boot/efi", root);
+    ASSERT_TRUE(strlen(want) > 118, "Root is past the old cut");
+    ASSERT_STR_EQ(r->esp_dev, want, "esp_dev is the full path");
+    ASSERT_TRUE(r->esp_is_dir, "esp_dev is a directory");
+    free(r);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'", g_root);
+    ASSERT_INT_EQ(system(cmd), 0, "Remove long root");
+    TEST_PASS("test_long_root_esp_dev");
+}
+
 static void test_unreadable_partition_table(void) {
     TEST_START("test_unreadable_partition_table");
     forensic_scan_report_t *r = calloc(1, sizeof(*r));
@@ -321,7 +383,9 @@ int main(void) {
         test_unreadable_partition_table();
         test_head_hash_unchanged();
     }
+    test_rootfs_esp_symlink_escape();
     test_rootfs_esp_used();
+    test_long_root_esp_dev();
     test_all_disabled();
     test_highest_severity();
     test_suspicious_verdict();
