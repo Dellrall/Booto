@@ -700,6 +700,19 @@ static void build_dev_path(const char *dev_path, char *out, size_t out_size) {
     }
 }
 
+booto_error_t disk_set_block_ro(const char *dev) {
+    if (!dev) return BOOTO_ERR_INVALID_ARG;
+    int fd = open(dev, O_RDONLY | O_CLOEXEC);
+    int one = 1;
+    if (fd < 0 || ioctl(fd, BLKROSET, &one) != 0) {
+        LOG_ERROR("Failed to set block device %s read-only (BLKROSET): %s", dev, strerror(errno));
+        if (fd >= 0) close(fd);
+        return BOOTO_ERR_IO;
+    }
+    close(fd);
+    return BOOTO_OK;
+}
+
 booto_error_t disk_mount_ro(const char *dev_path, const char *mount_point, const char *fs_type) {
     if (!dev_path || !mount_point) return BOOTO_ERR_INVALID_ARG;
 
@@ -717,14 +730,7 @@ booto_error_t disk_mount_ro(const char *dev_path, const char *mount_point, const
     if (dir_err != BOOTO_OK) return dir_err;
 
     // Block-level RO flag: MS_RDONLY alone does not stop the kernel writing to the evidence device.
-    int fd = open(full_dev, O_RDONLY | O_CLOEXEC);
-    int one = 1;
-    if (fd < 0 || ioctl(fd, BLKROSET, &one) != 0) {
-        LOG_ERROR("Failed to set block device %s read-only (BLKROSET): %s", full_dev, strerror(errno));
-        if (fd >= 0) close(fd);
-        return BOOTO_ERR_IO;
-    }
-    close(fd);
+    if (disk_set_block_ro(full_dev) != BOOTO_OK) return BOOTO_ERR_IO;
 
     unsigned long flags = MS_RDONLY | MS_NODEV | MS_NOEXEC | MS_NOSUID;
 
@@ -848,10 +854,28 @@ static char *lvm_report(const char *const argv[]) {
     return txt;
 }
 
+int disk_lvm_parse_paths(char *out, char paths[][128], int max) {
+    if (!out || !paths || max <= 0) return -1;
+    int n = 0;
+    for (char *save = NULL, *tok = strtok_r(out, " \t\n", &save); tok; tok = strtok_r(NULL, " \t\n", &save)) {
+        /* "[unknown]" (a missing PV) and anything not under /dev or too long to copy is rejected. */
+        if (strncmp(tok, "/dev/", 5) != 0 || strlen(tok) >= 128 || strstr(tok, "/../")) return -1;
+        if (n < max) snprintf(paths[n], 128, "%s", tok);
+        n++;
+    }
+    return n;
+}
+
 int disk_lvm_activate_ro(const char *pv_dev, char lv_paths[][128], int max) {
     if (!pv_dev || !lv_paths || max <= 0) return -1;
     if (!disk_is_running_as_root()) {
         LOG_ERROR("LVM activation of %s requires root privileges", pv_dev);
+        return -1;
+    }
+
+    /* Lock pv_dev before any LVM tool opens it. */
+    if (disk_set_block_ro(pv_dev) != BOOTO_OK) {
+        LOG_ERROR("Refusing LVM activation: %s could not be locked read-only", pv_dev);
         return -1;
     }
 
@@ -866,6 +890,24 @@ int disk_lvm_activate_ro(const char *pv_dev, char lv_paths[][128], int max) {
         return -1;
     }
 
+    /* Lock every PV of the VG at the block level before activation: vgchange can otherwise write
+     * metadata (e.g. a repair or commit) to an evidence device. */
+    const char *const vgs[] = {"vgs", "--noheadings", "-o", "pv_name", vg, NULL};
+    out = lvm_report(vgs);
+    char pv_paths[64][128];
+    int npv = out ? disk_lvm_parse_paths(out, pv_paths, 64) : -1;
+    free(out);
+    if (npv <= 0 || npv > 64) {
+        LOG_ERROR("Refusing to activate volume group %s: its physical volumes could not be listed", vg);
+        return -1;
+    }
+    for (int i = 0; i < npv; i++) {
+        if (disk_set_block_ro(pv_paths[i]) != BOOTO_OK) {
+            LOG_ERROR("Refusing to activate volume group %s: PV %s could not be locked read-only", vg, pv_paths[i]);
+            return -1;
+        }
+    }
+
     /* read_only_volume_list makes every LV of the VG a read-only device-mapper table. */
     char cfg[192];
     snprintf(cfg, sizeof(cfg), "activation { read_only_volume_list = [ \"%s\" ] }", vg);
@@ -877,11 +919,19 @@ int disk_lvm_activate_ro(const char *pv_dev, char lv_paths[][128], int max) {
 
     const char *const lvs[] = {"lvs", "--noheadings", "-o", "lv_path", vg, NULL};
     out = lvm_report(lvs);
-    int n = 0;
-    for (char *save = NULL, *tok = out ? strtok_r(out, " \t\n", &save) : NULL; tok && n < max;
-         tok = strtok_r(NULL, " \t\n", &save))
-        if (strncmp(tok, "/dev/", 5) == 0) snprintf(lv_paths[n++], 128, "%s", tok);
+    int found = out ? disk_lvm_parse_paths(out, lv_paths, max) : 0;
     free(out);
+    if (found > max) found = max;
+    /* Belt and braces over read_only_volume_list: an LV that cannot be locked is not handed out. */
+    int n = 0;
+    for (int i = 0; i < found; i++) {
+        if (disk_set_block_ro(lv_paths[i]) != BOOTO_OK) {
+            LOG_WARN("Skipping logical volume %s: could not be locked read-only", lv_paths[i]);
+            continue;
+        }
+        if (n != i) memcpy(lv_paths[n], lv_paths[i], 128);
+        n++;
+    }
     LOG_INFO("Activated volume group %s read-only: %d logical volume(s)", vg, n);
     return n;
 }
