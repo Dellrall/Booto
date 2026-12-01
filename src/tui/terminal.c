@@ -743,6 +743,7 @@ bool term_poll_event(input_event_t *event, int timeout_ms) {
         if (select(maxfd + 1, &fds, NULL, NULL, &tv) <= 0) return false;
         for (int i = 0; i < g_abs_count; i++) {
             if (FD_ISSET(g_abs[i].fd, &fds) && read_abs_pointer(&g_abs[i], event)) return true;
+            if (g_abs[i].fd < 0) g_abs[i--] = g_abs[--g_abs_count]; /* unplugged: drop it from the select() set */
         }
         if (!FD_ISSET(STDIN_FILENO, &fds)) return false;
 
