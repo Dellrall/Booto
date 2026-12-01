@@ -73,6 +73,24 @@ static void test_wm_find_leaf_at(void) {
     TEST_PASS("test_wm_find_leaf_at");
 }
 
+static void test_wm_zoom_follows_focus(void) {
+    TEST_START("test_wm_zoom_follows_focus");
+    wm_tree_t *tree = wm_tree_create_default(100, 40);
+    wm_toggle_zoom(tree);
+    wm_focus_next(tree);
+    ASSERT_TRUE(tree->zoomed_leaf == tree->focused_leaf, "Tab while zoomed zooms the newly focused pane");
+    ASSERT_INT_EQ(tree->zoomed_leaf->w, 100, "The newly zoomed pane fills the width");
+    wm_node_t *before = tree->focused_leaf;
+    wm_focus_direction(tree, KEY_ALT_RIGHT);
+    ASSERT_TRUE(tree->focused_leaf != before, "Alt+Right while zoomed uses the tiled layout to move");
+    ASSERT_TRUE(tree->zoomed_leaf == tree->focused_leaf, "Alt+Arrow while zoomed zooms the newly focused pane");
+    ASSERT_TRUE(wm_find_leaf_at(tree->zoomed_leaf, 5, 5) == tree->zoomed_leaf, "A click anywhere lands on the zoomed pane");
+    ASSERT_TRUE(wm_split_focused(tree, SPLIT_VERTICAL, PANE_LIVE_LOGS), "Split while zoomed succeeds");
+    ASSERT_TRUE(tree->zoomed_leaf == NULL, "Split unzooms so the new pane is visible");
+    wm_tree_destroy(tree);
+    TEST_PASS("test_wm_zoom_follows_focus");
+}
+
 static int count_leaves(const wm_node_t *n) {
     if (!n) return 0;
     if (n->type == NODE_LEAF) return 1;
@@ -223,6 +241,7 @@ int main(void) {
     test_wm_splits_and_zoom();
     test_wm_find_leaf_at();
     test_wm_close_zoomed();
+    test_wm_zoom_follows_focus();
     test_wm_split_limits();
     test_wm_swap_directions();
     TEST_SUMMARY();

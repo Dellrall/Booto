@@ -1109,8 +1109,9 @@ int tui_app_run(booto_context_t *ctx) {
                 pane_handle_input(page, &(input_event_t){.type = event.type == KEY_MOUSE_WHEEL_UP ? KEY_UP : KEY_DOWN}, &app);
             } else if (page && mouse) {
                 if (event.type == KEY_MOUSE_CLICK && event.mouse_btn == 0) pane_handle_click(page, event.mouse_x, event.mouse_y, &app);
-            } else if (page && (event.type == KEY_CHAR && event.ch == CTRL_R)) {
-                snprintf(app.status_msg, sizeof(app.status_msg), "Pages fill the screen; press 1 for the panes to resize them.");
+            } else if (page && ((event.type == KEY_CHAR && event.ch == CTRL_R) || event.type == KEY_TAB ||
+                                (event.type >= KEY_ALT_H && event.type <= KEY_ALT_RIGHT))) {
+                snprintf(app.status_msg, sizeof(app.status_msg), "Pages fill the screen; press 1 for the panes to arrange them.");
             } else if (event.type == KEY_CHAR && event.ch == CTRL_R) {
                 resize_mode = true;
                 snprintf(app.status_msg, sizeof(app.status_msg),
@@ -1201,7 +1202,9 @@ int tui_app_run(booto_context_t *ctx) {
             } else if (mouse) {
                 wm_node_t *border = event.type == KEY_MOUSE_CLICK && event.mouse_btn == 0 && !app.wm->zoomed_leaf
                                         ? wm_find_divider_at(app.wm->root, event.mouse_x, event.mouse_y) : NULL;
-                wm_node_t *hit = border ? NULL : wm_find_leaf_at(app.wm->root, event.mouse_x, event.mouse_y);
+                /* Zoomed, the other leaves keep stale tiled coordinates: only the zoomed one is on screen. */
+                wm_node_t *hit = border ? NULL : wm_find_leaf_at(app.wm->zoomed_leaf ? app.wm->zoomed_leaf : app.wm->root,
+                                                                 event.mouse_x, event.mouse_y);
                 drag_split = border;
                 if (border) {
                     const wm_node_t *a = border->left;

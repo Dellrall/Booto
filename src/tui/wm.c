@@ -123,6 +123,18 @@ wm_tree_t *wm_tree_create_simple(int screen_w, int screen_h) {
     return tree;
 }
 
+/* Zoomed, a focus move carries the zoom along: keys and clicks must never reach a hidden pane. */
+static void follow_zoom(wm_tree_t *tree) {
+    if (!tree->zoomed_leaf) return;
+    tree->zoomed_leaf = tree->focused_leaf;
+    wm_recalculate_layout(tree, tree->root->x, tree->root->y, tree->root->w, tree->root->h);
+}
+
+/* The tiled geometry, even while zoomed (the zoomed leaf otherwise holds the whole screen). */
+static void tiled_layout(wm_tree_t *tree) {
+    if (tree->zoomed_leaf) compute_node_layout(tree->root, tree->root->x, tree->root->y, tree->root->w, tree->root->h);
+}
+
 static void collect_leaves(wm_node_t *node, wm_node_t **leaves, int *count, int max) {
     if (!node || *count >= max) return;
     if (node->type == NODE_LEAF) {
@@ -143,10 +155,12 @@ void wm_focus_next(wm_tree_t *tree) {
     for (int i = 0; i < count; i++) {
         if (leaves[i] == tree->focused_leaf) {
             tree->focused_leaf = leaves[(i + 1) % count];
+            follow_zoom(tree);
             return;
         }
     }
     tree->focused_leaf = leaves[0];
+    follow_zoom(tree);
 }
 
 void wm_focus_direction(wm_tree_t *tree, key_type_t dir) {
@@ -155,6 +169,7 @@ void wm_focus_direction(wm_tree_t *tree, key_type_t dir) {
     int count = 0;
     collect_leaves(tree->root, leaves, &count, WM_MAX_LEAVES);
     if (count <= 1) return;
+    tiled_layout(tree);
 
     wm_node_t *curr = tree->focused_leaf;
     int curr_cx = curr->x + curr->w / 2;
@@ -187,9 +202,8 @@ void wm_focus_direction(wm_tree_t *tree, key_type_t dir) {
         }
     }
 
-    if (best) {
-        tree->focused_leaf = best;
-    }
+    if (best) tree->focused_leaf = best;
+    follow_zoom(tree);
 }
 
 void wm_toggle_zoom(wm_tree_t *tree) {
@@ -212,6 +226,7 @@ bool wm_split_focused(wm_tree_t *tree, split_direction_t dir, pane_type_t new_pa
     int count = 0;
     collect_leaves(tree->root, leaves, &count, WM_MAX_LEAVES);
     if (count >= WM_MAX_LEAVES) return false;
+    tiled_layout(tree);
     if (dir == SPLIT_VERTICAL ? curr->w / 2 < 10 : curr->h / 2 < 3) return false;
 
     wm_node_t *new_leaf = create_leaf(tree->next_id++, new_pane);
@@ -236,6 +251,7 @@ bool wm_split_focused(wm_tree_t *tree, split_direction_t dir, pane_type_t new_pa
     }
 
     tree->focused_leaf = new_leaf;
+    tree->zoomed_leaf = NULL; /* the new pane must be visible */
     wm_recalculate_layout(tree, 0, 1, tree->screen_w, tree->screen_h - 2);
     return true;
 }
