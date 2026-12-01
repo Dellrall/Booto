@@ -473,8 +473,8 @@ static bool note_has_onion(const char *path) {
     fclose(fp);
     bool hit = false;
     static const char onion[] = ".onion";
-    for (size_t i = 0; buf && !hit && i + 12 <= len; i++) {
-        bool a = true, w = true;
+    for (size_t i = 0; buf && !hit && i + 6 <= len; i++) {
+        bool a = true, w = i + 12 <= len;
         for (size_t j = 0; j < 6 && (a || w); j++) {
             a = a && tolower(buf[i + j]) == onion[j];
             w = w && tolower(buf[i + 2 * j]) == onion[j] && buf[i + 2 * j + 1] == 0;
@@ -589,7 +589,8 @@ int winboot_evtx_scan(const uint8_t *buf, size_t len, uint64_t *records) {
         uint64_t first = 0, last = 0;
         memcpy(&first, c + 24, 8);
         memcpy(&last, c + 32, 8);
-        if (records && last >= first) *records += last - first + 1;
+        if (records && last >= first)  // saturate: first = 0, last = UINT64_MAX would wrap to zero events
+            *records = last - first >= UINT64_MAX - *records ? UINT64_MAX : *records + (last - first) + 1;
         for (size_t i = 512; i + sizeof(pat) <= EVTX_CHUNK; i++)
             if (c[i] == pat[0] && memcmp(c + i, pat, sizeof(pat)) == 0) {
                 cleared++;
