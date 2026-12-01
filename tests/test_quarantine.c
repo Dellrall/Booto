@@ -90,6 +90,22 @@ static void test_escape_rejected(void) {
     TEST_PASS("test_escape_rejected");
 }
 
+/* A FIFO planted in the target must be refused at once, not block the scan waiting for a writer. */
+static void test_fifo_refused(void) {
+    TEST_START("test_fifo_refused");
+    char root[300], out[300], fifo[400], zip[512];
+    snprintf(root, sizeof(root), "%s/root3", g_dir);
+    snprintf(out, sizeof(out), "%s/out3", g_dir);
+    mkdir(root, 0700);
+    mkdir(out, 0700);
+    snprintf(fifo, sizeof(fifo), "%s/evil.so", root);
+    ASSERT_TRUE(mkfifo(fifo, 0600) == 0, "plant FIFO");
+    quarantine_t *q = quarantine_open(out);
+    ASSERT_INT_EQ(quarantine_add(q, "preload", root, fifo, QUARANTINE_MAX_ITEM), BOOTO_ERR_IO, "FIFO refused");
+    ASSERT_INT_EQ(quarantine_close(q, zip, sizeof(zip)), 0, "nothing exported");
+    TEST_PASS("test_fifo_refused");
+}
+
 int main(void) {
     printf("Running quarantine tests...\n");
     if (!mkdtemp(g_dir)) {
@@ -98,6 +114,7 @@ int main(void) {
     }
     test_roundtrip();
     test_escape_rejected();
+    test_fifo_refused();
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "chmod -R u+w '%s'; rm -rf '%s'", g_dir, g_dir);
     if (system(cmd) != 0) fprintf(stderr, "warning: cleanup of %s failed\n", g_dir);

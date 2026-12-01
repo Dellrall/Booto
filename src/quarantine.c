@@ -117,7 +117,9 @@ static booto_error_t create_zip(quarantine_t *q) {
     struct tm tm;
     if (!gmtime_r(&now, &tm)) return BOOTO_ERR_IO;
     q->dos_time = (uint16_t)((tm.tm_hour << 11) | (tm.tm_min << 5) | (tm.tm_sec / 2));
-    q->dos_date = (uint16_t)(((tm.tm_year - 80) << 9) | ((tm.tm_mon + 1) << 5) | tm.tm_mday);
+    // DOS dates count 7 bits of years from 1980; a reset CMOS clock (1970) must not shift a negative value
+    unsigned year = tm.tm_year < 80 ? 0u : tm.tm_year > 80 + 127 ? 127u : (unsigned)(tm.tm_year - 80);
+    q->dos_date = (uint16_t)((year << 9) | (unsigned)((tm.tm_mon + 1) << 5) | (unsigned)tm.tm_mday);
     char stamp[32];
     strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm);
     snprintf(q->path, sizeof(q->path), "%.255s/booto-quarantine-%s.zip", q->dir, stamp);
@@ -185,7 +187,7 @@ booto_error_t quarantine_add(quarantine_t *q, const char *prefix, const char *ro
         if (strcmp(q->e[i].name, name) == 0) return BOOTO_OK;
     if (q->count >= QUARANTINE_MAX_FILES) return BOOTO_ERR_IO;
 
-    int in = open(resolved, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int in = open(resolved, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);  // a planted FIFO must not block
     if (in < 0) return BOOTO_ERR_IO;
     struct stat st;
     uint8_t *buf = malloc(CHUNK);
