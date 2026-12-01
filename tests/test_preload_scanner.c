@@ -403,6 +403,39 @@ static void test_full_table_keeps_severity(void) {
     TEST_PASS("test_full_table_keeps_severity");
 }
 
+/* Intermediate symlinks resolve inside the target: absolute links out of it find nothing, an in-root link still works. */
+static void test_intermediate_symlinks_in_root(void) {
+    TEST_START("test_intermediate_symlinks_in_root");
+    char out[] = "/tmp/booto_preload_out_XXXXXX", cmd[640], p[160];
+    ASSERT_TRUE(mkdtemp(out) != NULL, "Create outside tree");
+    unsigned char zero[384] = {0};
+    snprintf(cmd, sizeof(cmd),
+             "mkdir -p '%s/usr/local/bin' '%s/home/eve' '%s/XxJynx' && printf '\\177ELF hooks by diamorphine' > '%s/usr/local/bin/kit' && "
+             "touch '%s/XxJynx/jynx2.so' && ln -s /dev/null '%s/home/eve/.bash_history'",
+             out, out, out, out, out, out);
+    ASSERT_INT_EQ(system(cmd), 0, "Populate outside tree");
+    make_root();
+    write_file("/data/log/.keep", "");
+    snprintf(p, sizeof(p), "%s/data/log/wtmp", g_root);
+    FILE *fp = fopen(p, "wb");
+    ASSERT_TRUE(fp && fwrite(zero, 1, sizeof(zero), fp) == sizeof(zero), "Write wtmp");
+    fclose(fp);
+    snprintf(cmd, sizeof(cmd), "cd '%s' && ln -s data var && ln -s '%s/usr' usr && ln -s '%s/home' home && ln -s '%s/XxJynx' XxJynx",
+             g_root, out, out, out);
+    ASSERT_INT_EQ(system(cmd), 0, "Plant links");
+
+    preload_scan_result_t res;
+    booto_error_t err = preload_scan_rootfs(g_root, &res);
+    remove_tree();
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", out);
+    ASSERT_INT_EQ(system(cmd), 0, "Remove outside tree");
+
+    ASSERT_INT_EQ(err, BOOTO_OK, "Scan must return BOOTO_OK");
+    ASSERT_INT_EQ(res.threats_detected, 1, "Nothing outside the target is reported");
+    ASSERT_STR_EQ(res.findings[0].rule_id, "ACCT_WTMP_ZEROED", "wtmp found through the in-root var -> data link");
+    TEST_PASS("test_intermediate_symlinks_in_root");
+}
+
 int main(void) {
     printf("\n--- Running LD_PRELOAD & PAM Interceptor Tests ---\n");
     test_ld_preload_detection();
@@ -419,6 +452,7 @@ int main(void) {
     test_yara_installed_programs();
     test_full_table_keeps_severity();
     test_account_triage();
+    test_intermediate_symlinks_in_root();
     TEST_SUMMARY();
     return 0;
 }

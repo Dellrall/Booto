@@ -19,6 +19,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -399,15 +400,26 @@ static void sudoers_line(const char *rootfs, const char *file, const char *line,
                       "sudoers grants every command as root with no password", SEVERITY_MEDIUM);
 }
 
+/* <rootfs><rel> with every component but the last resolved inside rootfs, so a /var -> / or absolute /lib link stays in
+ * the target; the last is never followed (callers lstat it). False when the parent is missing or the path too long. */
+static bool path_in_root(const char *rootfs, const char *rel, char *out, size_t n) {
+    const char *slash = strrchr(rel, '/');
+    char parent[PATH_MAX], dir[PATH_MAX];
+    if (!slash || !slash[1] || (size_t)(slash - rel) >= sizeof(parent)) return false;
+    snprintf(parent, sizeof(parent), "%.*s", (int)(slash - rel), rel);
+    if (disk_resolve_in_root(rootfs, parent[0] ? parent : "/", S_IFDIR, dir, sizeof(dir)) != BOOTO_OK) return false;
+    int w = snprintf(out, n, "%s%s", strcmp(dir, "/") != 0 ? dir : "", slash);
+    return w >= 0 && (size_t)w < n;
+}
+
 #define UTMP_RECORD_BYTES 384u  /* struct utmp on x86_64 glibc */
 #define WTMP_MAX_BYTES (256u * 1024u * 1024u)
 
 // Log wipers (zap, wipe, mig-logcleaner) overwrite a login record with zeros; login, reboot and logrotate never do.
 static void scan_wtmp(const char *rootfs, preload_scan_result_t *result) {
-    char path[512];
-    snprintf(path, sizeof(path), "%.400s/var/log/wtmp", rootfs);
+    char path[PATH_MAX];
     struct stat st;
-    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > WTMP_MAX_BYTES) return;
+    if (!path_in_root(rootfs, "/var/log/wtmp", path, sizeof(path)) || lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > WTMP_MAX_BYTES) return;
     FILE *fp = fopen(path, "rb");
     if (!fp) return;
     result->files_scanned++;
@@ -427,8 +439,9 @@ static void scan_wtmp(const char *rootfs, preload_scan_result_t *result) {
 static void check_history(const char *rootfs, const char *home_rel, preload_scan_result_t *result) {
     static const char *const names[] = { ".bash_history", ".zsh_history", ".ash_history" };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        char path[700], target[64];
-        snprintf(path, sizeof(path), "%.400s%.256s/%s", rootfs, home_rel, names[i]);
+        char rel[PATH_MAX], path[PATH_MAX], target[64];
+        snprintf(rel, sizeof(rel), "%.256s/%s", home_rel, names[i]);
+        if (!path_in_root(rootfs, rel, path, sizeof(path))) continue;
         ssize_t n = readlink(path, target, sizeof(target) - 1);
         if (n <= 0) continue;
         target[n] = '\0';
@@ -438,15 +451,21 @@ static void check_history(const char *rootfs, const char *home_rel, preload_scan
     }
 }
 
-// Per-user dotfiles; entries must be real directories so a planted /home/x -> / symlink cannot reach the live system.
+// Per-user dotfiles. /home is resolved inside rootfs (a /home -> / link stays in the target) and entries must be real
+// directories; d_type is DT_UNKNOWN on some filesystems (XFS ftype=0), so those are checked with fstatat.
 static void scan_homes(const char *rootfs, preload_scan_result_t *result) {
-    char home[512];
-    snprintf(home, sizeof(home), "%.400s/home", rootfs);
+    char home[PATH_MAX];
+    if (disk_resolve_in_root(rootfs, "/home", S_IFDIR, home, sizeof(home)) != BOOTO_OK) return;
     DIR *dir = opendir(home);
     if (!dir) return;
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL) {
-        if (entry->d_name[0] == '.' || entry->d_type != DT_DIR) continue;
+        if (entry->d_name[0] == '.') continue;
+        struct stat st;
+        bool is_dir = entry->d_type == DT_DIR ||
+                      (entry->d_type == DT_UNKNOWN && fstatat(dirfd(dir), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                       S_ISDIR(st.st_mode));
+        if (!is_dir) continue;
         char rel[300];
         snprintf(rel, sizeof(rel), "/home/%.255s", entry->d_name);
         scan_conf_dir(rootfs, rel, "bashrc", profile_line, result);
@@ -512,7 +531,7 @@ static void udev_vendor_line(const char *rootfs, const char *file, const char *l
     udev_line(rootfs, file, line, result, false);
 }
 
-/* Known rootkit install paths; lstat so a planted symlink is reported, never followed out of the target root. */
+/* Known rootkit install paths, parents resolved in the root; lstat so a planted symlink is reported, never followed. */
 static booto_error_t scan_file_iocs(const char *rootfs, preload_scan_result_t *result) {
     const rules_ioc_set_t *iocs = NULL;
     booto_error_t err = rules_get_ioc(&iocs);
@@ -523,10 +542,9 @@ static booto_error_t scan_file_iocs(const char *rootfs, preload_scan_result_t *r
     for (int i = 0; i < iocs->count; i++) {
         const rules_ioc_entry_t *e = &iocs->entries[i];
         for (int j = 0; j < e->path_count; j++) {
-            char full[1024];
-            snprintf(full, sizeof(full), "%.700s%.200s", rootfs, e->paths[j]);
+            char full[PATH_MAX];
             struct stat st;
-            if (lstat(full, &st) != 0) continue;
+            if (!path_in_root(rootfs, e->paths[j], full, sizeof(full)) || lstat(full, &st) != 0) continue;
             char sha256[65] = "0000000000000000000000000000000000000000000000000000000000000000";
             if (S_ISREG(st.st_mode)) sha256_file_hex(full, sha256);
             add_preload_threat(result, full, e->name, S_ISREG(st.st_mode) ? e->paths[j] : "", sha256, e->rule_id,
@@ -538,18 +556,18 @@ static booto_error_t scan_file_iocs(const char *rootfs, preload_scan_result_t *r
 
 #define YARA_SWEEP_MAX_BYTES (64u * 1024u * 1024u)
 
-/* Signed YARA rules over each ELF file directly in rel_dir. lstat throughout: a symlinked folder or file may point
- * outside the target (merged /usr links /bin to usr/bin, which is swept itself). */
+/* Signed YARA rules over each ELF file directly in rel_dir, its parents resolved in the root. lstat throughout: a symlinked
+ * folder or file may point outside the target (merged /usr links /bin to usr/bin, which is swept itself). */
 static void yara_dir(const char *rootfs, const char *rel_dir, preload_scan_result_t *result) {
-    char dir_path[1024];
-    snprintf(dir_path, sizeof(dir_path), "%.900s%s", rootfs, rel_dir);
+    char dir_path[PATH_MAX];
     struct stat st;
-    if (lstat(dir_path, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    if (!path_in_root(rootfs, rel_dir, dir_path, sizeof(dir_path)) || lstat(dir_path, &st) != 0 || !S_ISDIR(st.st_mode))
+        return;
     DIR *d = opendir(dir_path);
     if (!d) return;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
-        char path[1300];
+        char path[PATH_MAX + 256];
         snprintf(path, sizeof(path), "%s/%.255s", dir_path, e->d_name);
         if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4 || (uint64_t)st.st_size > YARA_SWEEP_MAX_BYTES)
             continue;
