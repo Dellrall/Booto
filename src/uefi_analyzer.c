@@ -199,11 +199,12 @@ booto_error_t uefi_parse_pe_buffer(const uint8_t *buf, size_t len, pe_efi_info_t
     return BOOTO_OK;
 }
 
-// shim 15.8's SBAT_VAR_LATEST (2024010900): firmware with this SbatLevel refuses older generations, so a loader
-// below it is a known-vulnerable build (the downgrade BlackLotus-style bootkits rely on) or a stale leftover.
-// shortcut: table is fixed at 2024010900, update when shim ships a newer SbatLevel.
+// shim's cumulative SbatLevel 2025051000 (grub,5 for the 2025 GRUB CVEs): firmware with this SbatLevel refuses older
+// generations, so a loader below it is a known-vulnerable build (the downgrade BlackLotus-style bootkits rely on) or a
+// stale leftover.
+// shortcut: table is fixed at 2025051000, update when shim ships a newer SbatLevel.
 static const struct { const char *component; int generation; } SBAT_LEVEL[] = {
-    { "shim", 4 }, { "grub", 3 }, { "grub.debian", 4 },
+    { "shim", 4 }, { "grub", 5 }, { "grub.debian", 4 }, { "grub.peimage", 2 }, { "grub.proxmox", 2 },
 };
 
 // Writes the first "<component>,<generation>" row of a .sbat CSV that is below SBAT_LEVEL into out.

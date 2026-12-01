@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The UEFI engine scans every EFI System Partition on the target's disk, not only the first, each mounted read-only; one that cannot be mounted leaves the scan INCOMPLETE. The BCD check uses the ESP holding `EFI/Microsoft/Boot/BCD`.
 - The initramfs engine audits every image in `/boot`, not only Debian's `initrd.img`: Fedora/RHEL/Arch `initramfs-*`, openSUSE `initrd-*`, Alpine `initramfs-lts` and `initrd.gz`, up to 8 per scan (more leaves the scan INCOMPLETE), each file once however many symlinks point at it. When the target has no images, a separate `/boot` partition on the same disk is found, mounted read-only and audited. Findings name the image they came from.
 
 ### Fixed
@@ -29,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A disk that holds a whole-disk LUKS container or an XFS, ext2/3/4 or Btrfs filesystem from sector 0 (no partition table, no 0x55AA) is no longer reported as a corrupt MBR, and its bytes are not read as partitions, gap or VBRs; known bootkit signatures still apply. A payload in the MBR gap behind a VeraCrypt or TrueCrypt boot loader MBR is `MBR_GAP_ANOMALOUS_PAYLOAD` MEDIUM instead of HIGH; behind any other MBR it stays HIGH.
 - Common UEFI setups are graded MEDIUM instead of HIGH, still reported: an unsigned fallback `EFI/BOOT/BOOT*.EFI` (systemd-boot, rEFInd, Ventoy), unsigned or OEM-signed boot tools under `EFI/HP`, `EFI/Dell`, `EFI/Lenovo` and `EFI/APPLE`, and `.cap`/`.rcv` firmware capsules with an unparsed signature (`UEFI_AUTHENTICODE_INVALID`). Unsigned `bootmgfw.efi` and x86-64 shims stay HIGH. Linux EFI-stub kernels and Unified Kernel Images are no longer reported as `UEFI_PACKED_CODE_SECTION`.
 - Windows drivers and EFI files over 64 MiB (`nvlddmkm.sys`, `amdkmdag.sys`) are counted as not checked instead of reported HIGH as "is not a valid PE image"; truncated or corrupt PE files are still reported.
+- `UEFI_SBAT_REVOKED` checks against shim's SbatLevel 2025051000 (`grub,5`, `grub.peimage,2`, `grub.proxmox,2`), so GRUB builds vulnerable to the 2025 CVEs are reported.
 
 ## [1.12.3-beta] - 2026-12-02
 

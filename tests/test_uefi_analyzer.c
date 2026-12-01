@@ -441,6 +441,35 @@ static void test_esp_layout_and_sbat(void) {
     TEST_PASS("test_esp_layout_and_sbat");
 }
 
+/* The sbat_revoked entry of a PE whose .sbat section holds csv ("" when the loader is current). */
+static const char *sbat_revoked(const char *csv, pe_efi_info_t *info) {
+    static uint8_t b[0x400];
+    size_t len = build_pe(b, sizeof(b), true, false);
+    memcpy(b + 0x188, ".sbat", 5);
+    memset(b + 0x200, 0, 0x100);
+    memcpy(b + 0x200, csv, strlen(csv) < 0x100 ? strlen(csv) : 0x100);
+    char path[] = "/tmp/booto_sbat_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) return "mkstemp";
+    ssize_t w = write(fd, b, len);
+    close(fd);
+    booto_error_t e = uefi_parse_pe_file(path, info);
+    unlink(path);
+    return w == (ssize_t)len && e == BOOTO_OK ? info->sbat_revoked : "parse";
+}
+
+static void test_sbat_level(void) {
+    TEST_START("test_sbat_level");
+    pe_efi_info_t info;
+    ASSERT_STR_EQ(sbat_revoked("sbat,1,x\ngrub,4,x\n", &info), "grub,4", "grub,4 is below SbatLevel 2025051000");
+    ASSERT_STR_EQ(sbat_revoked("sbat,1,x\nshim,3,x\n", &info), "shim,3", "shim,3 is below SbatLevel");
+    ASSERT_STR_EQ(sbat_revoked("sbat,1,x\ngrub,5,x\ngrub.debian,4,x\n", &info), "", "grub,5 is current");
+    ASSERT_STR_EQ(sbat_revoked("sbat,1,x\nshim,4,x\n", &info), "", "shim,4 is current");
+    ASSERT_STR_EQ(sbat_revoked("sbat,1,x\ngrub,5,x\ngrub.peimage,1,x\n", &info), "grub.peimage,1",
+                  "grub.peimage,1 is revoked");
+    TEST_PASS("test_sbat_level");
+}
+
 static void test_esp_symlink_slash_and_long_path(void) {
     TEST_START("test_esp_symlink_slash_and_long_path");
     uint8_t b[0x400];
@@ -688,6 +717,7 @@ int main(void) {
     test_unverifiable_and_unreadable();
     test_esp_scan_by_magic();
     test_esp_layout_and_sbat();
+    test_sbat_level();
     test_esp_symlink_slash_and_long_path();
     test_shim_vendor_signer();
     test_first_stage_signer();

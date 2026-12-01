@@ -26,6 +26,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #define SCAN_MOUNT_POINT "/tmp/booto_scan_target"
 #define ESP_MOUNT_POINT "/tmp/booto_esp_target"
@@ -490,8 +491,11 @@ static void run_uefi(forensic_scan_report_t *out, const char *target_dev, bool h
         return;
     }
 
-    booto_error_t last_err = BOOTO_OK;
-    char last_dev[64] = "";
+    /* Every ESP on the disk: a bootkit may sit on a second one the firmware boots from. */
+    booto_error_t last_err = BOOTO_OK, scan_err = BOOTO_OK;
+    char last_dev[64] = "", first[128] = "";
+    int scanned = 0;
+    memset(&out->uefi, 0, sizeof(out->uefi));
     for (int i = 0; i < n && i < DISK_MAX_ESP; i++) {
         char esp[128];
         e = disk_partition_by_number(disk, nums[i], esp, sizeof(esp));
@@ -509,28 +513,39 @@ static void run_uefi(forensic_scan_report_t *out, const char *target_dev, bool h
             snprintf(last_dev, sizeof(last_dev), "%.63s", esp);
             continue;
         }
-        memset(&out->uefi, 0, sizeof(out->uefi));
+        int before = out->uefi.bootkits_detected;
         e = uefi_inspect_esp_directory(dir, &out->uefi);
-        if (e == BOOTO_OK) export_uefi(out, q, &out->uefi, dir);
+        for (int k = before; e == BOOTO_OK && k < out->uefi.bootkits_detected && k < MAX_UEFI_THREATS; k++)
+            export_file(out, q, "uefi", dir, out->uefi.findings[k].file_path, QUARANTINE_MAX_ITEM);
+        if (e != BOOTO_OK && scan_err == BOOTO_OK) scan_err = e;
         if (g_baseline) baseline_add_tree(g_baseline, "esp", dir);
+        /* The BCD check later remounts one ESP: the one holding Windows' BCD store, else the first scanned. */
+        char bcd[PATH_MAX];
+        snprintf(bcd, sizeof(bcd), "%s/EFI/Microsoft/Boot/BCD", dir);
+        if (!first[0] || access(bcd, F_OK) == 0) {
+            snprintf(first, sizeof(first), "%s", esp);
+            snprintf(out->esp_dev, sizeof(out->esp_dev), "%s", direct ? out->scan_root : esp);
+            out->esp_is_dir = direct;
+        }
         if (!direct) {
             if (have_root && winboot_is_windows_root(out->scan_root)) check_measured(out, ESP_MOUNT_POINT);
             booto_error_t ue = disk_unmount(ESP_MOUNT_POINT);
             if (ue != BOOTO_OK) LOG_WARN("Failed to unmount %s: %s", ESP_MOUNT_POINT, err_name(ue));
         }
-        snprintf(out->esp_dev, sizeof(out->esp_dev), "%s", direct ? out->scan_root : esp);
-        out->esp_is_dir = direct;
-        if (e != BOOTO_OK) {
-            set_result(out, SCAN_MOD_UEFI, e);
-            return;
-        }
-        uefi_note(note, sizeof(note), &out->uefi, esp, " (auto-discovered)");
-        set_status(out, SCAN_MOD_UEFI, SCAN_STATUS_OK, e, note);
-        return;
+        scanned++;
     }
-    if (last_dev[0]) {
+    if (last_dev[0]) { /* one ESP left unscanned: never CLEAN */
         snprintf(note, sizeof(note), "ESP %.40s not mounted: %s", last_dev, err_name(last_err));
         set_status(out, SCAN_MOD_UEFI, SCAN_STATUS_ERROR, last_err, note);
+        return;
+    }
+    if (scan_err != BOOTO_OK) {
+        set_result(out, SCAN_MOD_UEFI, scan_err);
+        return;
+    }
+    if (scanned > 0) {
+        uefi_note(note, sizeof(note), &out->uefi, first, scanned > 1 ? " + other ESPs" : " (auto-discovered)");
+        set_status(out, SCAN_MOD_UEFI, SCAN_STATUS_OK, BOOTO_OK, note);
         return;
     }
     set_status(out, SCAN_MOD_UEFI, SCAN_STATUS_NA, BOOTO_OK, "no EFI system partition found");

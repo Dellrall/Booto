@@ -174,7 +174,7 @@ Hooks the TCP or UDP socket listing to hide ports from
 and
 .BR netstat (8).
 .SH UEFI
-Run on every EFI executable on the EFI System Partition.
+Run on every EFI executable on every EFI System Partition of the target disk.
 .TP
 .BR UEFI_DBX_REVOCATION_MATCH " (per entry)"
 The file's Authenticode hash is in Microsoft's Secure Boot revocation list:
@@ -230,8 +230,9 @@ MOK, so it is a replaced GRUB or a self-signed build. Loaders with no shim in
 their folder are not checked this way.
 .TP
 .BR UEFI_SBAT_REVOKED " (MEDIUM)"
-The loader's SBAT generation is below the current revocation level: a
-revoked, known-vulnerable shim or GRUB.
+The loader's SBAT generation is below shim's SbatLevel 2025051000
+(shim,4 grub,5 grub.debian,4 grub.peimage,2 grub.proxmox,2): a revoked,
+known-vulnerable shim or GRUB.
 .TP
 .BR UEFI_PACKED_CODE_SECTION " (MEDIUM)"
 The code section is near-random (compressed or encrypted), typical of packed
