@@ -13,8 +13,9 @@
 # ==============================================================================
 set -euo pipefail
 
+# Fall back to ./rules only without an explicit target: a named directory is created, never swapped for ./rules.
 RULES_DIR="${1:-/persistence/rules}"
-if [ ! -d "${RULES_DIR}" ]; then
+if [ -z "${1:-}" ] && [ ! -d "${RULES_DIR}" ]; then
     RULES_DIR="rules"
 fi
 mkdir -p "${RULES_DIR}"

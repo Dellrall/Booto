@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `update_rules.sh <dir>` creates a target directory that does not exist yet, instead of silently writing `./rules`.
 - `setup_usb.sh` checks the ISO exists before wiping the drive, accepts `/dev/disk/by-id/...` paths, unmounts unlocked LUKS/LVM children, and unmounts and closes everything it opened when it fails or is interrupted.
 - The live ISO now installs kernel security updates that change the kernel ABI and boots the newest kernel with its matching initrd, instead of the oldest one.
 - `build_iso.sh` unmounts host `/proc`, `/sys` and `/dev` binds left under the workspace by a killed earlier build before deleting it, instead of recursing into the host `/dev`.
