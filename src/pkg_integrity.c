@@ -59,15 +59,26 @@ static bool is_system_path(const char *rel) {
     return false;
 }
 
+/* usrmerge: dpkg may list "bin/sh" while the diversion names "/usr/bin/sh", or the reverse; compare without "usr/". */
+static const char *unmerged(const char *p) {
+    static const char *const dirs[] = {"bin/", "sbin/", "lib/", "lib64/", "lib32/", "libx32/"};
+    if (strncmp(p, "usr/", 4) == 0)
+        for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+            if (strncmp(p + 4, dirs[i], strlen(dirs[i])) == 0) return p + 4;
+    return p;
+}
+
 /* Every third line of the diversions file, starting with the first, is a diverted path ("/usr/bin/foo"). */
 static bool is_diverted(const char *diversions, const char *rel) {
     if (!diversions) return false;
+    rel = unmerged(rel);
     int line = 0;
     for (const char *p = diversions; *p;) {
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        if (line % 3 == 0 && len > 1 && p[0] == '/' && strlen(rel) == len - 1 && strncmp(p + 1, rel, len - 1) == 0)
-            return true;
+        const char *d = len > 1 && p[0] == '/' ? unmerged(p + 1) : NULL; /* "usr/" + dir/ never spans a newline */
+        size_t dlen = d ? len - (size_t)(d - p) : 0;
+        if (line % 3 == 0 && d && strlen(rel) == dlen && strncmp(d, rel, dlen) == 0) return true;
         line++;
         if (!nl) break;
         p = nl + 1;
