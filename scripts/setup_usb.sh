@@ -39,8 +39,25 @@ done
 TARGET_DRIVE="${POSITIONAL[0]:-}"
 ISO_PATH="${POSITIONAL[1]:-${REPO_ROOT}/dist/booto-live-amd64.iso}"
 [ -n "${TARGET_DRIVE}" ] || usage
+# /dev/disk/by-id/... -> /dev/sdX, so the partition names below are built from the real node.
+TARGET_DRIVE="$(readlink -f -- "${TARGET_DRIVE}" || printf %s "${TARGET_DRIVE}")"
 
 die() { echo "[-] Error: $*" >&2; exit 1; }
+
+MNT_LIVE="/tmp/booto_usb_live_$$"
+MNT_ISO="/tmp/booto_iso_mount_$$"
+MNT_PERSIST="/tmp/booto_persistence_mount_$$"
+# On error or Ctrl-C: leave nothing mounted or open. rmdir, not rm -rf, so a mount that refused to go is never emptied.
+LUKS_OPENED=0
+cleanup() {
+    for m in "${MNT_ISO}" "${MNT_LIVE}" "${MNT_PERSIST}"; do
+        mountpoint -q "${m}" 2>/dev/null && { umount "${m}" || true; }
+        rmdir "${m}" 2>/dev/null || true
+    done
+    [ "${LUKS_OPENED}" -eq 1 ] && [ -e /dev/mapper/booto_persistence_init ] && { cryptsetup close booto_persistence_init || true; }
+    return 0
+}
+trap cleanup EXIT
 
 if [ -n "${DATA_SIZE}" ]; then
     [[ "${DATA_SIZE}" =~ ^([0-9]+)([MG])$ ]] || die "--data-size must look like 256M or 2G, got '${DATA_SIZE}'."
@@ -101,11 +118,12 @@ if [ -z "${ENCRYPT}" ]; then
 fi
 
 # Unmount each mounted child individually; abort if any refuses.
-while read -r name mnt; do
+# PATH, not NAME: an unlocked LUKS/LVM child lives at /dev/mapper/<name>, not /dev/<name>.
+while read -r path mnt; do
     [ -n "${mnt}" ] || continue
-    echo "[+] Unmounting /dev/${name} from ${mnt}..."
-    umount "/dev/${name}" || die "failed to unmount /dev/${name} (${mnt}); aborting."
-done < <(lsblk -nro NAME,MOUNTPOINT "${TARGET_DRIVE}")
+    echo "[+] Unmounting ${path} from ${mnt}..."
+    umount "${path}" || die "failed to unmount ${path} (${mnt}); aborting."
+done < <(lsblk -nro PATH,MOUNTPOINT "${TARGET_DRIVE}")
 if lsblk -nro MOUNTPOINT "${TARGET_DRIVE}" | grep -q .; then
     die "'${TARGET_DRIVE}' still has mounted filesystems; aborting."
 fi
@@ -113,8 +131,10 @@ fi
 # Check if ISO exists, otherwise build it
 if [ ! -f "${ISO_PATH}" ]; then
     echo "[+] ISO not found at ${ISO_PATH}. Building fresh ISO..."
-    "${REPO_ROOT}/scripts/build_iso.sh"
+    # build_iso.sh always writes dist/<name>: a custom path elsewhere will still be missing, caught below.
+    "${REPO_ROOT}/scripts/build_iso.sh" "$(basename "${ISO_PATH}")"
 fi
+[ -f "${ISO_PATH}" ] || die "ISO ${ISO_PATH} still missing after the build; ${TARGET_DRIVE} left untouched."
 
 # The ISO build above can take minutes: refuse if the USB at this path was swapped since it was confirmed.
 [ "$(lsblk -dbno MODEL,SIZE,SERIAL "${TARGET_DRIVE}" 2>/dev/null)" = "${DEVICE_ID}" ] ||
@@ -151,8 +171,6 @@ done
 echo "[+] Step 3/5: Formatting Partition 1 (FAT32 BOOTO_LIVE) and deploying ISO..."
 mkfs.vfat -F 32 -n "BOOTO_LIVE" "${PART1}"
 
-MNT_LIVE="/tmp/booto_usb_live_$$"
-MNT_ISO="/tmp/booto_iso_mount_$$"
 mkdir -p "${MNT_LIVE}" "${MNT_ISO}"
 
 mount "${PART1}" "${MNT_LIVE}"
@@ -172,6 +190,7 @@ if [ "${ENCRYPT}" -eq 1 ]; then
     cryptsetup luksFormat --type luks2 "${PART2}"
     echo "[+] Opening LUKS container to create ext4 filesystem..."
     cryptsetup open "${PART2}" booto_persistence_init
+    LUKS_OPENED=1
     DATA_DEV="/dev/mapper/booto_persistence_init"
 else
     echo "[+] Step 4/5: Initializing Partition 2 as plain ext4 persistence (no passphrase)..."
@@ -180,7 +199,6 @@ fi
 # than 4 KiB blocks; -m 0 drops the 5% root reserve, which on a small partition is pure loss.
 mkfs.ext4 -L "persistence" -T small -O inline_data -m 0 "${DATA_DEV}"
 
-MNT_PERSIST="/tmp/booto_persistence_mount_$$"
 mkdir -p "${MNT_PERSIST}"
 mount "${DATA_DEV}" "${MNT_PERSIST}"
 
