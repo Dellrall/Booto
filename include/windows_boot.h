@@ -49,7 +49,7 @@ booto_error_t winboot_check_bcd(const char *esp, winboot_scan_result_t *res);
 booto_error_t winboot_measured_has(const char *root, const char *authenticode_hex, bool *found, char *log_name,
                                    size_t n);
 /* EVTX buffer: number of chunks holding a log-clear event (1102/104), -1 when it is not an EVTX file.
- * *records gets the event count summed over valid chunks. */
+ * *records gets the event count summed over valid chunks; only bytes before a chunk's FreeSpaceOffset are searched. */
 int winboot_evtx_scan(const uint8_t *buf, size_t len, uint64_t *records);
 /* Why a Run value or service ImagePath looks hostile ("runs a script host", "runs from a user-writable folder"),
  * or NULL. Script hosts count only as a whole program name, so a folder named powershell_notes does not. */

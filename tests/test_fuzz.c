@@ -665,6 +665,8 @@ static void test_fuzz_evtx(void) {
     uint64_t first = 1, last = 40;
     memcpy(g_seed_a + 24, &first, 8);
     memcpy(g_seed_a + 32, &last, 8);
+    uint32_t free_off = 4096;
+    memcpy(g_seed_a + 48, &free_off, 4);
     memcpy(g_seed_a + 512, "**\0\0", 4);
     static const char name[] = "LogFileCleared";
     for (size_t i = 0; i < sizeof(name) - 1; i++) g_seed_a[700 + 2 * i] = (uint8_t)name[i];
@@ -673,8 +675,8 @@ static void test_fuzz_evtx(void) {
     ASSERT_INT_EQ(winboot_evtx_scan(g_evtx, sizeof(g_evtx), &n), 1, "EVTX seed holds a clear event");
     ASSERT_TRUE(n == 40, "EVTX seed counts its records");
 
-    static const fuzz_region_t hot[] = {{0, 64}, {512, 8}, {700, 28}};
-    fuzz_seed_t seed = {g_seed_a, FUZZ_MAX_LEN, hot, 3};
+    static const fuzz_region_t hot[] = {{0, 64}, {48, 4}, {512, 8}, {700, 28}};
+    fuzz_seed_t seed = {g_seed_a, FUZZ_MAX_LEN, hot, 4};
     ASSERT_TRUE(fuzz_run(target_evtx, &seed, 1, 0x9E3779B97F4A7C15ULL), "EVTX fuzz run");
     TEST_PASS("test_fuzz_evtx");
 }
