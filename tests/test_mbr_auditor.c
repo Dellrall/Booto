@@ -383,6 +383,67 @@ static void test_device_deep_gap_and_short_read(void) {
     TEST_PASS("test_device_deep_gap_and_short_read");
 }
 
+static void mbr_with(uint8_t *mbr, const uint8_t *code, size_t n) {
+    memset(mbr, 0, 512);
+    memcpy(mbr, code, n);
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    mbr_partition_record_t *p1 = (mbr_partition_record_t *)&mbr[MBR_PARTITION_TABLE_OFFSET];
+    p1->status = 0x80;
+    p1->partition_type = 0x83;
+    p1->lba_start = 2048;
+    p1->sector_count = 1000;
+}
+
+/* GRUB Legacy is told from GRUB 2 by its jump; a bare real-mode prologue no longer counts as a known loader. */
+static void test_bootloader_classification(void) {
+    TEST_START("test_bootloader_classification");
+    uint8_t mbr[512];
+    mbr_scan_result_t res;
+    static const uint8_t grub_str[] = "GRUB \0Geom\0Hard Disk\0Read\0 Error";
+
+    static const uint8_t legacy[] = { 0xEB, 0x48, 0x90 };
+    mbr_with(mbr, legacy, sizeof(legacy));
+    memcpy(&mbr[0x17C], grub_str, sizeof(grub_str));
+    memset(&res, 0, sizeof(res));
+    ASSERT_INT_EQ(mbr_audit_buffer(mbr, sizeof(mbr), "/dev/sda", &res), BOOTO_OK, "audit");
+    ASSERT_INT_EQ(res.mbr_info.detected_bootloader, BOOTLOADER_GRUB_LEGACY, "EB 48 90 + GRUB strings is GRUB Legacy");
+
+    static const uint8_t grub2[] = { 0xEB, 0x63, 0x90 };
+    mbr_with(mbr, grub2, sizeof(grub2));
+    memcpy(&mbr[0x17C], grub_str, sizeof(grub_str));
+    memset(&res, 0, sizeof(res));
+    ASSERT_INT_EQ(mbr_audit_buffer(mbr, sizeof(mbr), "/dev/sda", &res), BOOTO_OK, "audit");
+    ASSERT_INT_EQ(res.mbr_info.detected_bootloader, BOOTLOADER_GRUB2, "GRUB 2 boot.img stays GRUB 2");
+
+    // Benign: a custom loader with a standard prologue that only reads the disk (INT 13h AH=42h).
+    static const uint8_t reader[] = { 0xFA, 0x33, 0xC0, 0x8E, 0xD0, 0xBC, 0x00, 0x7C, 0xB4, 0x42, 0xCD, 0x13 };
+    mbr_with(mbr, reader, sizeof(reader));
+    memset(&res, 0, sizeof(res));
+    ASSERT_INT_EQ(mbr_audit_buffer(mbr, sizeof(mbr), "/dev/sda", &res), BOOTO_OK, "audit");
+    ASSERT_INT_EQ(res.mbr_info.detected_bootloader, BOOTLOADER_UNKNOWN, "Bare prologue is not a known loader");
+    ASSERT_INT_EQ(res.threats_detected, 0, "A disk read is not flagged");
+
+    // Malicious: the same prologue, or a bare jmp short; nop, writing the disk (INT 13h AH=03h).
+    static const uint8_t writer_cli[] = { 0xFA, 0x33, 0xC0, 0x8E, 0xD0, 0xBC, 0x00, 0x7C, 0xB4, 0x03, 0xCD, 0x13 };
+    static const uint8_t writer_jmp[] = { 0xEB, 0x3C, 0x90, 0x00, 0x00, 0xB4, 0x03, 0xCD, 0x13 };
+    const uint8_t *writers[] = { writer_cli, writer_jmp };
+    const size_t wlen[] = { sizeof(writer_cli), sizeof(writer_jmp) };
+    for (int i = 0; i < 2; i++) {
+        mbr_with(mbr, writers[i], wlen[i]);
+        memset(&res, 0, sizeof(res));
+        ASSERT_INT_EQ(mbr_audit_buffer(mbr, sizeof(mbr), "/dev/sda", &res), BOOTO_OK, "audit");
+        ASSERT_TRUE(res.threats_detected > 0, "INT 13h write behind a bare prologue is flagged");
+        ASSERT_STR_EQ(res.findings[0].rule_id, "MBR_HEURISTIC_DISK_WRITE", "disk write rule");
+    }
+
+    // A gap shorter than a sector at LBA 0 must not wrap the logged end LBA.
+    static const uint8_t zero[100] = { 0 };
+    memset(&res, 0, sizeof(res));
+    ASSERT_INT_EQ(mbr_audit_gap_buffer(zero, sizeof(zero), 0, "/dev/sda", &res), BOOTO_OK, "short gap");
+    TEST_PASS("test_bootloader_classification");
+}
+
 int main(void) {
     printf("\n--- Running MBR/VBR Bootkit Auditor Tests ---\n");
     test_clean_grub2_mbr();
@@ -399,6 +460,7 @@ int main(void) {
     test_corrupt_signature_and_partitions();
     test_device_open_failure_is_error();
     test_device_deep_gap_and_short_read();
+    test_bootloader_classification();
     TEST_SUMMARY();
     return 0;
 }
