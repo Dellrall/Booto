@@ -141,6 +141,25 @@ static void test_bodyfile(void) {
     ASSERT_TRUE(strstr(text, "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881  /etc/a\\x7cb\\x0ac\n") != NULL,
                 "executable hashed with escaped name");
     ASSERT_TRUE(strstr(text, "plain") == NULL, "non-executable file left out");
+    /* A trailing-slash root and a one-character relative root still print /-rooted names. */
+    char slash_root[600], cwd[4096];
+    snprintf(slash_root, sizeof(slash_root), "%s/", g_root);
+    ASSERT_INT_EQ(hashlist_write(slash_root, out), BOOTO_OK, "trailing-slash root written");
+    fp = fopen(out, "r");
+    n = fp ? fread(text, 1, sizeof(text) - 1, fp) : 0;
+    if (fp) fclose(fp);
+    text[n] = '\0';
+    ASSERT_TRUE(strstr(text, "  /etc/a\\x7cb") != NULL && strstr(text, "//etc") == NULL, "no double slash");
+    bool moved = getcwd(cwd, sizeof(cwd)) != NULL && chdir(g_root) == 0;
+    ASSERT_TRUE(moved, "chdir into root");
+    ASSERT_INT_EQ(hashlist_write(".", out), BOOTO_OK, "relative root written");
+    if (moved && chdir(cwd) != 0) return;
+    fp = fopen(out, "r");
+    n = fp ? fread(text, 1, sizeof(text) - 1, fp) : 0;
+    if (fp) fclose(fp);
+    text[n] = '\0';
+    ASSERT_TRUE(strstr(text, "  /etc/a\\x7cb") != NULL && strstr(text, "./etc") == NULL, "relative root prints /etc");
+
     char plain[512];
     snprintf(plain, sizeof(plain), "%s/etc/plain", g_root);
     unlink(plain);
