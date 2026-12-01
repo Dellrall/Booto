@@ -15,6 +15,7 @@
 #include "logger.h"
 
 #include <dirent.h>
+#include <limits.h>
 #include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -522,25 +523,27 @@ static void scan_esp_dir_recursive(const char *base_path, size_t root_len, uefi_
             continue;
         }
 
-        char full_path[512];
-        snprintf(full_path, sizeof(full_path), "%s/%s", base_path, entry->d_name);
+        char full_path[PATH_MAX];
+        int w = snprintf(full_path, sizeof(full_path), "%s/%s", base_path, entry->d_name);
+        if (w < 0 || (size_t)w >= sizeof(full_path)) continue;
 
         struct stat st;
-        // lstat first: never descend a symlinked directory, which can point outside the target.
-        if (lstat(full_path, &st) == 0 && (!S_ISLNK(st.st_mode) || (stat(full_path, &st) == 0 && !S_ISDIR(st.st_mode)))) {
-            if (S_ISDIR(st.st_mode)) {
-                scan_esp_dir_recursive(full_path, root_len, result, depth + 1);
-            } else if (S_ISREG(st.st_mode)) {
-                // By content, not name: a renamed payload (grubx64.bak) or a systemd-boot kernel is still a PE.
-                char magic[2] = { 0 };
-                FILE *fp = fopen_regular(full_path);
-                if (fp) {
-                    size_t got = fread(magic, 1, sizeof(magic), fp);
-                    fclose(fp);
-                    if (got == 2 && magic[0] == 'M' && magic[1] == 'Z') {
-                        uefi_inspect_efi_file(full_path, result);
-                        check_esp_layout(full_path, full_path + root_len + 1, result);
-                    }
+        // FAT has no symlinks; one on an ext4 /boot/efi can point outside the target, so none is followed.
+        if (lstat(full_path, &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) {
+            LOG_WARN("ESP: symlink %s not followed", full_path);
+        } else if (S_ISDIR(st.st_mode)) {
+            scan_esp_dir_recursive(full_path, root_len, result, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            // By content, not name: a renamed payload (grubx64.bak) or a systemd-boot kernel is still a PE.
+            char magic[2] = { 0 };
+            FILE *fp = fopen_regular(full_path);
+            if (fp) {
+                size_t got = fread(magic, 1, sizeof(magic), fp);
+                fclose(fp);
+                if (got == 2 && magic[0] == 'M' && magic[1] == 'Z') {
+                    uefi_inspect_efi_file(full_path, result);
+                    check_esp_layout(full_path, full_path + root_len + 1, result);
                 }
             }
         }
@@ -556,8 +559,15 @@ booto_error_t uefi_inspect_esp_directory(const char *esp_dir, uefi_scan_result_t
     if (rules_err == BOOTO_OK) rules_err = yara_rules_status();
     if (rules_err != BOOTO_OK) return rules_err;
 
-    LOG_INFO("Scanning EFI System Partition (ESP) at: %s", esp_dir);
-    scan_esp_dir_recursive(esp_dir, strlen(esp_dir), result, 0);
+    // Without trailing slashes, so a file's path relative to the ESP never starts with '/' (UEFI_ESP_SYSTEM32).
+    char root[PATH_MAX];
+    size_t len = strlen(esp_dir);
+    if (len >= sizeof(root)) return BOOTO_ERR_INVALID_ARG;
+    while (len > 1 && esp_dir[len - 1] == '/') len--;
+    memcpy(root, esp_dir, len);
+    root[len] = '\0';
+    LOG_INFO("Scanning EFI System Partition (ESP) at: %s", root);
+    scan_esp_dir_recursive(root, len, result, 0);
 
     LOG_INFO("ESP scan complete: %d EFI files inspected, %d unreadable, %d bootkits/anomalies flagged",
              result->efi_files_scanned, result->files_unreadable, result->bootkits_detected);

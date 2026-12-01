@@ -436,6 +436,42 @@ static void test_esp_layout_and_sbat(void) {
     TEST_PASS("test_esp_layout_and_sbat");
 }
 
+static void test_esp_symlink_slash_and_long_path(void) {
+    TEST_START("test_esp_symlink_slash_and_long_path");
+    uint8_t b[0x400];
+    size_t len = build_pe(b, sizeof(b), true, false);
+    char dir[] = "/tmp/booto_esp_XXXXXX", out[] = "/tmp/booto_out_XXXXXX", cmd[2048], deep[1200];
+    ASSERT_TRUE(mkdtemp(dir) != NULL && mkdtemp(out) != NULL, "mkdtemp");
+    write_pe(dir, "system32/winload.efi", b, len);
+    write_pe(out, "outside.efi", b, len);
+    snprintf(cmd, sizeof(cmd), "ln -s '%s/outside.efi' '%s/linked.efi' && ln -s '%s' '%s/linkdir'", out, dir, out, dir);
+    ASSERT_INT_EQ(system(cmd), 0, "plant symlinks out of the ESP");
+    /* A path past the old 512-byte buffer: must be scanned in bounds (ASan job checks). */
+    int o = snprintf(deep, sizeof(deep), "%s", dir);
+    for (int i = 0; i < 5; i++) o += snprintf(deep + o, sizeof(deep) - (size_t)o, "/%0120d", i);
+    snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", deep);
+    ASSERT_INT_EQ(system(cmd), 0, "deep dir");
+    snprintf(cmd, sizeof(cmd), "%s/BOOTX64.EFI", deep);
+    FILE *fp = fopen(cmd, "wb");
+    ASSERT_TRUE(fp && fwrite(b, 1, len, fp) == len, "write deep PE");
+    fclose(fp);
+
+    char slash[64];
+    snprintf(slash, sizeof(slash), "%s//", dir);
+    uefi_scan_result_t res;
+    memset(&res, 0, sizeof(res));
+    uefi_inspect_esp_directory(slash, &res);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s'", dir, out);
+    if (system(cmd) != 0) perror("rm");
+
+    int linked = 0;
+    for (int i = 0; i < res.bootkits_detected; i++) linked += strstr(res.findings[i].file_path, "link") != NULL;
+    ASSERT_INT_EQ(linked, 0, "Nothing reported through a symlink out of the ESP");
+    ASSERT_INT_EQ(res.efi_files_scanned, 2, "system32 and the PE past 512 path bytes scanned");
+    ASSERT_INT_EQ(count_rule(&res, "UEFI_ESP_SYSTEM32"), 1, "ESP:/system32 flagged despite a trailing slash");
+    TEST_PASS("test_esp_symlink_slash_and_long_path");
+}
+
 static void test_first_stage_signer(void) {
     TEST_START("test_first_stage_signer");
     static uint8_t b[0x1000];
@@ -608,6 +644,7 @@ int main(void) {
     test_unverifiable_and_unreadable();
     test_esp_scan_by_magic();
     test_esp_layout_and_sbat();
+    test_esp_symlink_slash_and_long_path();
     test_shim_vendor_signer();
     test_first_stage_signer();
     TEST_SUMMARY();

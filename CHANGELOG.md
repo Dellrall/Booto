@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A boot-start driver in `System32\drivers` whose name does not end in `.sys` (for example `bootkit.dll`) now has its signature checked, instead of being skipped as already scanned.
 - A Run or RunOnce value whose name is 128 to 255 characters long is now checked for a script host or user-writable folder, instead of being missed.
 - A ransom note whose last bytes are `.onion` is now flagged, and an event log chunk claiming record ids 0 to 2^64-1 no longer counts as holding no events.
+- The ESP scan no longer follows a symlink to a file (on an ext4 `/boot/efi` it can point outside the target), scans files whose path is longer than 512 bytes instead of skipping them, and strips a trailing `/` from the ESP path.
 
 ## [1.12.2-beta] - 2026-11-22
 
