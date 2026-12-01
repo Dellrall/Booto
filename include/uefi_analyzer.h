@@ -42,6 +42,7 @@ typedef struct {
     bool is_revoked_dbx;
     char matched_threat[96];
     booto_severity_t matched_severity;
+    bool is_linux_kernel;     // EFI-stub kernel ("HdrS" at 0x202) or UKI (.linux section)
     uint32_t exec_ptr;        // largest executable section: file offset (0 = none)
     uint32_t exec_size;       // and raw size
     double exec_entropy;      // its entropy in bits/byte (set by uefi_parse_pe_file only)

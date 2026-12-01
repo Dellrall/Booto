@@ -198,8 +198,9 @@ static void test_pe_wrapping_offset_rejected(void) {
     TEST_PASS("test_pe_wrapping_offset_rejected");
 }
 
-/* An 8 KiB executable section: random bytes are flagged as packed, ordinary-looking bytes are not. */
-static bool packed_flagged(bool random_bytes) {
+/* An 8 KiB executable section: random bytes are flagged as packed, ordinary-looking bytes are not.
+ * kind 1 adds the bzImage "HdrS" magic at 0x202, 2 names the section .linux (a UKI). */
+static bool packed_flagged(bool random_bytes, int kind) {
     static uint8_t b[0x2200];
     build_pe(b, sizeof(b), true, false);
     size_t sect = 0x84 + 20 + 0xF0;
@@ -210,6 +211,8 @@ static bool packed_flagged(bool random_bytes) {
         x ^= x << 13; x ^= x >> 17; x ^= x << 5;
         b[i] = random_bytes ? (uint8_t)x : (uint8_t)(i % 16);
     }
+    if (kind == 1) memcpy(b + 0x202, "HdrS", 4);
+    if (kind == 2) memcpy(b + sect, ".linux", 6);
     const char *path = "/tmp/booto_packed_test.efi";
     FILE *fp = fopen(path, "wb");
     if (!fp) return false;
@@ -227,8 +230,10 @@ static bool packed_flagged(bool random_bytes) {
 
 static void test_packed_code_section(void) {
     TEST_START("test_packed_code_section");
-    ASSERT_TRUE(packed_flagged(true), "High-entropy executable section is flagged as packed");
-    ASSERT_TRUE(!packed_flagged(false), "Low-entropy executable section is not flagged");
+    ASSERT_TRUE(packed_flagged(true, 0), "High-entropy executable section is flagged as packed");
+    ASSERT_TRUE(!packed_flagged(false, 0), "Low-entropy executable section is not flagged");
+    ASSERT_TRUE(!packed_flagged(true, 1), "Linux EFI-stub kernel (HdrS at 0x202) is not flagged");
+    ASSERT_TRUE(!packed_flagged(true, 2), "Unified Kernel Image (.linux section) is not flagged");
     TEST_PASS("test_packed_code_section");
 }
 
@@ -472,6 +477,8 @@ static void test_esp_symlink_slash_and_long_path(void) {
     TEST_PASS("test_esp_symlink_slash_and_long_path");
 }
 
+static int rule_severity(const char *name, const uint8_t *b, size_t len, const char *rule);
+
 static void test_first_stage_signer(void) {
     TEST_START("test_first_stage_signer");
     static uint8_t b[0x1000];
@@ -488,6 +495,10 @@ static void test_first_stage_signer(void) {
     if (system(cmd) != 0) perror("rm");
     ASSERT_INT_EQ(count_rule(&res, "UEFI_FIRST_STAGE_NOT_MICROSOFT"), 2,
                   "Self-signed BOOTX64 and shim flagged; distro-signed grub is not");
+    ASSERT_INT_EQ(rule_severity("EFI/HP/Boot/bootx64.efi", b, len, "UEFI_FIRST_STAGE_NOT_MICROSOFT"), SEVERITY_MEDIUM,
+                  "OEM-signed HP boot tool is MEDIUM");
+    ASSERT_INT_EQ(rule_severity("EFI/debian/shimx64.efi", b, len, "UEFI_FIRST_STAGE_NOT_MICROSOFT"), SEVERITY_HIGH,
+                  "Non-Microsoft shim is HIGH");
     TEST_PASS("test_first_stage_signer");
 }
 
@@ -578,8 +589,23 @@ static void test_real_hardware_false_positives(void) {
     TEST_START("test_real_hardware_false_positives");
     static uint8_t b[0x1000];
     size_t len = build_pe(b, sizeof(b), true, false);
-    ASSERT_INT_EQ(rule_severity("EFI/BOOT/BOOTX64.EFI", b, len, "UEFI_MISSING_AUTHENTICODE"), SEVERITY_HIGH,
-                  "Unsigned x86-64 first-stage loader is HIGH");
+    ASSERT_INT_EQ(rule_severity("EFI/BOOT/BOOTX64.EFI", b, len, "UEFI_MISSING_AUTHENTICODE"), SEVERITY_MEDIUM,
+                  "Unsigned fallback loader (systemd-boot, rEFInd, Ventoy) is MEDIUM");
+    ASSERT_INT_EQ(rule_severity("EFI/Lenovo/Boot/BOOTX64.EFI", b, len, "UEFI_MISSING_AUTHENTICODE"), SEVERITY_MEDIUM,
+                  "Unsigned OEM boot tool is MEDIUM");
+    ASSERT_INT_EQ(rule_severity("EFI/Microsoft/Boot/bootmgfw.efi", b, len, "UEFI_MISSING_AUTHENTICODE"), SEVERITY_HIGH,
+                  "Unsigned Windows Boot Manager is HIGH");
+    ASSERT_INT_EQ(rule_severity("EFI/BOOT/bootmgfw.efi", b, len, "UEFI_MISSING_AUTHENTICODE"), SEVERITY_HIGH,
+                  "Unsigned bootmgfw in the fallback directory is HIGH");
+    ASSERT_INT_EQ(rule_severity("EFI/debian/shimx64.efi", b, len, "UEFI_MISSING_AUTHENTICODE"), SEVERITY_HIGH,
+                  "Unsigned x86-64 shim is HIGH");
+    len = build_pe(b, sizeof(b), true, true);      // garbage certificate table
+    ASSERT_INT_EQ(rule_severity("EFI/Dell/BIOS/BIOS_CUR.cap", b, len, "UEFI_AUTHENTICODE_INVALID"), SEVERITY_MEDIUM,
+                  "OEM .cap capsule with an unparsed signature is MEDIUM");
+    ASSERT_INT_EQ(rule_severity("EFI/Dell/BIOS/BIOS_CUR.RCV", b, len, "UEFI_AUTHENTICODE_INVALID"), SEVERITY_MEDIUM,
+                  "OEM .rcv capsule with an unparsed signature is MEDIUM");
+    ASSERT_INT_EQ(rule_severity("EFI/debian/grubx64.efi", b, len, "UEFI_AUTHENTICODE_INVALID"), SEVERITY_HIGH,
+                  ".efi with an invalid signature is HIGH");
     len = build_pe(b, sizeof(b), false, false);
     b[0x84] = 0x4c; b[0x85] = 0x01;                // IMAGE_FILE_MACHINE_I386
     ASSERT_INT_EQ(rule_severity("EFI/BOOT/BOOTIA32.EFI", b, len, "UEFI_MISSING_AUTHENTICODE"), SEVERITY_MEDIUM,

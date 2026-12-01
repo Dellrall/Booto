@@ -485,8 +485,17 @@ static void test_fuzz_uefi_parser(void) {
     ASSERT_INT_EQ(info.authenticode_state, AUTHENTICODE_VALID, "Dual-signed seed verifies by its nested signature");
     static const fuzz_region_t hot_dual[] = {{0x300, 0x10}, {0x308, FUZZ_MAX_LEN - 0x308}};
 
-    fuzz_seed_t seeds[] = {{g_seed_a, len64, hot, 2}, {g_seed_b, len32, hot, 2}, {dual, lend, hot_dual, 2}};
-    ASSERT_TRUE(fuzz_run(target_pe, seeds, 3, 0xD1B54A32D192ED03ULL), "PE fuzz run");
+    // A Linux EFI-stub kernel: the "HdrS" probe at 0x202 runs before the PE checks, on any length.
+    static uint8_t stub[FUZZ_MAX_LEN];
+    memcpy(stub, g_seed_a, len64);
+    memcpy(stub + 0x202, "HdrS", 4);
+    ASSERT_INT_EQ(uefi_parse_pe_buffer(stub, len64, &info), BOOTO_OK, "EFI-stub seed parses");
+    ASSERT_TRUE(info.is_linux_kernel, "EFI-stub seed is a Linux kernel");
+    static const fuzz_region_t hot_stub[] = {{0x1F0, 0x20}};
+
+    fuzz_seed_t seeds[] = {{g_seed_a, len64, hot, 2}, {g_seed_b, len32, hot, 2}, {dual, lend, hot_dual, 2},
+                           {stub, len64, hot_stub, 1}};
+    ASSERT_TRUE(fuzz_run(target_pe, seeds, 4, 0xD1B54A32D192ED03ULL), "PE fuzz run");
     TEST_PASS("test_fuzz_uefi_parser");
 }
 
