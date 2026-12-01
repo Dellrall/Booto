@@ -374,6 +374,14 @@ and the verdict INCOMPLETE.
 .B PRELOAD_ACTIVE_HOOK
 .I /etc/ld.so.preload
 loads a library into every program: the classic userland rootkit hook.
+CRITICAL, except MEDIUM for a known preload library
+.RI ( libarmmem-*.so ", " libsnoopy.so ", " libeatmydata.so ", " libjemalloc.so* ,
+.IR libtcmalloc*.so* ", " libfaketime*.so* )
+under
+.I /lib*
+or
+.I /usr/lib*
+that exists, is not in a temporary or hidden folder, and matches no YARA rule.
 .TP
 .B PRELOAD_ENV_HOOK
 .I /etc/environment
@@ -399,10 +407,27 @@ payload); a temporary or hidden path passed as an argument
 A cron job or boot script does the same. The schedule, user field and
 .I VAR=value
 assignments are skipped before the program is checked.
+.IP
+For both, and for
+.BR PERSIST_SSH_FORCED_COMMAND ,
+a program in a user tool folder under
+.I /root
+or
+.I /home/<user>
+.RI ( .acme.sh ", " .local/bin ", " .cargo/bin ", " .nvm ", " .pyenv ", " .conda ,
+.IR .nix-profile )
+with nothing hidden below it is MEDIUM; other hidden paths stay CRITICAL.
 .TP
 .B PERSIST_SHELL_PROFILE
 A shell profile starts by running a temporary-path program, fetched code, or
-.BR LD_PRELOAD .
+sets
+.B LD_PRELOAD
+to a non-empty value.
+.BR "unset LD_PRELOAD" ,
+.BR LD_PRELOAD=\(dq\(dq ,
+comments and
+.B "a || sh"
+(no pipe) are not reported.
 .TP
 .B PERSIST_SSH_FORCED_COMMAND
 An
@@ -427,7 +452,12 @@ CRITICAL.
 .TP
 .B PERSIST_UDEV_RUN
 A udev rule runs a shell or a temporary-path or hidden-path program as root on
-device events (the sedexp technique). A hidden path has a component that
+device events (the sedexp technique). An
+.I /etc/udev/rules.d
+.B sh -c
+rule that runs only system binaries or plain commands
+(\fIecho 0 > /sys/class/backlight/...\fR) is MEDIUM; a temporary or hidden
+path, another program, or fetched code is CRITICAL. A hidden path has a component that
 starts with a dot; the
 .B .
 and

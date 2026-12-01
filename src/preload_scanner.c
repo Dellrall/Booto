@@ -20,6 +20,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,102 +88,6 @@ static booto_error_t read_config_file(const char *rootfs, const char *rel, char 
     return BOOTO_OK;
 }
 
-static bool is_preload_separator(char c) {
-    return c == ':' || c == '\0' || c == '"' || c == '\'' || isspace((unsigned char)c);
-}
-
-// Hashes and reports every library in s[0..len): ld.so separates entries by whitespace or ':' and
-// treats '#' as a comment to end of line.
-static void report_preload_tokens(const char *rootfs, const char *cfg_path, const char *s, size_t len,
-                                  const char *threat_name, const char *rule_id, const char *description,
-                                  preload_scan_result_t *result) {
-    size_t i = 0;
-    while (i < len) {
-        if (s[i] == '#') {
-            while (i < len && s[i] != '\n') i++;
-            continue;
-        }
-        if (is_preload_separator(s[i])) {
-            i++;
-            continue;
-        }
-        size_t start = i;
-        while (i < len && s[i] != '#' && !is_preload_separator(s[i])) i++;
-
-        char lib[256];
-        size_t tok_len = i - start < sizeof(lib) - 1 ? i - start : sizeof(lib) - 1;
-        memcpy(lib, s + start, tok_len);
-        lib[tok_len] = '\0';
-
-        char target_full[PATH_MAX];
-        char sha256[65] = "0000000000000000000000000000000000000000000000000000000000000000";
-        if (disk_resolve_in_root(rootfs, lib, S_IFREG, target_full, sizeof(target_full)) == BOOTO_OK)
-            sha256_file_hex(target_full, sha256);
-
-        add_preload_threat(result, cfg_path, threat_name, lib, sha256, rule_id, description);
-    }
-}
-
-static booto_error_t scan_ld_so_preload(const char *rootfs, preload_scan_result_t *result) {
-    char preload_path[512];
-    snprintf(preload_path, sizeof(preload_path), "%.400s/etc/ld.so.preload", rootfs);
-
-    char *buf = NULL;
-    size_t len = 0;
-    booto_error_t err = read_config_file(rootfs, "/etc/ld.so.preload", &buf, &len);
-    if (err == BOOTO_ERR_NOT_FOUND) return BOOTO_OK;
-    if (err != BOOTO_OK) {
-        LOG_ERROR("Cannot read '%s' (err: %d); preload hooks not audited", preload_path, err);
-        return err;
-    }
-
-    result->files_scanned++;
-    report_preload_tokens(rootfs, preload_path, buf, len,
-                          "Active Userland LD_PRELOAD Rootkit", "PRELOAD_ACTIVE_HOOK",
-                          "Active dynamic linker shared object hook configured in /etc/ld.so.preload", result);
-    free(buf);
-    return BOOTO_OK;
-}
-
-// pam_env reads KEY=VALUE lines (optionally prefixed by "export") from /etc/environment.
-static booto_error_t scan_environment(const char *rootfs, preload_scan_result_t *result) {
-    char env_path[512];
-    snprintf(env_path, sizeof(env_path), "%.400s/etc/environment", rootfs);
-
-    char *buf = NULL;
-    size_t len = 0;
-    booto_error_t err = read_config_file(rootfs, "/etc/environment", &buf, &len);
-    if (err == BOOTO_ERR_NOT_FOUND) return BOOTO_OK;
-    if (err != BOOTO_OK) {
-        LOG_ERROR("Cannot read '%s' (err: %d); LD_PRELOAD environment not audited", env_path, err);
-        return err;
-    }
-
-    result->files_scanned++;
-    static const char key[] = "LD_PRELOAD=";
-    const size_t key_len = sizeof(key) - 1;
-    size_t pos = 0;
-    while (pos < len) {
-        const char *nl = memchr(buf + pos, '\n', len - pos);
-        size_t eol = nl ? (size_t)(nl - buf) : len;
-        size_t p = pos;
-        while (p < eol && isspace((unsigned char)buf[p])) p++;
-        if (eol - p > 7 && strncmp(buf + p, "export", 6) == 0 && isspace((unsigned char)buf[p + 6])) {
-            p += 7;
-            while (p < eol && isspace((unsigned char)buf[p])) p++;
-        }
-        if (eol - p >= key_len && strncmp(buf + p, key, key_len) == 0) {
-            report_preload_tokens(rootfs, env_path, buf + p + key_len, eol - p - key_len,
-                                  "Persistent LD_PRELOAD Environment Hook", "PRELOAD_ENV_HOOK",
-                                  "LD_PRELOAD shared object injected into every login session via /etc/environment",
-                                  result);
-        }
-        pos = eol + 1;
-    }
-    free(buf);
-    return BOOTO_OK;
-}
-
 // End of a path segment inside a config line or command.
 static bool is_path_end(char c) {
     return c == '\0' || strchr("/ \t\r\n\"';&|", c) != NULL;
@@ -219,6 +124,134 @@ static bool is_suspicious_path(const char *s) {
     return is_temp_path(s) || has_hidden_segment(s);
 }
 
+static bool is_preload_separator(char c) {
+    return c == ':' || c == '\0' || c == '"' || c == '\'' || isspace((unsigned char)c);
+}
+
+// Known preload libraries (Raspberry Pi libarmmem, snoopy, eatmydata, jemalloc, tcmalloc, faketime) in a library
+// folder, present and YARA-clean: MEDIUM. Anything else, missing or matching a rule: CRITICAL. ld.so expands
+// $PLATFORM (libarmmem-${PLATFORM}.so), so each platform name is tried and every one present must be clean.
+static booto_severity_t preload_severity(const char *rootfs, const char *lib) {
+    static const char *const names[] = { "libarmmem-*.so", "libsnoopy.so", "libeatmydata.so", "libjemalloc.so*",
+                                         "libtcmalloc*.so*", "libfaketime*.so*" };
+    static const char *const platforms[] = { "v6l", "v7l", "v8l", "aarch64", "x86_64", "i686" };
+    if ((strncmp(lib, "/lib", 4) != 0 && strncmp(lib, "/usr/lib", 8) != 0) || strstr(lib, "/..") ||
+        is_suspicious_path(lib))
+        return SEVERITY_CRITICAL;
+    const char *base = strrchr(lib, '/') + 1;
+    bool known = false;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) known |= fnmatch(names[i], base, 0) == 0;
+    if (!known || yara_rules_status() != BOOTO_OK) return SEVERITY_CRITICAL;
+    size_t var_len = 11;
+    const char *var = strstr(lib, "${PLATFORM}");
+    if (!var && (var = strstr(lib, "$PLATFORM"))) var_len = 9;
+    bool present = false;
+    for (size_t i = 0; i < (var ? sizeof(platforms) / sizeof(platforms[0]) : 1); i++) {
+        char rel[512], full[PATH_MAX];
+        if (var) snprintf(rel, sizeof(rel), "%.*s%s%s", (int)(var - lib), lib, platforms[i], var + var_len);
+        else snprintf(rel, sizeof(rel), "%s", lib);
+        if (disk_resolve_in_root(rootfs, rel, S_IFREG, full, sizeof(full)) != BOOTO_OK) continue;
+        yara_match_t m[YARA_MAX_MATCHES];
+        int n = 0;
+        if (yara_scan_file(full, m, YARA_MAX_MATCHES, &n) != BOOTO_OK || n > 0) return SEVERITY_CRITICAL;
+        present = true;
+    }
+    return present ? SEVERITY_MEDIUM : SEVERITY_CRITICAL;
+}
+
+// Hashes and reports every library in s[0..len): ld.so separates entries by whitespace or ':' and
+// treats '#' as a comment to end of line.
+static void report_preload_tokens(const char *rootfs, const char *cfg_path, const char *s, size_t len,
+                                  const char *threat_name, const char *rule_id, const char *description,
+                                  bool graded, preload_scan_result_t *result) {
+    size_t i = 0;
+    while (i < len) {
+        if (s[i] == '#') {
+            while (i < len && s[i] != '\n') i++;
+            continue;
+        }
+        if (is_preload_separator(s[i])) {
+            i++;
+            continue;
+        }
+        size_t start = i;
+        while (i < len && s[i] != '#' && !is_preload_separator(s[i])) i++;
+
+        char lib[256];
+        size_t tok_len = i - start < sizeof(lib) - 1 ? i - start : sizeof(lib) - 1;
+        memcpy(lib, s + start, tok_len);
+        lib[tok_len] = '\0';
+
+        char target_full[PATH_MAX];
+        char sha256[65] = "0000000000000000000000000000000000000000000000000000000000000000";
+        if (disk_resolve_in_root(rootfs, lib, S_IFREG, target_full, sizeof(target_full)) == BOOTO_OK)
+            sha256_file_hex(target_full, sha256);
+
+        add_graded_threat(result, cfg_path, threat_name, lib, sha256, rule_id, description,
+                          graded ? preload_severity(rootfs, lib) : SEVERITY_CRITICAL);
+    }
+}
+
+static booto_error_t scan_ld_so_preload(const char *rootfs, preload_scan_result_t *result) {
+    char preload_path[512];
+    snprintf(preload_path, sizeof(preload_path), "%.400s/etc/ld.so.preload", rootfs);
+
+    char *buf = NULL;
+    size_t len = 0;
+    booto_error_t err = read_config_file(rootfs, "/etc/ld.so.preload", &buf, &len);
+    if (err == BOOTO_ERR_NOT_FOUND) return BOOTO_OK;
+    if (err != BOOTO_OK) {
+        LOG_ERROR("Cannot read '%s' (err: %d); preload hooks not audited", preload_path, err);
+        return err;
+    }
+
+    result->files_scanned++;
+    report_preload_tokens(rootfs, preload_path, buf, len,
+                          "Active Userland LD_PRELOAD Rootkit", "PRELOAD_ACTIVE_HOOK",
+                          "Active dynamic linker shared object hook configured in /etc/ld.so.preload", true, result);
+    free(buf);
+    return BOOTO_OK;
+}
+
+// pam_env reads KEY=VALUE lines (optionally prefixed by "export") from /etc/environment.
+static booto_error_t scan_environment(const char *rootfs, preload_scan_result_t *result) {
+    char env_path[512];
+    snprintf(env_path, sizeof(env_path), "%.400s/etc/environment", rootfs);
+
+    char *buf = NULL;
+    size_t len = 0;
+    booto_error_t err = read_config_file(rootfs, "/etc/environment", &buf, &len);
+    if (err == BOOTO_ERR_NOT_FOUND) return BOOTO_OK;
+    if (err != BOOTO_OK) {
+        LOG_ERROR("Cannot read '%s' (err: %d); LD_PRELOAD environment not audited", env_path, err);
+        return err;
+    }
+
+    result->files_scanned++;
+    static const char key[] = "LD_PRELOAD=";
+    const size_t key_len = sizeof(key) - 1;
+    size_t pos = 0;
+    while (pos < len) {
+        const char *nl = memchr(buf + pos, '\n', len - pos);
+        size_t eol = nl ? (size_t)(nl - buf) : len;
+        size_t p = pos;
+        while (p < eol && isspace((unsigned char)buf[p])) p++;
+        if (eol - p > 7 && strncmp(buf + p, "export", 6) == 0 && isspace((unsigned char)buf[p + 6])) {
+            p += 7;
+            while (p < eol && isspace((unsigned char)buf[p])) p++;
+        }
+        if (eol - p >= key_len && strncmp(buf + p, key, key_len) == 0) {
+            report_preload_tokens(rootfs, env_path, buf + p + key_len, eol - p - key_len,
+                                  "Persistent LD_PRELOAD Environment Hook", "PRELOAD_ENV_HOOK",
+                                  "LD_PRELOAD shared object injected into every login session via /etc/environment",
+                                  false, result);
+        }
+        pos = eol + 1;
+    }
+    free(buf);
+    return BOOTO_OK;
+}
+
 // A program run from a temp dir or a hidden (dot) path; prefixes, so /usr/sbin/tmpwatch is not a temp path.
 static bool is_suspicious_program(const char *p) {
     return strncmp(p, "/tmp/", 5) == 0 || strncmp(p, "/var/tmp/", 9) == 0 || strncmp(p, "/dev/shm/", 9) == 0 ||
@@ -229,12 +262,16 @@ static bool is_suspicious_program(const char *p) {
 static bool runs_hidden_code(const char *s) {
     if (!strstr(s, "curl") && !strstr(s, "wget") && !strstr(s, "base64")) return false;
     for (const char *p = strchr(s, '|'); p; p = strchr(p + 1, '|')) {
+        if (p[1] == '|') {  // "a || b" runs b when a fails; nothing is piped into it
+            p++;
+            continue;
+        }
         const char *q = p + 1;
         while (*q == ' ') q++;
         if (strncmp(q, "/usr", 4) == 0) q += 4;
         if (strncmp(q, "/bin/", 5) == 0) q += 5;
         size_t n = strncmp(q, "bash", 4) == 0 ? 4 : strncmp(q, "dash", 4) == 0 ? 4 : strncmp(q, "sh", 2) == 0 ? 2 : 0;
-        if (n && !isalnum((unsigned char)q[n])) return true;
+        if (n && !isalnum((unsigned char)q[n]) && q[n] != '_' && q[n] != '-') return true;
     }
     return false;
 }
@@ -376,20 +413,43 @@ static bool is_system_bin(const char *w) {
             strncmp(w, "/sbin/", 6) == 0) && !strstr(w, "/..");
 }
 
-// Reports cmd when a program it runs lives in a temp/hidden path or it pipes fetched code into a shell.
-// Only programs are path-checked: units and cron jobs pass /tmp and dot-files as arguments all the time
-// (rm -f /usr/lib/sysimage/rpm/.rebuilddb, find /tmp -delete).
+// A program in a home's tool folder (~/.local/bin, ~/.acme.sh, ...): hidden by name, but where user-installed tools
+// live. Nothing below the folder may be hidden or climb out of it.
+static bool in_user_tool_dir(const char *w) {
+    static const char *const dirs[] = { "/.acme.sh/", "/.local/bin/", "/.cargo/bin/", "/.nvm/", "/.pyenv/", "/.conda/",
+                                        "/.nix-profile/" };
+    const char *rest = NULL;
+    if (strncmp(w, "/root/", 6) == 0) rest = w + 5;
+    else if (strncmp(w, "/home/", 6) == 0 && w[6] != '.' && w[6] != '/') rest = strchr(w + 6, '/');
+    if (!rest || strstr(w, "/..")) return false;
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        size_t n = strlen(dirs[i]);
+        if (strncmp(rest, dirs[i], n) == 0) return !has_hidden_segment(rest + n - 1);
+    }
+    return false;
+}
+
+// Reports cmd when a program it runs lives in a temp/hidden path or it pipes fetched code into a shell; MEDIUM when
+// every such program is in a home's tool folder. Only programs are path-checked: units and cron jobs pass /tmp and
+// dot-files as arguments all the time (rm -f /usr/lib/sysimage/rpm/.rebuilddb, find /tmp -delete).
 static void check_command(const char *rootfs, const char *file, const char *cmd, const char *threat_name,
                           const char *rule_id, const char *description, preload_scan_result_t *result) {
     cmd_iter_t it = { cmd, true, false };
-    char word[256], program[256] = "";
+    char word[256], program[256] = "", tool[256] = "";
     bool hit = false;
     while (!hit && next_command_word(&it, word, sizeof(word))) {
-        hit = is_suspicious_program(word);
+        bool suspicious = is_suspicious_program(word);
+        if (suspicious && in_user_tool_dir(word)) {
+            if (!tool[0]) snprintf(tool, sizeof(tool), "%s", word);
+            continue;
+        }
+        hit = suspicious;
         if (hit || (!program[0] && word[0] == '/')) snprintf(program, sizeof(program), "%s", word);
     }
     if (hit || runs_hidden_code(cmd))
         report_program(rootfs, file, program, threat_name, rule_id, description, SEVERITY_CRITICAL, result);
+    else if (tool[0])
+        report_program(rootfs, file, tool, threat_name, rule_id, description, SEVERITY_MEDIUM, result);
 }
 
 // ExecStart=/ExecStartPre=/... run as the unit's user (root by default) at boot or on activation.
@@ -430,6 +490,19 @@ static void cron_line(const char *rootfs, const char *file, const char *line, pr
                   "cron job or boot script runs a temp/hidden-path program or fetched code", result);
 }
 
+// LD_PRELOAD=<non-empty> before any comment; "unset LD_PRELOAD" and LD_PRELOAD="" clear it, they hook nothing.
+static bool sets_ld_preload(const char *line) {
+    for (const char *p = strstr(line, "LD_PRELOAD="); p; p = strstr(p + 1, "LD_PRELOAD=")) {
+        for (const char *c = line; c < p; c++)
+            if (*c == '#' && (c == line || isspace((unsigned char)c[-1]))) return false;
+        if (p > line && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) continue;
+        const char *v = p + 11;
+        if ((v[0] == '"' || v[0] == '\'') && v[1] == v[0]) v += 2;
+        if (*v && !isspace((unsigned char)*v) && !strchr(";&|)", *v)) return true;
+    }
+    return false;
+}
+
 // Profiles source dotfiles and set TMPDIR=/tmp all the time: only a line that starts by running a temp-path
 // program, fetched code, or LD_PRELOAD counts.
 static void profile_line(const char *rootfs, const char *file, const char *line, preload_scan_result_t *result) {
@@ -442,7 +515,7 @@ static void profile_line(const char *rootfs, const char *file, const char *line,
     /* Temp dirs only: profiles source dotfiles (~/.cargo/env) all the time. */
     bool temp = strncmp(program, "/tmp/", 5) == 0 || strncmp(program, "/var/tmp/", 9) == 0 ||
                 strncmp(program, "/dev/shm/", 9) == 0;
-    if (!temp && !runs_hidden_code(line) && !strstr(line, "LD_PRELOAD")) return;
+    if (!temp && !runs_hidden_code(line) && !sets_ld_preload(line)) return;
     first_abs_path(p, program, sizeof(program));
     report_program(rootfs, file, program, "Shell Login Hook", "PERSIST_SHELL_PROFILE",
                    "shell profile runs a temp-path program, fetched code or sets LD_PRELOAD on every login",
@@ -635,10 +708,17 @@ static void udev_line(const char *rootfs, const char *file, const char *line, pr
         const char *base = first_program(value, program, sizeof(program));
         bool shell = strcmp(base, "sh") == 0 || strcmp(base, "bash") == 0 || strcmp(base, "dash") == 0;
         // Shipped rules (/usr/lib) do use "sh -c"; an admin-dir rule doing so is how sedexp-style droppers persist.
-        if (is_suspicious_path(value) || (admin_dir && shell && strstr(value, " -c"))) {
+        bool bad = is_suspicious_path(value);
+        if (bad || (admin_dir && shell && strstr(value, " -c"))) {
+            // An admin sh -c that only runs system or PATH commands (backlight, TLP: echo 1 > /sys/...) is MEDIUM.
+            cmd_iter_t it = { value, true, false };
+            char word[256];
+            bool plain = !bad && !runs_hidden_code(value);
+            while (plain && next_command_word(&it, word, sizeof(word)))
+                plain = is_system_bin(word) || strcspn(word, "/$`") == strlen(word);
             report_program(rootfs, file, program, "udev Event Execution Hook", "PERSIST_UDEV_RUN",
-                           "udev rule runs a shell or a temp/hidden-path program as root on device events", SEVERITY_CRITICAL,
-                           result);
+                           "udev rule runs a shell or a temp/hidden-path program as root on device events",
+                           plain ? SEVERITY_MEDIUM : SEVERITY_CRITICAL, result);
         }
     }
 }
