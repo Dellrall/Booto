@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stock systemd udev rules that pass a parent device (`%p/..`, as in `71-seat.rules` and `60-steam-input.rules`) are no longer reported as `PERSIST_UDEV_RUN`: only a path component that starts with a dot and is not `.` or `..` counts as hidden, and `/tmp`, `/var/tmp` and `/dev/shm` must be whole path components.
 - Stock systemd units and cron jobs that pass a dot-file or `/tmp` path as an argument (Fedora `rpmdb-rebuild.service`, `ssh-host-keys-migration.service`, `rm -rf /tmp/old`) are no longer reported as `PERSIST_SYSTEMD_EXEC` / `PERSIST_CRON`: only the programs a line runs are path-checked, after systemd exec prefixes, cron schedules and `VAR=value` assignments.
 - `PERSIST_MODPROBE_INSTALL` no longer reports `install <mod> :` blacklists, and a hook that runs only system binaries (the stock `nvdimm-security.conf` runs `/usr/bin/ndctl`) is MEDIUM instead of CRITICAL; other programs, temporary or hidden paths and fetched code stay CRITICAL.
+- Common clean-Linux setups are graded MEDIUM instead of CRITICAL, still reported: a known preload library (`libarmmem`, `libsnoopy`, `libeatmydata`, `libjemalloc`, `libtcmalloc`, `libfaketime`) in `/etc/ld.so.preload` that exists under `/lib*` or `/usr/lib*` and matches no YARA rule; cron, systemd and SSH forced commands that run from `~/.acme.sh`, `~/.local/bin`, `~/.cargo/bin`, `~/.nvm`, `~/.pyenv`, `~/.conda` or `~/.nix-profile`; and admin udev `sh -c` rules that only run system or plain commands.
+- Shell profiles no longer report `unset LD_PRELOAD`, `LD_PRELOAD=""` or `LD_PRELOAD` in a comment, and `curl ... || bash` or `| sh_helper` is no longer read as fetched code piped into a shell.
 
 ## [1.12.3-beta] - 2026-12-02
 
