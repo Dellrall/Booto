@@ -101,6 +101,35 @@ static void test_detects_modified_files(void) {
     TEST_PASS("test_detects_modified_files");
 }
 
+/* Debian 12 usrmerge: md5sums say bin/sh while dpkg-divert recorded /usr/bin/sh, and the reverse. */
+static void test_dpkg_usrmerge_diversion(void) {
+    TEST_START("test_dpkg_usrmerge_diversion");
+    make_root();
+    char orig[33], list[512], cmd[300];
+    md5_hex("original\n", orig);
+    put("usr/bin/sh", "diverted to bash\n");
+    put("usr/sbin/ldconfig", "diverted ldconfig\n");
+    put("usr/bin/sudo", "trojaned sudo\n");
+    put("lib/libx.so", "trojaned lib\n");
+    snprintf(list, sizeof(list), "%s  bin/sh\n%s  usr/sbin/ldconfig\n%s  usr/bin/sudo\n%s  lib/libx.so\n", orig, orig,
+             orig, orig);
+    put("var/lib/dpkg/info/dash.md5sums", list);
+    put("var/lib/dpkg/diversions", "/usr/bin/sh\n/usr/bin/sh.distrib\ndash\n"
+                                   "/sbin/ldconfig\n/sbin/ldconfig.real\nlibc-bin\n"
+                                   "/usr/bin/sud\n/usr/bin/sud.x\n:\n"
+                                   "/usr/lib/libx.so.1\n/usr/lib/x\n:\n");
+    pkg_scan_result_t *res = calloc(1, sizeof(*res));
+    ASSERT_INT_EQ(pkg_integrity_scan_rootfs(g_root, res), BOOTO_OK, "Scan succeeds");
+    ASSERT_INT_EQ(res->threats_detected, 2, "Diverted sh and ldconfig skipped across usr/; sudo and libx not");
+    ASSERT_STR_EQ(res->findings[0].file_path, "/usr/bin/sudo", "A diversion of a prefix does not cover sudo");
+    ASSERT_STR_EQ(res->findings[1].file_path, "/lib/libx.so", "A diversion of a longer name does not cover libx.so");
+    ASSERT_INT_EQ(res->findings[0].severity, SEVERITY_CRITICAL, "Trojaned binary CRITICAL");
+    free(res);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_root);
+    ASSERT_INT_EQ(system(cmd), 0, "cleanup");
+    TEST_PASS("test_dpkg_usrmerge_diversion");
+}
+
 static void test_no_dpkg_database(void) {
     TEST_START("test_no_dpkg_database");
     make_root();
@@ -409,6 +438,7 @@ int main(void) {
     printf("\n--- Running Package Integrity Tests ---\n");
     test_md5_vectors();
     test_detects_modified_files();
+    test_dpkg_usrmerge_diversion();
     test_no_dpkg_database();
     test_pacman_mtree();
     test_rpm_sqlite();

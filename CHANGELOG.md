@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Common clean-Linux setups are graded MEDIUM instead of CRITICAL, still reported: a known preload library (`libarmmem`, `libsnoopy`, `libeatmydata`, `libjemalloc`, `libtcmalloc`, `libfaketime`) in `/etc/ld.so.preload` that exists under `/lib*` or `/usr/lib*` and matches no YARA rule; cron, systemd and SSH forced commands that run from `~/.acme.sh`, `~/.local/bin`, `~/.cargo/bin`, `~/.nvm`, `~/.pyenv`, `~/.conda` or `~/.nix-profile`; and admin udev `sh -c` rules that only run system or plain commands.
 - Shell profiles no longer report `unset LD_PRELOAD`, `LD_PRELOAD=""` or `LD_PRELOAD` in a comment, and `curl ... || bash` or `| sh_helper` is no longer read as fetched code piped into a shell.
 - Package integrity on Fedora/RHEL no longer flags the 32-bit copies of multilib files that rpm never installed, `%ghost` files, `%verify(not md5)` caches such as `gconv-modules.cache`, or `alternatives` symlinks such as `/usr/bin/ld -> /etc/alternatives/ld`; an alternatives link into `/tmp`, `/var/tmp`, `/dev/shm` or a hidden path is still CRITICAL. A changed rpm `%config` file is MEDIUM instead of CRITICAL; package findings now carry their own severity.
+- A dpkg diversion now matches across usrmerge paths: an md5sums entry `bin/sh` is skipped when `/usr/bin/sh` is diverted (and the reverse), instead of being flagged on Debian 12 and Ubuntu.
 
 ## [1.12.3-beta] - 2026-12-02
 
