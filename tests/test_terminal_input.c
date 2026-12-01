@@ -102,7 +102,31 @@ static void test_click_zones(void) {
     TEST_PASS("test_click_zones");
 }
 
+static uint32_t first_cp(const char *str, size_t *used) {
+    const unsigned char *s = (const unsigned char *)str;
+    uint32_t cp = term_next_codepoint(&s);
+    if (used) *used = (size_t)(s - (const unsigned char *)str);
+    return cp;
+}
+
+static void test_control_sanitizing(void) {
+    TEST_START("test_control_sanitizing");
+    ASSERT_INT_EQ((int)first_cp("\033[2J", NULL), '?', "ESC cannot start an escape sequence");
+    ASSERT_INT_EQ((int)first_cp("\r", NULL), '?', "CR is replaced");
+    ASSERT_INT_EQ((int)first_cp("\n", NULL), '?', "LF is replaced");
+    ASSERT_INT_EQ((int)first_cp("\x7f", NULL), '?', "DEL is replaced");
+    size_t used = 0;
+    ASSERT_INT_EQ((int)first_cp("\xc2\x9b" "2J", &used), '?', "UTF-8 U+009B (one-byte CSI) is replaced");
+    ASSERT_INT_EQ((int)used, 2, "The whole C1 sequence is consumed");
+    ASSERT_INT_EQ((int)first_cp("\xc2\x80", NULL), '?', "U+0080 is replaced");
+    ASSERT_INT_EQ((int)first_cp("\xc2\xa0", NULL), 0xA0, "U+00A0 is printable and kept");
+    ASSERT_INT_EQ((int)first_cp("A", NULL), 'A', "Plain ASCII is kept");
+    ASSERT_INT_EQ((int)first_cp("\xe2\x94\x80", NULL), 0x2500, "Box drawing is kept");
+    TEST_PASS("test_control_sanitizing");
+}
+
 int main(void) {
+    test_control_sanitizing();
     test_click_zones();
     test_sgr_mouse();
     test_sgr_attrs();
