@@ -94,7 +94,7 @@ static void put_name(FILE *fp, const char *s) {
 }
 
 static void body_walk(FILE *fp, const char *root, size_t rlen, dev_t dev, int depth, bool hashes) {
-    DIR *d = opendir(root);
+    DIR *d = opendir(*root ? root : "/");
     if (!d) return;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
@@ -131,10 +131,17 @@ static booto_error_t tree_write(const char *root, const char *path, bool hashes)
     if (lstat(root, &st) != 0 || !S_ISDIR(st.st_mode)) return BOOTO_ERR_IO;
     FILE *fp = fopen_output(path, false);
     if (!fp) return BOOTO_ERR_IO;
+    /* Trailing slashes dropped ("/" becomes ""), so every name is root + "/" + rel and prints as "/rel". */
+    char base[4096];
     size_t rlen = strlen(root);
-    while (rlen > 1 && root[rlen - 1] == '/') rlen--;
-    if (rlen == 1) rlen = 0;            /* root "/" keeps its leading slash */
-    body_walk(fp, root, rlen, st.st_dev, 0, hashes);
+    while (rlen > 0 && root[rlen - 1] == '/') rlen--;
+    if (rlen >= sizeof(base)) {
+        fclose(fp);
+        return BOOTO_ERR_INVALID_ARG;
+    }
+    memcpy(base, root, rlen);
+    base[rlen] = '\0';
+    body_walk(fp, base, rlen, st.st_dev, 0, hashes);
     bool ok = !ferror(fp);
     return (fclose(fp) == 0 && ok) ? BOOTO_OK : BOOTO_ERR_IO;
 }

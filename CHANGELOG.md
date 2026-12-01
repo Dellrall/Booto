@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--acquire` refuses a directory or FIFO as the source, instead of zero-filling an 8 EiB image or hanging, and writes the `.log` and `.sha256` sidecars of an image path over 500 characters next to it, instead of under a truncated name.
 - Running helper tools (LUKS unlock, decompressors) from several threads no longer leaks the passphrase pipe into another child, or lets a concurrently started child inherit an ignored `SIGPIPE`.
 - The initramfs audit no longer flags `curl ... || sh fallback` (a logical OR) as a download piped into a shell, and refuses a segment compressed twice (which the kernel cannot boot) instead of holding two 1 GiB decompression buffers at once.
+- The bodyfile and hash list print `/bin/...` for a root given with a trailing slash, as `/`, or as a one-character relative path such as `.`, instead of `//bin/...` or `./bin/...`.
 
 ## [1.12.2-beta] - 2026-11-22
 
