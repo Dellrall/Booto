@@ -231,7 +231,35 @@ static void test_finding_filter(void) {
     TEST_PASS("test_finding_filter");
 }
 
+static void test_storage_keys(void) {
+    static tui_app_state_t app;
+    wm_node_t node = {.pane_type = PANE_STORAGE_DEVICES};
+    input_event_t space = {.type = KEY_CHAR, .ch = ' '}, enter = {.type = KEY_ENTER};
+    ASSERT_TRUE(pane_handle_input(&node, &space, &app) && pane_handle_input(&node, &enter, &app), "No drives: keys handled");
+    ASSERT_TRUE(strstr(app.status_msg, "No drives") != NULL, "No drives: says so");
+
+    app.drive_count = 2;
+    snprintf(app.drives[0].name, sizeof(app.drives[0].name), "/dev/sda1");
+    snprintf(app.drives[0].fs_type, sizeof(app.drives[0].fs_type), "ext4");
+    app.drives[0].is_ro_mounted = true;
+    snprintf(app.drives[1].name, sizeof(app.drives[1].name), "/dev/sdb1");
+    snprintf(app.drives[1].fs_type, sizeof(app.drives[1].fs_type), "ext4");
+    app.drive_cursor = 1;
+    ASSERT_TRUE(pane_handle_input(&node, &enter, &app) && !app.drives[1].is_ro_mounted, "Second mount refused");
+    ASSERT_TRUE(strstr(app.status_msg, "/dev/sda1 is already open") != NULL, "Refusal names the open drive");
+
+    snprintf(app.drives[1].fs_type, sizeof(app.drives[1].fs_type), "BitLocker");
+    pane_handle_input(&node, &enter, &app);
+    ASSERT_TRUE(app.show_luks_modal && app.luks_bitlocker, "Enter on BitLocker opens the bitlk unlock");
+    app.show_luks_modal = false;
+    app.luks_unlocked = true;
+    pane_handle_input(&node, &enter, &app);
+    ASSERT_TRUE(!app.show_luks_modal && strstr(app.status_msg, "already unlocked"), "Second unlock refused");
+    TEST_PASS("test_storage_keys");
+}
+
 int main(void) {
+    test_storage_keys();
     test_drive_priority();
     test_finding_filter();
     test_wm_resize();
