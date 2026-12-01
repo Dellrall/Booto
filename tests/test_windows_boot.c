@@ -451,6 +451,11 @@ static void test_ransomware(void) {
     ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
     ASSERT_TRUE(has_rule(r, "WIN_RANSOM_NOTE", "HOW_TO_DECRYPT"), "Note naming an .onion site flagged");
     ASSERT_TRUE(!has_rule(r, "WIN_RANSOM_NOTE", "readme"), "Plain readme not flagged");
+    put("Users/alice/Desktop/RESTORE_FILES.txt", (const uint8_t *)"pay at abc.onion", 16);  // .onion is the last 6 bytes
+    put("Users/alice/Desktop/recover_notes.txt", (const uint8_t *)"see abc.onio", 12);
+    ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
+    ASSERT_TRUE(has_rule(r, "WIN_RANSOM_NOTE", "RESTORE_FILES"), "Note ending in .onion flagged");
+    ASSERT_TRUE(!has_rule(r, "WIN_RANSOM_NOTE", "recover_notes"), "Note without .onion not flagged");
     free(r);
     TEST_PASS("test_ransomware");
 }
@@ -480,6 +485,12 @@ static void test_evtx(void) {
     ASSERT_INT_EQ(winboot_evtx_scan(b, len, &n), 0, "Normal log has no clear event");
     ASSERT_TRUE(n == 40, "Records counted from the chunk header");
     ASSERT_INT_EQ(winboot_evtx_scan(b, 100, &n), -1, "Truncated file is not EVTX");
+    uint64_t lo = 0, hi = UINT64_MAX;
+    memcpy(b + 4096 + 24, &lo, 8);
+    memcpy(b + 4096 + 32, &hi, 8);
+    ASSERT_INT_EQ(winboot_evtx_scan(b, len, &n), 0, "Full-range chunk parses");
+    ASSERT_TRUE(n == UINT64_MAX, "Record count saturates instead of wrapping to zero");
+    len = build_evtx(b, 40, false);
 
     winboot_scan_result_t *r = calloc(1, sizeof(*r));
     mk("WINDOWS/system32/winevt");

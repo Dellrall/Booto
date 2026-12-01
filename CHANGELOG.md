@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `WIN_WINLOGON_SHELL` and `WIN_WINLOGON_USERINIT` accept `explorer.exe` and `userinit.exe` only by bare name or from the Windows or System32 folder, so `evil.exe \explorer.exe` or `C:\Users\Public\explorer.exe` is flagged instead of passing as the real program.
 - A boot-start driver in `System32\drivers` whose name does not end in `.sys` (for example `bootkit.dll`) now has its signature checked, instead of being skipped as already scanned.
 - A Run or RunOnce value whose name is 128 to 255 characters long is now checked for a script host or user-writable folder, instead of being missed.
+- A ransom note whose last bytes are `.onion` is now flagged, and an event log chunk claiming record ids 0 to 2^64-1 no longer counts as holding no events.
 
 ## [1.12.2-beta] - 2026-11-22
 
