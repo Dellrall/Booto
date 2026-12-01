@@ -95,8 +95,9 @@ bool winboot_is_windows_root(const char *root) {
 static void add(winboot_scan_result_t *res, const char *path, const pe_efi_info_t *pe, booto_severity_t sev,
                 const char *reason) {
     LOG_WARN("Windows boot: %s %s", path, reason);
-    if (res->threats_detected >= MAX_WINBOOT_THREATS) return;
-    winboot_finding_t *f = &res->findings[res->threats_detected++];
+    // Count past a full table so the verdict knows a finding, maybe a worse one, was dropped.
+    if (res->threats_detected++ >= MAX_WINBOOT_THREATS) return;
+    winboot_finding_t *f = &res->findings[res->threats_detected - 1];
     snprintf(f->file_path, sizeof(f->file_path), "%s", path);
     snprintf(f->sha256, sizeof(f->sha256), "%s", pe ? pe->sha256 : "");
     snprintf(f->reason, sizeof(f->reason), "%s", reason);
@@ -107,7 +108,7 @@ static void add_rule(winboot_scan_result_t *res, const char *path, booto_severit
                      const char *reason) {
     int before = res->threats_detected;
     add(res, path, NULL, sev, reason);
-    if (res->threats_detected > before) snprintf(res->findings[before].rule_id, sizeof(res->findings[before].rule_id), "%s", rule);
+    if (before < MAX_WINBOOT_THREATS) snprintf(res->findings[before].rule_id, sizeof(res->findings[before].rule_id), "%s", rule);
 }
 
 /* A command line that runs a script host, or a program from a folder any user (or a dropper) can write. */
@@ -266,7 +267,7 @@ booto_error_t winboot_check_bcd(const char *esp, winboot_scan_result_t *res) {
         if (reg_hive_value(&h, reg_hive_subkey(&h, els, "16000009"), "Element", &type, &d, &blen) && blen > 0 && d[0] == 0) {
             int before = res->threats_detected;
             add(res, path, NULL, SEVERITY_MEDIUM, "BCD: automatic recovery is off (bcdedit recoveryenabled No)");
-            if (res->threats_detected > before)
+            if (before < MAX_WINBOOT_THREATS)
                 snprintf(res->findings[before].rule_id, sizeof(res->findings[before].rule_id), "WIN_RANSOM_RECOVERY_OFF");
         }
         uint32_t otype = 0;

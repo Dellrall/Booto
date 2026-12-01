@@ -32,9 +32,10 @@ static void add_threat_finding(kernel_scan_result_t *result,
                                uint64_t offset,
                                booto_severity_t severity,
                                const char *description) {
-    if (!result || result->threats_detected >= MAX_KERNEL_THREATS) return;
+    // Count past a full table so the verdict knows a finding, maybe a worse one, was dropped.
+    if (!result || result->threats_detected++ >= MAX_KERNEL_THREATS) return;
 
-    kernel_threat_finding_t *f = &result->findings[result->threats_detected++];
+    kernel_threat_finding_t *f = &result->findings[result->threats_detected - 1];
     snprintf(f->threat_name, sizeof(f->threat_name), "%s", threat_name ? threat_name : "Kernel Anomaly");
     snprintf(f->file_path, sizeof(f->file_path), "%s", file_path ? file_path : "");
     snprintf(f->sha256, sizeof(f->sha256), "%s", sha256 ? sha256 : "");
