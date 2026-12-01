@@ -28,6 +28,7 @@
 #define DIVERSIONS_MAX_BYTES (1024u * 1024u)
 #define MTREE_PACKED_CAP (16u * 1024u * 1024u)
 #define MTREE_RAW_CAP (128u * 1024u * 1024u)
+#define PACMAN_DESC_CAP (1024u * 1024u)
 #define MD5SUMS_MAX_BYTES (64 * 1024 * 1024)
 
 /* RPM header tags and types (rpmtag.h) used to rebuild each file's path and digest. */
@@ -304,8 +305,29 @@ static bool mtree_keyword(const char *kw, const char *key, char *out, size_t out
     return false;
 }
 
-/* Lines are "./path key=value ..."; "/set key=value ..." sets defaults (type) for later lines. */
-static void check_mtree(int rootfd, char *text, const char *pkg, pkg_scan_result_t *res) {
+/* pacman's desc lists config files the admin may edit under "%BACKUP%" as "<path>\t<md5>", up to a blank line. */
+static bool is_backup(const char *desc, const char *rel) {
+    if (!desc) return false;
+    const char *p = desc;
+    if (strncmp(p, "%BACKUP%\n", 9) != 0) {
+        p = strstr(p, "\n%BACKUP%\n");
+        if (!p) return false;
+        p++;
+    }
+    size_t rlen = strlen(rel);
+    for (p += 9; *p && *p != '\n' && *p != '%';) {
+        const char *nl = strchr(p, '\n');
+        const char *q = *p == '/' ? p + 1 : p;
+        if (strncmp(q, rel, rlen) == 0 && q[rlen] == '\t') return true;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return false;
+}
+
+/* Lines are "./path key=value ..."; "/set key=value ..." sets defaults (type) for later lines.
+ * A changed %BACKUP% file (desc) is MEDIUM; any other changed file is CRITICAL. */
+static void check_mtree(int rootfd, char *text, const char *desc, const char *pkg, pkg_scan_result_t *res) {
     char set_type[16] = "file";
     for (char *line = text, *next; line; line = next) {
         next = strchr(line, '\n');
@@ -326,7 +348,7 @@ static void check_mtree(int rootfd, char *text, const char *pkg, pkg_scan_result
         char *rel = line + 2;
         mtree_unescape(rel);
         if (!is_system_path(rel)) continue;
-        check_file(rootfd, rel, digest, pkg, res, SEVERITY_CRITICAL, false);
+        check_file(rootfd, rel, digest, pkg, res, is_backup(desc, rel) ? SEVERITY_MEDIUM : SEVERITY_CRITICAL, false);
     }
 }
 
@@ -389,7 +411,12 @@ static bool scan_pacman(int rootfd, pkg_scan_result_t *result) {
         }
         text[raw_len] = '\0';
         result->packages_checked++;
-        check_mtree(rootfd, text, de->d_name, result);
+        snprintf(rel, sizeof(rel), "%.255s/desc", de->d_name);
+        size_t desc_len = 0;
+        char *desc = (char *)read_in_root(dirfd(dir), rel, PACMAN_DESC_CAP, &desc_len); /* none: no backup files */
+        if (desc) desc[desc_len] = '\0';
+        check_mtree(rootfd, text, desc, de->d_name, result);
+        free(desc);
         free(text);
     }
     closedir(dir);
