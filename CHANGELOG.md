@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A dpkg diversion now matches across usrmerge paths: an md5sums entry `bin/sh` is skipped when `/usr/bin/sh` is diverted (and the reverse), instead of being flagged on Debian 12 and Ubuntu.
 - On Arch, a changed file that pacman lists under `%BACKUP%` (such as `/boot/syslinux/syslinux.cfg`) is MEDIUM instead of CRITICAL; other changed package files stay CRITICAL.
 - The sample Image File Execution Options key a clean Windows install ships (`Your Image File Name Here without a path`, `Debugger = ntsd -d`) is no longer reported as `WIN_IFEO_DEBUGGER`; another debugger under that key, or a debugger on a real program, still is.
+- WinRE and Windows Setup BCD entries that load `\Windows\system32\boot\winload.efi` (or `.exe`) are no longer reported as a changed Windows loader; any other loader path is still CRITICAL.
 
 ## [1.12.3-beta] - 2026-12-02
 

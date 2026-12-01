@@ -285,6 +285,29 @@ static void test_bcd(void) {
     }
     ASSERT_TRUE(has_finding(r, "BCD", "testsigning"), "testsigning flagged");
     ASSERT_TRUE(has_finding(r, "BCD", "evil.efi"), "Changed loader path flagged");
+    static const struct { const char *app; bool bad; } loaders[] = {
+        { "\\Windows\\system32\\winload.exe", false },
+        { "\\WINDOWS\\System32\\Boot\\winload.exe", false },
+        { "\\Windows\\system32\\boot\\winload.efi", false },
+        { "\\Windows\\Temp\\winload.efi", true },
+        { "\\Windows\\system32\\boot\\winload.efi.bak", true },
+        { "\\Windows\\system32\\boot\\evil\\winload.efi", true },
+    };
+    for (size_t i = 0; i < sizeof(loaders) / sizeof(loaders[0]); i++) {
+        hv_t h;
+        hv_init(&h, g_hive, sizeof(g_hive));
+        uint32_t ap = hv_string(&h, "Element", loaders[i].app);
+        uint32_t el = hv_key(&h, "12000002", NULL, 0, &ap, 1);
+        uint32_t ty = hv_dword(&h, "Type", 0x10200003u);
+        uint32_t parts[] = { hv_key(&h, "Description", NULL, 0, &ty, 1), hv_key(&h, "Elements", &el, 1, NULL, 0) };
+        uint32_t obj = hv_key(&h, "{a}", parts, 2, NULL, 0);
+        uint32_t objs = hv_key(&h, "Objects", &obj, 1, NULL, 0);
+        put("esp/EFI/Microsoft/Boot/BCD", g_hive, hv_root(&h, hv_key(&h, "NewStoreRoot", &objs, 1, NULL, 0)));
+        memset(r, 0, sizeof(*r));
+        ASSERT_INT_EQ(winboot_check_bcd(esp, r), BOOTO_OK, "BCD read");
+        ASSERT_INT_EQ(r->threats_detected, loaders[i].bad ? 1 : 0, loaders[i].app);
+        if (loaders[i].bad) ASSERT_INT_EQ(r->findings[0].severity, SEVERITY_CRITICAL, "Rogue loader is CRITICAL");
+    }
     put("esp/EFI/Microsoft/Boot/BCD", (const uint8_t *)"junk", 4);
     memset(r, 0, sizeof(*r));
     ASSERT_INT_EQ(winboot_check_bcd(esp, r), BOOTO_OK, "Junk BCD read");

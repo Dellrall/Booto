@@ -291,8 +291,13 @@ booto_error_t winboot_check_bcd(const char *esp, winboot_scan_result_t *res) {
         if (!reg_hive_dword(&h, reg_hive_subkey(&h, obj, "Description"), "Type", &otype) || otype != BCD_OS_LOADER ||
             !reg_hive_string(&h, reg_hive_subkey(&h, els, BCD_APP_PATH), "Element", app, sizeof(app)))
             continue;
-        if (strcasecmp(app, "\\Windows\\system32\\winload.efi") != 0 &&
-            strcasecmp(app, "\\Windows\\system32\\winload.exe") != 0) {
+        // WinRE and Windows Setup entries load winload from system32\boot.
+        static const char *const loaders[] = { "\\Windows\\system32\\winload.efi", "\\Windows\\system32\\winload.exe",
+                                               "\\Windows\\system32\\boot\\winload.efi",
+                                               "\\Windows\\system32\\boot\\winload.exe" };
+        size_t l = 0;
+        while (l < 4 && strcasecmp(app, loaders[l]) != 0) l++;
+        if (l == 4) {
             snprintf(why, sizeof(why), "BCD: Windows loads %.60s, not winload", app);
             add(res, path, NULL, SEVERITY_CRITICAL, why);
         }

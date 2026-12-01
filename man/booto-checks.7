@@ -762,7 +762,11 @@ Drivers load without a trusted signature.
 .TP
 .BR "BCD: Windows loads <path>, not winload" " (CRITICAL)"
 A Windows loader entry starts something other than
-.IR \eWindows\esystem32\ewinload.efi .
+.I \eWindows\esystem32\ewinload.efi
+or, for WinRE and Windows Setup,
+.IR \eWindows\esystem32\eboot\ewinload.efi
+.RB ( .exe
+on BIOS).
 .TP
 .BR "BCD store is not a valid registry hive" " (HIGH)"
 .SS Measured boot (report only)
