@@ -96,7 +96,7 @@ test: version $(TARGET) $(TEST_BINS)
 	@scripts/check_man.sh
 	@echo "All tests passed successfully!"
 
-$(BUILDDIR)/zoo_mkpe: $(TESTDIR)/zoo/mkpe.c $(TESTDIR)/pe_fixture.h $(OBJECTS) | $(BUILDDIR)
+$(BUILDDIR)/zoo_mkpe: $(TESTDIR)/zoo/mkpe.c $(TESTDIR)/pe_fixture.h $(TESTDIR)/hive_fixture.h $(OBJECTS) | $(BUILDDIR)
 	$(CC) $(CFLAGS) $(INCLUDES) $< $(OBJECTS) $(LDFLAGS) $(LDLIBS) -o $@
 
 # Detection proof: builds the planted and clean cases, scans each, fails on a miss or a false alarm.

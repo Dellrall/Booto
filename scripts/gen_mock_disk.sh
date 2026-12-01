@@ -76,7 +76,7 @@ module() {
 
 pe() { "${MKPE}" "$@" >/dev/null 2>&1; }
 
-# pkg_db <root> dpkg|pacman|rpm: a package database that lists usr/bin/ls with its true digest.
+# pkg_db <root> dpkg|pacman|rpm: a package database that lists usr/bin/ls with its true digest (rpm: stock Fedora).
 pkg_db() {
     mkdir -p "$1/usr/bin"
     echo "ls binary" > "$1/usr/bin/ls"
@@ -95,15 +95,38 @@ elif kind == 'pacman':
     put('var/lib/pacman/local/coreutils-9.4-1/mtree',
         gzip.compress(('#mtree\n/set type=file uid=0 gid=0 mode=644\n./usr/bin/ls sha256digest=%s\n' % sha).encode()))
 else:
+    # Stock Fedora rpmdb: ls as shipped, the i686 gdbus rpm left out (WRONGCOLOR), a regenerated %verify(not md5)
+    # cache, a %ghost grubenv and ld through alternatives. Only ls must match its digest.
+    other = hashlib.sha256(b'as packaged').hexdigest()
+    put('usr/bin/gdbus', b'x86_64 build')
+    put('usr/lib64/gconv/gconv-modules.cache', b'regenerated cache')
+    put('boot/grub2/grubenv', b'saved_entry=1')
+    os.makedirs(root + '/etc/alternatives', exist_ok=True)
+    os.symlink('/etc/alternatives/ld', root + '/usr/bin/ld')
+    os.symlink('/usr/bin/ld.bfd', root + '/etc/alternatives/ld')
+    put('usr/bin/ld.bfd', b'ld binary')
+    # (dir index, base name, digest, FILESTATES, FILEFLAGS, FILEVERIFYFLAGS)
+    files = [(0, 'ls', sha, 0, 0, 0xffffffff),
+             (0, 'gdbus', other, 4, 0, 0xffffffff),                    # WRONGCOLOR
+             (1, 'gconv-modules.cache', other, 0, 0, 0xfffffffe),      # %verify(not md5)
+             (2, 'grubenv', other, 0, 0x41, 0xfffffffe),               # %config %ghost
+             (0, 'ld', other, 0, 0, 0xfffffffe)]
+    ints = lambda col: b''.join(struct.pack('>I', f[col]) for f in files)
+    strs = lambda col: b''.join(f[col].encode() + b'\0' for f in files)
+    n = len(files)
     # rpm header blob: il, dl, il index entries of (tag, type, offset, count), then the data store
     tags = [(1000, 6, 1, b'coreutils\0'),              # NAME
-            (1035, 8, 1, sha.encode() + b'\0'),        # FILEDIGESTS
-            (1116, 4, 1, struct.pack('>I', 0)),        # DIRINDEXES
-            (1117, 8, 1, b'ls\0'),                     # BASENAMES
-            (1118, 8, 1, b'/usr/bin/\0'),              # DIRNAMES
+            (1029, 1, n, bytes(f[3] for f in files)),  # FILESTATES
+            (1035, 8, n, strs(2)),                     # FILEDIGESTS
+            (1037, 4, n, ints(4)),                     # FILEFLAGS
+            (1045, 4, n, ints(5)),                     # FILEVERIFYFLAGS
+            (1116, 4, n, ints(0)),                     # DIRINDEXES
+            (1117, 8, n, strs(1)),                     # BASENAMES
+            (1118, 8, 3, b'/usr/bin/\0/usr/lib64/gconv/\0/boot/grub2/\0'),  # DIRNAMES
             (5011, 4, 1, struct.pack('>I', 8))]        # FILEDIGESTALGO = SHA-256
     index, store = b'', b''
     for tag, typ, count, payload in tags:
+        if typ == 4: store += bytes(-len(store) % 4)   # int32 data is 4-byte aligned
         index += struct.pack('>IIII', tag, typ, len(store), count)
         store += payload
     put('usr/lib/sysimage/rpm/rpmdb.sqlite', b'')
@@ -113,6 +136,22 @@ else:
     db.execute('INSERT INTO Packages (blob) VALUES (?)', (struct.pack('>II', len(tags), len(store)) + index + store,))
     db.commit()
 PY
+}
+
+# plant_fedora <root>: stock Fedora files older booto releases flagged: a udev rule on %p/.., a unit that deletes
+# a dot-file, and a dracut initramfs whose bash binary holds the string /dev/tcp/.
+plant_fedora() {
+    mkdir -p "$1/usr/lib/udev/rules.d" "$1/usr/lib/systemd/system"
+    echo 'SUBSYSTEM=="input", RUN+="/usr/bin/udevadm trigger --parent-match=%p/.."' > "$1/usr/lib/udev/rules.d/71-seat.rules"
+    printf '[Service]\nExecStart=/usr/bin/rpmdb --rebuilddb\nExecStartPost=rm -f /usr/lib/sysimage/rpm/.rebuilddb\n' \
+        > "$1/usr/lib/systemd/system/rpmdb-rebuild.service"
+    local stage
+    stage="$(mktemp -d)"
+    mkdir -p "${stage}/usr/bin"
+    printf '#!/bin/sh\nexec /usr/lib/systemd/systemd\n' > "${stage}/init"
+    printf '\177ELF\002\001\001\000redirections: /dev/tcp/host/port' > "${stage}/usr/bin/bash"
+    (cd "${stage}" && find . | cpio -o -H newc --quiet) > "$1/boot/initramfs-${KVER}.img"
+    rm -rf "${stage}"
 }
 
 # new_case <name> <expected engine|clean> [dpkg|pacman|rpm]: a clean Linux install every planted case starts from.
@@ -141,6 +180,44 @@ build_zoo() {
     new_case clean-debian clean dpkg
     new_case clean-arch   clean pacman
     new_case clean-fedora clean rpm
+    plant_fedora "${ROOT}"
+
+    # Benign cases: "benign <exit code>" plus the exact "<severity> <rule>" list in the case's rules file.
+    new_case benign-fedora-akmod "benign 3" rpm
+    plant_fedora "${ROOT}"
+    module "${ROOT}" akmod unsigned
+    mkdir -p "${ROOT}/lib/modules/${KVER}/extra"
+    mv "${ROOT}/lib/modules/${KVER}/kernel/drivers/char/akmod.ko" "${ROOT}/lib/modules/${KVER}/extra/"
+    mkdir -p "${ROOT}/etc/modprobe.d"
+    echo 'install libnvdimm /usr/bin/ndctl load-keys ; /sbin/modprobe --ignore-install libnvdimm $CMDLINE_OPTS' \
+        > "${ROOT}/etc/modprobe.d/nvdimm-security.conf"
+    printf '%s\n' "MEDIUM LKM_UNSIGNED" "MEDIUM PERSIST_MODPROBE_INSTALL" > "${CASE}/rules"
+
+    new_case benign-systemd-boot "benign 3"
+    mkdir -p "${ROOT}/boot/efi/EFI/Dell" "${ROOT}/boot/efi/EFI/Linux"
+    pe unsigned "${ROOT}/boot/efi/EFI/BOOT/BOOTX64.EFI"
+    pe garbage "${ROOT}/boot/efi/EFI/Dell/BIOS_CUR.rcv"
+    pe garbage "${ROOT}/boot/efi/EFI/Dell/firmware.cap"
+    pe stub "${ROOT}/boot/efi/EFI/Linux/linux-${KVER}.efi"
+    printf '%s\n' "LOW UEFI_NO_NX_COMPAT" "MEDIUM UEFI_AUTHENTICODE_INVALID" "MEDIUM UEFI_AUTHENTICODE_INVALID" \
+        "MEDIUM UEFI_MISSING_AUTHENTICODE" "MEDIUM UEFI_MISSING_AUTHENTICODE" > "${CASE}/rules"
+
+    # Core files over 64 MiB are unread, so the verdict is INCOMPLETE: no fixture carries Microsoft's signature.
+    new_case benign-windows11 "benign 2" none
+    mkdir -p "${ROOT}/Windows/System32/config" "${ROOT}/Windows/System32/winevt/Logs" "${ROOT}/boot/efi/EFI/Microsoft/Boot"
+    truncate -s 65M "${ROOT}/Windows/System32/ntoskrnl.exe"
+    truncate -s 65M "${ROOT}/Windows/System32/winload.efi"
+    # The ESP's only PE, so the ESP is found and its BCD read; MZ marks it a PE, its size leaves it unread.
+    printf MZ > "${ROOT}/boot/efi/EFI/Microsoft/Boot/bootmgfw.efi"
+    truncate -s 65M "${ROOT}/boot/efi/EFI/Microsoft/Boot/bootmgfw.efi"
+    pe software "${ROOT}/Windows/System32/config/SOFTWARE"
+    pe bcd "${ROOT}/boot/efi/EFI/Microsoft/Boot/BCD"
+    pe evtx "${ROOT}/Windows/System32/winevt/Logs/Security.evtx"
+    mkdir -p "${ROOT}/Users/alice/Documents"
+    for i in $(seq 10); do
+        for ext in jpg.xmp mp4.srt pdf.p7s; do echo "sidecar ${i}" > "${ROOT}/Users/alice/Documents/file${i}.${ext}"; done
+    done
+    : > "${CASE}/rules"
 
     new_case mbr-rovnix "MBR/VBR"
     plant_mbr "${CASE}/disk.img" rovnix
