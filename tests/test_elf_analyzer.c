@@ -147,6 +147,23 @@ static int count_rule(const kernel_scan_result_t *r, const char *rule) {
     return n;
 }
 
+/* Append a 300-byte DER blob, module_signature (id_type 2, sig_len 300) and marker, as scripts/sign-file does. */
+static bool append_sig(const char *dir, const char *rel) {
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "{ printf '\\060\\202\\001\\050'; head -c 296 /dev/zero; "
+             "printf '\\000\\000\\002\\000\\000\\000\\000\\000\\000\\000\\001\\054"
+             "~Module signature appended~\\n'; } >> %s/%s", dir, rel);
+    return system(cmd) == 0;
+}
+
+/* Severity of the LKM_UNSIGNED finding whose path contains @p frag, or -1 if none. */
+static int unsigned_severity(const kernel_scan_result_t *r, const char *frag) {
+    for (int i = 0; i < r->threats_detected; i++)
+        if (strcmp(r->findings[i].detection_rule, "LKM_UNSIGNED") == 0 && strstr(r->findings[i].file_path, frag))
+            return (int)r->findings[i].severity;
+    return -1;
+}
+
 /* Unsigned modules count only when the kernel signs its modules: a self-built kernel signs none. */
 static void test_unsigned_lkm_flagged(void) {
     TEST_START("test_unsigned_lkm_flagged");
@@ -154,8 +171,8 @@ static void test_unsigned_lkm_flagged(void) {
     ASSERT_TRUE(mkdtemp(dir) != NULL, "mkdtemp");
     char cmd[512];
     snprintf(cmd, sizeof(cmd),
-             "cd %s && printf 'license=GPL\\0' > mi && objcopy --add-section .modinfo=mi /bin/true a.ko && "
-             "cp a.ko b.ko && rm mi", dir);
+             "cd %s && mkdir 6.1 && printf 'license=GPL\\0' > mi && objcopy --add-section .modinfo=mi /bin/true 6.1/a.ko && "
+             "cp 6.1/a.ko 6.1/b.ko && rm mi", dir);
     if (system(cmd) != 0) {
         printf("    [SKIP] objcopy or /bin/true unavailable\n");
         return;
@@ -168,42 +185,72 @@ static void test_unsigned_lkm_flagged(void) {
     ASSERT_INT_EQ(count_rule(&res, "LKM_UNSIGNED"), 0, "No module signed: kernel does not sign, nothing flagged");
 
     // Marker alone, as a rootkit would fake it: still unsigned, so the kernel still looks like it signs nothing.
-    snprintf(cmd, sizeof(cmd), "printf 'SIG~Module signature appended~\\n' >> %s/b.ko", dir);
+    snprintf(cmd, sizeof(cmd), "printf 'SIG~Module signature appended~\\n' >> %s/6.1/b.ko", dir);
     ASSERT_TRUE(system(cmd) == 0, "append bare marker");
     memset(&res, 0, sizeof(res));
     kernel_inspect_directory(NULL, dir, &res);
     ASSERT_INT_EQ(count_rule(&res, "LKM_UNSIGNED"), 0, "A bare marker does not count as a signature");
 
-    // 300-byte DER blob, module_signature (id_type 2, sig_len 300), marker: what scripts/sign-file appends.
-    snprintf(cmd, sizeof(cmd), "{ printf '\\060\\202\\001\\050'; head -c 296 /dev/zero; "
-             "printf '\\000\\000\\002\\000\\000\\000\\000\\000\\000\\000\\001\\054"
-             "~Module signature appended~\\n'; } >> %s/a.ko", dir);
-    ASSERT_TRUE(system(cmd) == 0, "append signature");
+    ASSERT_TRUE(append_sig(dir, "6.1/a.ko"), "append signature");
     memset(&res, 0, sizeof(res));
     kernel_inspect_directory(NULL, dir, &res);
     ASSERT_INT_EQ(count_rule(&res, "LKM_UNSIGNED"), 1, "Kernel signs modules: the unsigned one is flagged");
-    for (int i = 0; i < res.threats_detected; i++) {
-        if (strcmp(res.findings[i].detection_rule, "LKM_UNSIGNED") == 0) {
-            ASSERT_TRUE(strstr(res.findings[i].file_path, "/b.ko") != NULL, "Flagged module is b.ko");
-            ASSERT_INT_EQ(res.findings[i].severity, SEVERITY_HIGH, "Unsigned module outside DKMS is HIGH");
-        }
-    }
+    ASSERT_INT_EQ(unsigned_severity(&res, "/6.1/b.ko"), SEVERITY_HIGH, "Unsigned module outside DKMS is HIGH");
 
     // DKMS builds land in updates/dkms/ unsigned unless MOK-signed: still flagged, but MEDIUM.
-    snprintf(cmd, sizeof(cmd), "mkdir -p %s/updates/dkms && mv %s/b.ko %s/updates/dkms/", dir, dir, dir);
+    snprintf(cmd, sizeof(cmd), "mkdir -p %s/6.1/updates/dkms && mv %s/6.1/b.ko %s/6.1/updates/dkms/", dir, dir, dir);
     ASSERT_TRUE(system(cmd) == 0, "move to dkms");
     memset(&res, 0, sizeof(res));
     kernel_inspect_directory(NULL, dir, &res);
     ASSERT_INT_EQ(count_rule(&res, "LKM_UNSIGNED"), 1, "DKMS module still flagged");
-    for (int i = 0; i < res.threats_detected; i++) {
-        if (strcmp(res.findings[i].detection_rule, "LKM_UNSIGNED") == 0) {
-            ASSERT_INT_EQ(res.findings[i].severity, SEVERITY_MEDIUM, "Unsigned DKMS module is MEDIUM");
-        }
-    }
+    ASSERT_INT_EQ(unsigned_severity(&res, "/updates/dkms/b.ko"), SEVERITY_MEDIUM, "Unsigned DKMS module is MEDIUM");
 
     snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
     ASSERT_TRUE(system(cmd) == 0, "cleanup");
     TEST_PASS("test_unsigned_lkm_flagged");
+}
+
+/* Each /lib/modules/<kver>/ is judged alone; out-of-tree dirs right under <kver>/ are MEDIUM, in-tree stays HIGH. */
+static void test_unsigned_lkm_per_kver(void) {
+    TEST_START("test_unsigned_lkm_per_kver");
+    char dir[] = "/tmp/booto_lkm_kver_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL, "mkdtemp");
+    char cmd[1024];
+    // 6.1-distro: signed in-tree module plus unsigned ones; 6.9-custom: a self-built kernel, nothing signed.
+    snprintf(cmd, sizeof(cmd),
+             "cd %s && printf 'license=GPL\\0' > mi && objcopy --add-section .modinfo=mi /bin/true m.ko && rm mi && "
+             "d=6.1-distro && mkdir -p $d/kernel/fs $d/kernel/drivers/misc $d/extra/vbox $d/extramodules $d/weak-updates/zfs "
+             "$d/misc $d/updates/dkms 6.9-custom/kernel/fs && "
+             "for p in kernel/fs/ok kernel/drivers/misc/rk extra/vbox/vboxdrv extramodules/nv weak-updates/zfs/zfs misc/vmmon "
+             "updates/dkms/wl; do cp m.ko $d/$p.ko; done && cp m.ko 6.9-custom/kernel/fs/a.ko && "
+             "cp m.ko 6.9-custom/kernel/fs/b.ko && rm m.ko", dir);
+    if (system(cmd) != 0) {
+        printf("    [SKIP] objcopy or /bin/true unavailable\n");
+        return;
+    }
+    ASSERT_TRUE(append_sig(dir, "6.1-distro/kernel/fs/ok.ko"), "sign distro module");
+
+    kernel_scan_result_t res;
+    memset(&res, 0, sizeof(res));
+    kernel_inspect_directory(NULL, dir, &res);
+    ASSERT_INT_EQ(res.modules_scanned, 9, "All modules scanned");
+    ASSERT_INT_EQ(count_rule(&res, "LKM_UNSIGNED"), 6, "Only the signed kernel's unsigned modules are flagged");
+    ASSERT_INT_EQ(unsigned_severity(&res, "/6.9-custom/"), -1, "Unsigned custom kernel beside a signed one: not flagged");
+    ASSERT_INT_EQ(unsigned_severity(&res, "/kernel/drivers/misc/rk.ko"), SEVERITY_HIGH, "In-tree kernel/drivers/misc stays HIGH");
+    const char *oot[] = { "/extra/vbox/vboxdrv.ko", "/extramodules/nv.ko", "/weak-updates/zfs/zfs.ko", "/misc/vmmon.ko",
+                          "/updates/dkms/wl.ko" };
+    for (size_t i = 0; i < sizeof(oot) / sizeof(oot[0]); i++)
+        ASSERT_INT_EQ(unsigned_severity(&res, oot[i]), SEVERITY_MEDIUM, "Out-of-tree unsigned module is MEDIUM");
+
+    // Malicious: once the custom kernel signs a module, its unsigned in-tree one is HIGH.
+    ASSERT_TRUE(append_sig(dir, "6.9-custom/kernel/fs/a.ko"), "sign custom module");
+    memset(&res, 0, sizeof(res));
+    kernel_inspect_directory(NULL, dir, &res);
+    ASSERT_INT_EQ(unsigned_severity(&res, "/6.9-custom/kernel/fs/b.ko"), SEVERITY_HIGH, "Unsigned in-tree on a signed kernel is HIGH");
+
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+    ASSERT_TRUE(system(cmd) == 0, "cleanup");
+    TEST_PASS("test_unsigned_lkm_per_kver");
 }
 
 /* Real modules sit 7-9 levels under /lib/modules/<kver>/ (brcmfmac/wcc); a rootkit planted there is still read. */
@@ -362,6 +409,7 @@ int main(void) {
     test_rootkit_lkm_detection();
     test_compressed_lkm_piped();
     test_unsigned_lkm_flagged();
+    test_unsigned_lkm_per_kver();
     test_lkm_symlink_in_root();
     test_deep_lkm_scanned();
     test_elf_wrapping_shoff_rejected();
