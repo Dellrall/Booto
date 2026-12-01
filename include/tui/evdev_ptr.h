@@ -32,7 +32,7 @@ int term_abs_to_cell(int value, int min, int max, int cells);
 /** Feeds one evdev event (type, code, value) to p; motion updates p->x/p->y and is a drag while the left button is held. */
 ptr_action_t term_abs_feed(term_abs_ptr_t *p, unsigned type, unsigned code, int value, int rows, int cols);
 
-/** Reads p's pending events until one is a click, drag, release or wheel step. */
+/** Reads p's pending events until one is a click, drag, release or wheel step; a dead device is closed and p->fd set to -1. */
 ptr_action_t evdev_ptr_read(term_abs_ptr_t *p, int rows, int cols);
 
 #endif

@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The TUI replaces control characters (C0, DEL and C1 such as U+009B) in drawn text with `?`, so a hostile filename, volume label or section name cannot send escape sequences to the terminal.
 - While a dialog (exit, passphrase, welcome, help, inspect) or the `/` search is open, clicking a tab or a bottom-bar hint behind it does nothing, instead of acting as that key (for example Power off, or typing into the passphrase).
 - With a pane zoomed (Alt+Z), clicks and the wheel act on the zoomed pane instead of a hidden one, Tab and Alt+Arrows zoom the pane they move to, and Alt+H/Alt+V unzoom so the new pane shows. On pages 2-4, the pane layout keys only say to press 1 first.
+- Unplugging a USB mouse or tablet no longer makes the TUI spin at 100% CPU: the dead device is closed and dropped. A pointer whose axis range spans the full 32-bit range maps to the screen without overflowing.
 
 ## [1.12.2-beta] - 2026-11-22
 

@@ -5,7 +5,10 @@
 #include "test_framework.h"
 #include "tui/evdev_ptr.h"
 
+#include <fcntl.h>
 #include <linux/input.h>
+#include <limits.h>
+#include <unistd.h>
 
 static void test_abs_pointer(void) {
     TEST_START("test_abs_pointer");
@@ -15,6 +18,8 @@ static void test_abs_pointer(void) {
     ASSERT_INT_EQ(term_abs_to_cell(16384, 0, 32767, 80), 40, "Middle is the middle column");
     ASSERT_INT_EQ(term_abs_to_cell(-5, 0, 32767, 80), 0, "Below min clamps");
     ASSERT_INT_EQ(term_abs_to_cell(99999, 0, 32767, 80), 79, "Above max clamps");
+    ASSERT_INT_EQ(term_abs_to_cell(INT_MAX, INT_MIN, INT_MAX, 80), 79, "Full int range does not overflow");
+    ASSERT_INT_EQ(term_abs_to_cell(INT_MIN, INT_MIN, INT_MAX, 80), 0, "Full int range minimum is column 0");
 
     term_abs_ptr_t p = {.x_min = 0, .x_max = 32767, .y_min = 0, .y_max = 32767, .x = -1, .y = -1};
     ASSERT_INT_EQ(term_abs_feed(&p, EV_KEY, BTN_LEFT, 1, 25, 80), PTR_NONE, "No click before a position is known");
@@ -74,7 +79,21 @@ static void test_split_pointer(void) {
     TEST_PASS("test_split_pointer");
 }
 
+static void test_dead_device(void) {
+    TEST_START("test_dead_device");
+    int fds[2];
+    ASSERT_TRUE(pipe(fds) == 0 && fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0, "Non-blocking pipe");
+    term_abs_ptr_t p = {.fd = fds[0], .rel = 1, .x = -1, .y = -1};
+    ASSERT_INT_EQ(evdev_ptr_read(&p, 25, 80), PTR_NONE, "No events yet");
+    ASSERT_INT_EQ(p.fd, fds[0], "EAGAIN keeps the device open");
+    close(fds[1]);
+    ASSERT_INT_EQ(evdev_ptr_read(&p, 25, 80), PTR_NONE, "A dead device yields nothing");
+    ASSERT_INT_EQ(p.fd, -1, "A dead device is closed so select() stops waking on it");
+    TEST_PASS("test_dead_device");
+}
+
 int main(void) {
+    test_dead_device();
     test_abs_pointer();
     test_rel_mouse();
     test_split_pointer();

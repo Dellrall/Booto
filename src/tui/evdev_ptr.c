@@ -4,6 +4,7 @@
  */
 #include "tui/evdev_ptr.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
 #include <stdbool.h>
@@ -51,7 +52,7 @@ int evdev_ptr_open_all(term_abs_ptr_t *out, int max) {
 
 int term_abs_to_cell(int value, int min, int max, int cells) {
     if (cells <= 0 || max <= min) return 0;
-    long long c = (long long)(value - min) * cells / ((long long)max - min + 1);
+    long long c = ((long long)value - min) * cells / ((long long)max - min + 1);
     return c < 0 ? 0 : c >= cells ? cells - 1 : (int)c;
 }
 
@@ -98,9 +99,15 @@ ptr_action_t term_abs_feed(term_abs_ptr_t *p, unsigned type, unsigned code, int 
 
 ptr_action_t evdev_ptr_read(term_abs_ptr_t *p, int rows, int cols) {
     struct input_event ev;
-    while (read(p->fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+    ssize_t n;
+    while ((n = read(p->fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
         ptr_action_t a = term_abs_feed(p, ev.type, ev.code, ev.value, rows, cols);
         if (a != PTR_NONE) return a;
+    }
+    /* Unplugged (ENODEV) or closed: a dead fd stays readable forever and would spin select() at 100% CPU. */
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        close(p->fd);
+        p->fd = -1;
     }
     return PTR_NONE;
 }
