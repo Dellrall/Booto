@@ -261,6 +261,76 @@ static void test_fopen_regular_refuses_special(void) {
     TEST_PASS("test_fopen_regular_refuses_special");
 }
 
+
+/* Ehdr | nsec section headers | .shstrtab | .modinfo | symbol names | nsym symbols. Symbol i is "s<i>". */
+static uint8_t *build_big_ko(int nsec, int nsym, const char *strtab_name, size_t *out_len) {
+    static const char modinfo[] = "author=x\0\0\0\0license=GPL\0";
+    char shstr[64];
+    int sn = snprintf(shstr, sizeof(shstr), "%c.shstrtab%c.symtab%c.modinfo%c%s", 0, 0, 0, 0, strtab_name) + 1;
+    size_t names_sz = 1 + (size_t)nsym * 8;
+    size_t off_sh = sizeof(Elf64_Ehdr), off_shstr = off_sh + (size_t)nsec * sizeof(Elf64_Shdr);
+    size_t off_mi = off_shstr + (size_t)sn, off_names = off_mi + sizeof(modinfo);
+    size_t off_syms = (off_names + names_sz + 7) & ~(size_t)7, len = off_syms + (size_t)nsym * sizeof(Elf64_Sym);
+    uint8_t *b = calloc(1, len);
+    if (!b) return NULL;
+    Elf64_Ehdr *eh = (Elf64_Ehdr *)b;
+    memcpy(eh->e_ident, ELFMAG, SELFMAG);
+    eh->e_ident[EI_CLASS] = ELFCLASS64;
+    eh->e_ident[EI_DATA] = ELFDATA2LSB;
+    eh->e_type = ET_REL;
+    eh->e_shentsize = sizeof(Elf64_Shdr);
+    eh->e_shnum = (uint16_t)nsec;
+    eh->e_shoff = off_sh;
+    eh->e_shstrndx = 1;
+    Elf64_Shdr *sh = (Elf64_Shdr *)(b + off_sh);
+    int s_sym = nsec - 3, s_mi = nsec - 2, s_str = nsec - 1;  // the tables sit last, past MAX_ELF_SECTIONS when nsec is big
+    sh[1] = (Elf64_Shdr){.sh_name = 1, .sh_type = SHT_STRTAB, .sh_offset = off_shstr, .sh_size = (uint64_t)sn};
+    sh[s_sym] = (Elf64_Shdr){.sh_name = 11, .sh_type = SHT_SYMTAB, .sh_offset = off_syms,
+                             .sh_size = (uint64_t)nsym * sizeof(Elf64_Sym), .sh_link = (uint32_t)s_str,
+                             .sh_entsize = sizeof(Elf64_Sym)};
+    sh[s_mi] = (Elf64_Shdr){.sh_name = 19, .sh_type = SHT_PROGBITS, .sh_offset = off_mi, .sh_size = sizeof(modinfo)};
+    sh[s_str] = (Elf64_Shdr){.sh_name = 28, .sh_type = SHT_STRTAB, .sh_offset = off_names, .sh_size = names_sz};
+    memcpy(b + off_shstr, shstr, (size_t)sn);
+    memcpy(b + off_mi, modinfo, sizeof(modinfo));
+    for (int i = 0; i < nsym; i++) {
+        snprintf((char *)b + off_names + 1 + (size_t)i * 8, 8, "s%d", i % 1000000);  // bound for -Wformat-truncation
+        Elf64_Sym *sym = (Elf64_Sym *)(b + off_syms + (size_t)i * sizeof(Elf64_Sym));
+        sym->st_name = (uint32_t)(1 + (size_t)i * 8);
+        sym->st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC);
+    }
+    *out_len = len;
+    return b;
+}
+
+/* Tables past section 128, a renamed string table, symbols past 2048 and padded .modinfo are all still read. */
+static void test_elf_tables_not_hidden(void) {
+    TEST_START("test_elf_tables_not_hidden");
+    struct { int nsec, nsym; const char *strtab; } cases[] = {
+        {8, 16, ".strtab"},       // benign: a small, ordinary module
+        {200, 16, ".strtab"},     // tables past MAX_ELF_SECTIONS
+        {8, 16, ".rodata.x"},     // .strtab renamed: found through symtab.sh_link
+        {200, 3000, ".zz"},       // all three, and more symbols than the old 2048 cap
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        size_t len = 0;
+        uint8_t *b = build_big_ko(cases[c].nsec, cases[c].nsym, cases[c].strtab, &len);
+        ASSERT_TRUE(b != NULL, "alloc");
+        elf_binary_info_t info;
+        ASSERT_INT_EQ(elf_parse_buffer(b, len, &info), BOOTO_OK, "module parses");
+        free(b);
+        char last[16];
+        snprintf(last, sizeof(last), "s%d", cases[c].nsym - 1);
+        ASSERT_INT_EQ(info.section_count, cases[c].nsec > MAX_ELF_SECTIONS ? MAX_ELF_SECTIONS : cases[c].nsec,
+                      "stored sections stay capped");
+        ASSERT_INT_EQ(info.symbol_count, cases[c].nsym, "every symbol read");
+        ASSERT_TRUE(elf_find_symbol(&info, last) != NULL, "last symbol named from the linked string table");
+        ASSERT_TRUE(info.modinfo.has_modinfo, ".modinfo found");
+        ASSERT_STR_EQ(info.modinfo.license, "GPL", "license= after NUL padding is read");
+        elf_free_info(&info);
+    }
+    TEST_PASS("test_elf_tables_not_hidden");
+}
+
 int main(void) {
     printf("\n--- Running ELF Parser & Kernel Rootkit Scanner Tests ---\n");
     test_sha256_known_vector();
@@ -271,6 +341,7 @@ int main(void) {
     test_lkm_symlink_in_root();
     test_elf_wrapping_shoff_rejected();
     test_elf_unterminated_shstrtab();
+    test_elf_tables_not_hidden();
     test_fopen_regular_refuses_special();
     TEST_SUMMARY();
     return 0;

@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 #define MAX_ELF_SECTIONS 128
-#define MAX_ELF_SYMBOLS  2048
+#define MAX_ELF_SYMBOLS  65536 /* amdgpu.ko-sized modules; ~10 MB of elf_symbol_info_t at most */
 
 typedef struct {
     char name[128];
