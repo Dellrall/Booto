@@ -398,6 +398,8 @@ static void check_software(winboot_scan_result_t *res, const char *win) {
     uint32_t ifeo = reg_hive_subkey(&h, nt, "Image File Execution Options"), sub;
     for (uint32_t i = 0; ifeo && (sub = reg_hive_subkey_at(&h, ifeo, i, name, sizeof(name))) != 0; i++) {
         if (!reg_hive_string(&h, sub, "Debugger", v, sizeof(v)) || !v[0]) continue;
+        // Windows ships this sample key with Debugger "ntsd -d"; any other debugger under it is still reported.
+        if (strcasecmp(name, "Your Image File Name Here without a path") == 0 && strcasecmp(v, "ntsd -d") == 0) continue;
         bool acc = is_accessibility(name);
         snprintf(reason, sizeof(reason), "IFEO starts %.45s instead of %.24s", v, name);
         add_rule(res, hive, acc ? SEVERITY_CRITICAL : SEVERITY_MEDIUM, acc ? "WIN_IFEO_ACCESSIBILITY" : "WIN_IFEO_DEBUGGER",

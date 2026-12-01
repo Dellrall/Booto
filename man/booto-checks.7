@@ -668,7 +668,11 @@ which then opens a shell at the logon screen without a password.
 (MEDIUM) An Image File Execution Options
 .B Debugger
 is set for another program. Developers set this; malware uses it to start
-itself instead of the program.
+itself instead of the program. The sample key Windows ships,
+.I Your Image File Name Here without a path
+with
+.BR "Debugger ntsd -d" ,
+is not reported; another debugger under that key is.
 .TP
 .B WIN_APPINIT_DLLS
 (HIGH)
