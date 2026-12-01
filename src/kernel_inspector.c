@@ -108,14 +108,17 @@ static bool lkm_file_signed(const char *path) {
     return lkm_tail_signed(tail, got);
 }
 
-/* Directory walk state: unsigned modules are held back until we know whether this kernel signs modules at all. */
+/* Directory walk state: unsigned modules are held back until we know whether their kernel signs modules at all.
+ * Each /lib/modules/<kver>/ is one kernel and is judged alone; files directly under /lib/modules form one more group. */
 typedef struct {
     char root[PATH_MAX];    /* target root: module symlinks resolve inside it, as the target's own kernel would */
     unsigned missing_tools; /* bitmask over G_LKM_CODECS of decompressors found absent */
+    bool out_of_tree;       /* the module being inspected sits in an out-of-tree dir of its kver */
     int signed_count;
     int unsigned_count;
     char unsigned_paths[LKM_UNSIGNED_CAP][256];
     char unsigned_sha[LKM_UNSIGNED_CAP][65];
+    bool unsigned_oot[LKM_UNSIGNED_CAP];
 } lkm_walk_t;
 
 static void note_signature(lkm_walk_t *w, const char *path, const char *sha, bool is_signed) {
@@ -127,8 +130,36 @@ static void note_signature(lkm_walk_t *w, const char *path, const char *sha, boo
     if (w->unsigned_count < LKM_UNSIGNED_CAP) {
         snprintf(w->unsigned_paths[w->unsigned_count], sizeof(w->unsigned_paths[0]), "%s", path);
         snprintf(w->unsigned_sha[w->unsigned_count], sizeof(w->unsigned_sha[0]), "%s", sha);
+        w->unsigned_oot[w->unsigned_count] = w->out_of_tree;
     }
     w->unsigned_count++;
+}
+
+/* Out-of-tree builds (DKMS, akmods, RHEL weak-updates, Arch extramodules, VirtualBox/ZFS/NVIDIA) land in these
+ * dirs directly under <kver>/; the in-tree kernel/drivers/misc/ does not count. */
+static bool lkm_out_of_tree_dir(const char *rel) {
+    static const char *const dirs[] = { "extra/", "extramodules/", "weak-updates/", "misc/", "updates/dkms/" };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+        if (strncmp(rel, dirs[i], strlen(dirs[i])) == 0) return true;
+    return false;
+}
+
+/* A kernel that signs its modules (every distro kernel) never ships an unsigned one; a self-built kernel signs none. */
+static void flush_unsigned(lkm_walk_t *w, kernel_scan_result_t *result) {
+    if (w->signed_count > 0) {
+        int shown = w->unsigned_count < LKM_UNSIGNED_CAP ? w->unsigned_count : LKM_UNSIGNED_CAP;
+        for (int i = 0; i < shown; i++) {
+            add_threat_finding(result, "Unsigned Kernel Module", w->unsigned_paths[i], w->unsigned_sha[i], "LKM_UNSIGNED",
+                               "", 0, w->unsigned_oot[i] ? SEVERITY_MEDIUM : SEVERITY_HIGH,
+                               "Module has no signature while the kernel's own modules are signed: added after install "
+                               "(rootkit, or a DKMS driver built without the MOK key)");
+        }
+        if (w->unsigned_count > shown) {
+            LOG_WARN("%d more unsigned kernel modules not listed", w->unsigned_count - shown);
+        }
+    }
+    w->signed_count = 0;
+    w->unsigned_count = 0;
 }
 
 /* Signed YARA rules over the module's bytes: buf when it was decompressed, else the file itself. */
@@ -273,7 +304,9 @@ static bool resolve_link(const char *root, char *path, size_t cap, struct stat *
     return true;
 }
 
-static void scan_dir_recursive(const char *base_path, kernel_scan_result_t *result, int depth, lkm_walk_t *w) {
+/* rel: base_path below its kver dir ("" at the kver dir itself, NULL above it), to grade out-of-tree modules. */
+static void scan_dir_recursive(const char *base_path, const char *rel, kernel_scan_result_t *result, int depth,
+                               lkm_walk_t *w) {
     if (depth > 16) return;  // distro modules sit 7-9 levels under /lib/modules/<kver>/; full_path caps the rest
 
     DIR *dir = opendir(base_path);
@@ -288,12 +321,29 @@ static void scan_dir_recursive(const char *base_path, kernel_scan_result_t *resu
         char full_path[512];
         snprintf(full_path, sizeof(full_path), "%s/%s", base_path, entry->d_name);
 
+        // Taken before resolve_link rewrites full_path to the link target.
+        char sub[512] = "";
+        if (rel) snprintf(sub, sizeof(sub), "%s%s/", rel, entry->d_name);
+
         struct stat st;
         // lstat first: never descend a symlinked directory, which can point outside the target.
         if (lstat(full_path, &st) == 0 && (!S_ISLNK(st.st_mode) || resolve_link(w->root, full_path, sizeof(full_path), &st))) {
             if (S_ISDIR(st.st_mode)) {
-                scan_dir_recursive(full_path, result, depth + 1, w);
+                if (depth > 0) {
+                    scan_dir_recursive(full_path, rel ? sub : NULL, result, depth + 1, w);
+                    continue;
+                }
+                // A kver dir: judge it alone, keeping the loose top-level group's counts aside.
+                lkm_walk_t *kw = malloc(sizeof(*kw));
+                if (!kw) continue;
+                memcpy(kw, w, sizeof(*kw));
+                kw->signed_count = kw->unsigned_count = 0;
+                scan_dir_recursive(full_path, "", result, depth + 1, kw);
+                flush_unsigned(kw, result);
+                w->missing_tools = kw->missing_tools;
+                free(kw);
             } else if (S_ISREG(st.st_mode)) {
+                w->out_of_tree = rel && lkm_out_of_tree_dir(sub);
                 size_t nlen = strlen(entry->d_name);
                 if (nlen > 3 && strcmp(entry->d_name + nlen - 3, ".ko") == 0) {
                     inspect_lkm_file(full_path, result, w);
@@ -332,21 +382,8 @@ booto_error_t kernel_inspect_directory(const char *root, const char *lib_modules
         snprintf(dir, sizeof(dir), "%s", lib_modules_dir);
         w->root[0] = '\0';  // no link resolves against an empty root
     }
-    scan_dir_recursive(dir, result, 0, w);
-
-    /* A kernel that signs its modules (every distro kernel) never ships an unsigned one; a self-built kernel signs none. */
-    if (w->signed_count > 0) {
-        int shown = w->unsigned_count < LKM_UNSIGNED_CAP ? w->unsigned_count : LKM_UNSIGNED_CAP;
-        for (int i = 0; i < shown; i++) {
-            add_threat_finding(result, "Unsigned Kernel Module", w->unsigned_paths[i], w->unsigned_sha[i], "LKM_UNSIGNED",
-                               "", 0, strstr(w->unsigned_paths[i], "/updates/dkms/") ? SEVERITY_MEDIUM : SEVERITY_HIGH,
-                               "Module has no signature while the kernel's own modules are signed: added after install "
-                               "(rootkit, or a DKMS driver built without the MOK key)");
-        }
-        if (w->unsigned_count > shown) {
-            LOG_WARN("%d more unsigned kernel modules not listed", w->unsigned_count - shown);
-        }
-    }
+    scan_dir_recursive(dir, NULL, result, 0, w);
+    flush_unsigned(w, result);
     unsigned missing_tools = w->missing_tools;
     free(w);
 

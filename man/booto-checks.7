@@ -103,12 +103,16 @@ The
 .B LKM_*
 signature rules match symbol names the module imports or defines.
 .TP
-.BR LKM_UNSIGNED " (HIGH; MEDIUM under updates/dkms/)"
+.BR LKM_UNSIGNED " (HIGH; MEDIUM out of tree)"
 The module has no signature although the kernel's own modules are signed: it
 was added after the system was installed. A module that ends in the
 signature marker but has no signature block before it counts as unsigned.
-The signature itself is not verified against the kernel's keys. DKMS drivers (NVIDIA, VirtualBox,
-ZFS) also show up here; compare with what the owner installed.
+The signature itself is not verified against the kernel's keys. Each
+/lib/modules/<kver>/ is judged alone, so a self-built kernel that signs nothing
+is not flagged beside a signed distro kernel. Out-of-tree drivers (NVIDIA,
+VirtualBox, ZFS) also show up here, MEDIUM when they sit under extra/,
+extramodules/, weak-updates/, misc/ or updates/dkms/ of their kernel; compare
+with what the owner installed.
 .TP
 .BR LKM_MISSING_LICENSE " (LOW)"
 The module declares no license. Rootkits often skip it; so do some
