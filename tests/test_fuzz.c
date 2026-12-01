@@ -622,15 +622,23 @@ static void test_fuzz_reg_hive(void) {
     hv_init(&h, full, sizeof(full));
     uint32_t vals[] = { hv_dword(&h, "Start", 0), hv_string(&h, "ImagePath", "System32\\drivers\\x.sys") };
     uint32_t svc[] = { hv_key(&h, "x", NULL, 0, vals, 2), hv_key(&h, "y", NULL, 0, vals, 1) };
-    uint32_t svcs = hv_key(&h, "Services", svc, 2, NULL, 0);
-    size_t len = hv_root(&h, hv_key(&h, "ROOT", &svcs, 1, NULL, 0));
+    uint32_t li, ri;  // an "ri" of one "li" list so mutations reach the indirect walk
+    uint8_t *l = hv_cell(&h, 12, &li);
+    l[0] = 'l'; l[1] = 'i'; hv_put16(l + 2, 2); hv_put32(l + 4, svc[0]); hv_put32(l + 8, svc[1]);
+    l = hv_cell(&h, 8, &ri);
+    l[0] = 'r'; l[1] = 'i'; hv_put16(l + 2, 1); hv_put32(l + 4, li);
+    uint32_t top[] = { hv_key(&h, "Services", svc, 2, NULL, 0), hv_key(&h, "Indirect", NULL, 0, NULL, 0) };
+    hv_put32(full + 0x1000 + top[1] + 4 + 0x14, 2);
+    hv_put32(full + 0x1000 + top[1] + 4 + 0x1C, ri);
+    size_t len = hv_root(&h, hv_key(&h, "ROOT", top, 2, NULL, 0));
     memcpy(g_hive, full, 0x1000);
     memcpy(g_seed_a, full + 0x1000, len - 0x1000);
     reg_hive_t hv;
     ASSERT_INT_EQ(reg_hive_open(full, len, &hv), BOOTO_OK, "Hive seed opens");
     ASSERT_TRUE(reg_hive_subkey(&hv, reg_hive_subkey(&hv, reg_hive_root(&hv), "Services"), "y") != 0, "Seed walks");
+    ASSERT_TRUE(reg_hive_subkey(&hv, reg_hive_subkey(&hv, reg_hive_root(&hv), "Indirect"), "y") != 0, "Seed walks ri");
 
-    static const fuzz_region_t hot[] = {{0, 0x200}};
+    static const fuzz_region_t hot[] = {{0, 0x300}};
     fuzz_seed_t seed = {g_seed_a, len - 0x1000, hot, 1};
     ASSERT_TRUE(fuzz_run(target_hive, &seed, 1, 0xA0761D6478BD642FULL), "Hive fuzz run");
     TEST_PASS("test_fuzz_reg_hive");

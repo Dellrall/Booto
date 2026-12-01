@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An RPM package whose file digests use an algorithm booto does not verify (anything but MD5 or SHA-256) now makes the package engine report an error, so the scan is INCOMPLETE instead of CLEAN.
 - A read error while hashing a file or the start of the disk now fails the hash instead of returning the hash of the bytes read so far.
 - An engine whose findings table is full (32 or 64 findings, by engine) still counts the findings it drops, so a HIGH or CRITICAL finding past the table makes the verdict THREATS instead of SUSPICIOUS.
+- A crafted Windows registry hive whose subkey lists alias each other through an `ri` list no longer hangs the Windows boot checks, and one corrupt subkey entry no longer hides the valid services, BCD objects or IFEO keys listed after it.
 
 ## [1.12.2-beta] - 2026-11-22
 
