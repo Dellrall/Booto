@@ -530,13 +530,15 @@ from the SOFTWARE and SYSTEM hives, each NTUSER.DAT, and the Startup folders.
 .B Shell
 value starts something besides
 .IR explorer.exe ,
+by bare name or from the Windows or System32 folder with no arguments,
 so it runs at every logon.
 .TP
 .B WIN_WINLOGON_USERINIT
 (HIGH) The Winlogon
 .B Userinit
-value lists a program after
-.IR userinit.exe .
+value lists anything but
+.IR userinit.exe ,
+by bare name or from the Windows or System32 folder with no arguments.
 .TP
 .B WIN_IFEO_ACCESSIBILITY
 (CRITICAL) An Image File Execution Options
