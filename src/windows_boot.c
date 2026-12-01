@@ -194,7 +194,7 @@ static bool image_file(const char *root, const char *win, const char *img, char 
     return ci_path(base, p, out, n);
 }
 
-/* Boot-start services (Start = 0) in the SYSTEM hive whose file lies outside System32\\drivers, which the caller
+/* Boot-start services (Start = 0) in the SYSTEM hive, except the .sys files in System32\\drivers, which the caller
  * already checked. shortcut: changes still in the hive's .LOG1/.LOG2 transaction logs are not applied. */
 static void check_boot_start(winboot_scan_result_t *res, const char *root, const char *win, const char *drv) {
     char path[512], hive[512], cs[16], name[256], img[512];
@@ -234,7 +234,10 @@ static void check_boot_start(winboot_scan_result_t *res, const char *root, const
             continue;
         }
         const char *slash = strrchr(path, '/');
-        if (slash && (size_t)(slash - path) == dlen && strncmp(path, drv, dlen) == 0) continue;
+        size_t blen = slash ? strlen(slash + 1) : 0;
+        if (slash && (size_t)(slash - path) == dlen && strncmp(path, drv, dlen) == 0 && blen >= 5 &&
+            strcasecmp(slash + 1 + blen - 4, ".sys") == 0)
+            continue;
         check_file(res, path, false);
     }
     free(buf);

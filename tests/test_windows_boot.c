@@ -224,6 +224,7 @@ static void test_boot_start(void) {
     size_t len = build_pe(b, sizeof(b), true);
     put("WINDOWS/system32/Evil/hidden.sys", b, len);
     put("outside.sys", b, len);
+    put("WINDOWS/system32/Drivers/bootkit.dll", b, len);
     hv_t h;
     hv_init(&h, g_hive, sizeof(g_hive));
     uint32_t v1[] = { hv_dword(&h, "Start", 0), hv_string(&h, "ImagePath", "\\SystemRoot\\System32\\evil\\HIDDEN.sys") };
@@ -231,20 +232,24 @@ static void test_boot_start(void) {
     uint32_t v3[] = { hv_dword(&h, "Start", 3), hv_string(&h, "ImagePath", "System32\\Evil\\hidden.sys") };
     uint32_t v4[] = { hv_dword(&h, "Start", 0) };
     uint32_t v5[] = { hv_dword(&h, "Start", 2), hv_string(&h, "ImagePath", "cmd.exe /c C:\\Users\\Public\\x.bat") };
+    uint32_t v6[] = { hv_dword(&h, "Start", 0), hv_string(&h, "ImagePath", "System32\\drivers\\bootkit.dll") };
+    uint32_t v7[] = { hv_dword(&h, "Start", 0), hv_string(&h, "ImagePath", "System32\\drivers\\broken.sys") };
     uint32_t svc[] = { hv_key(&h, "evil", NULL, 0, v1, 2), hv_key(&h, "escape", NULL, 0, v2, 2),
                        hv_key(&h, "demand", NULL, 0, v3, 2), hv_key(&h, "broken", NULL, 0, v4, 1),
-                       hv_key(&h, "updater", NULL, 0, v5, 2) };
-    uint32_t svcs = hv_key(&h, "Services", svc, 5, NULL, 0);
+                       hv_key(&h, "updater", NULL, 0, v5, 2), hv_key(&h, "bootkit", NULL, 0, v6, 2),
+                       hv_key(&h, "brokensys", NULL, 0, v7, 2) };
+    uint32_t svcs = hv_key(&h, "Services", svc, 7, NULL, 0);
     uint32_t cur = hv_dword(&h, "Current", 1);
     uint32_t top[] = { hv_key(&h, "Select", NULL, 0, &cur, 1), hv_key(&h, "ControlSet001", &svcs, 1, NULL, 0) };
     put("WINDOWS/system32/config/SYSTEM", g_hive, hv_root(&h, hv_key(&h, "ROOT", top, 2, NULL, 0)));
 
     winboot_scan_result_t *r = calloc(1, sizeof(*r));
     ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
-    ASSERT_INT_EQ(r->boot_start, 3, "Three boot-start services");
+    ASSERT_INT_EQ(r->boot_start, 5, "Five boot-start services");
     ASSERT_TRUE(has_finding(r, "Evil/hidden.sys", "does not verify"), "Boot-start driver outside drivers checked");
+    ASSERT_TRUE(has_finding(r, "Drivers/bootkit.dll", "does not verify"), "Non-.sys boot-start driver in drivers checked");
     ASSERT_TRUE(!has_finding(r, "outside.sys", ""), "ImagePath with .. is not followed");
-    ASSERT_INT_EQ(r->files_checked, 5, "Drivers dir file not checked twice");
+    ASSERT_INT_EQ(r->files_checked, 6, "A .sys in the drivers dir is not checked twice");
     ASSERT_TRUE(has_rule(r, "WIN_SERVICE_COMMAND", "updater"), "Auto-start service running cmd /c flagged");
     ASSERT_TRUE(!has_rule(r, "WIN_SERVICE_COMMAND", "demand"), "Demand-start driver not flagged");
     free(r);
