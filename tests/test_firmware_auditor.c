@@ -440,6 +440,28 @@ static void test_dbx_freshness_and_db_2023(void) {
     remove_tree(g_root);
     ASSERT_INT_EQ(r.checks[FW_CHECK_DB_2023].result, FW_RESULT_PASS, "2023 CA passes");
     ASSERT_STR_EQ(r.checks[FW_CHECK_DB_2023].detail, "db holds a 2023 Microsoft UEFI CA.", "2023 detail");
+
+    // The dbx rules file is unsigned: the host dbx is not known fresh, so UNKNOWN, never PASS.
+    char dir[] = "/tmp/booto_norules_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL, "mkdtemp");
+    char unsigned_rules[64];
+    snprintf(unsigned_rules, sizeof(unsigned_rules), "%s/uefi_dbx_revocations.json", dir);
+    FILE *fp = fopen(unsigned_rules, "wb");  // no .sig beside it: the loader refuses it
+    if (fp) { fputs("{\"revocations\":[]}\n", fp); fclose(fp); }
+    setenv("BOOTO_RULES_DIR", dir, 1);
+    setenv("BOOTO_RULES_DIR_ONLY", "1", 1);
+    rules_reset_cache();
+    build_good_machine();
+    write_dbx(3);
+    firmware_audit(&g_paths, &r);
+    remove_tree(g_root);
+    unsetenv("BOOTO_RULES_DIR");
+    unsetenv("BOOTO_RULES_DIR_ONLY");
+    rules_reset_cache();
+    unlink(unsigned_rules);
+    rmdir(dir);
+    ASSERT_INT_EQ(r.checks[FW_CHECK_DBX].result, FW_RESULT_UNKNOWN, "dbx freshness unknown without rules");
+    ASSERT_TRUE(strstr(r.checks[FW_CHECK_DBX].detail, "freshness not checked") != NULL, "unknown dbx detail");
     TEST_PASS("test_dbx_freshness_and_db_2023");
 }
 
