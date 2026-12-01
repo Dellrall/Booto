@@ -536,6 +536,38 @@ MEDIUM, or CRITICAL for a temporary or hidden path, a relative path or one that
 climbs with
 .BR .. .
 .TP
+.B PERSIST_SSHD_EMPTY_PASSWORDS
+(HIGH)
+.I /etc/ssh/sshd_config
+or a file in
+.I sshd_config.d
+sets
+.BR "PermitEmptyPasswords yes" ,
+so an account with an empty password logs in over SSH. Keywords and values are
+read case-insensitively, with a space or
+.B =
+between them.
+.TP
+.B PERSIST_SSHD_AUTHKEYS_COMMAND
+sshd asks an
+.B AuthorizedKeysCommand
+which keys may log in. A temporary or hidden program or fetched code is
+CRITICAL; any other program (SSSD's
+.BR sss_ssh_authorizedkeys ,
+FreeIPA and cloud agents) is MEDIUM;
+.B none
+is not reported.
+.TP
+.B PERSIST_SSHD_FORCE_COMMAND
+sshd runs a
+.B ForceCommand
+on every login, checked like
+.BR PERSIST_SSH_FORCED_COMMAND :
+a temporary or hidden program or fetched code is CRITICAL, any other command
+MEDIUM;
+.B internal-sftp
+is not reported.
+.TP
 .B PERSIST_MODPROBE_INSTALL
 A modprobe
 .B install

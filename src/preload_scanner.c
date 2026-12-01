@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -485,8 +486,8 @@ static bool in_user_tool_dir(const char *w) {
 
 // Reports cmd when a program it runs lives in a temp/hidden path or it pipes fetched code into a shell; MEDIUM when
 // every such program is in a home's tool folder. Only programs are path-checked: units and cron jobs pass /tmp and
-// dot-files as arguments all the time (rm -f /usr/lib/sysimage/rpm/.rebuilddb, find /tmp -delete).
-static void check_command(const char *rootfs, const char *file, const char *cmd, const char *threat_name,
+// dot-files as arguments all the time (rm -f /usr/lib/sysimage/rpm/.rebuilddb, find /tmp -delete). True when reported.
+static bool check_command(const char *rootfs, const char *file, const char *cmd, const char *threat_name,
                           const char *rule_id, const char *description, preload_scan_result_t *result) {
     cmd_iter_t it = { cmd, true, false };
     char word[256], program[256] = "", tool[256] = "";
@@ -504,6 +505,7 @@ static void check_command(const char *rootfs, const char *file, const char *cmd,
         report_program(rootfs, file, program, threat_name, rule_id, description, SEVERITY_CRITICAL, result);
     else if (tool[0])
         report_program(rootfs, file, tool, threat_name, rule_id, description, SEVERITY_MEDIUM, result);
+    return hit || tool[0] || runs_hidden_code(cmd);
 }
 
 // ExecStart=/ExecStartPre=/... run as the unit's user (root by default) at boot or on activation.
@@ -584,6 +586,32 @@ static void ssh_key_line(const char *rootfs, const char *file, const char *line,
     snprintf(value, sizeof(value), "%.*s", (int)strcspn(cmd + 9, "\""), cmd + 9);  /* not the key's base64 */
     check_command(rootfs, file, value, "SSH Forced Command", "PERSIST_SSH_FORCED_COMMAND",
                       "authorized_keys entry forces a temp/hidden-path program or fetched code on login", result);
+}
+
+// sshd_config and sshd_config.d: "Keyword value" or "Keyword=value", keywords and yes/no case-insensitive.
+static void sshd_line(const char *rootfs, const char *file, const char *line, preload_scan_result_t *result) {
+    size_t k = strcspn(line, " \t=");
+    const char *v = line + k + strspn(line + k, " \t");
+    if (*v == '=') v += 1 + strspn(v + 1, " \t");
+    char first[256];
+    first_program(v, first, sizeof(first));
+    if (k == 20 && strncasecmp(line, "PermitEmptyPasswords", k) == 0) {
+        if (strcasecmp(first, "yes") == 0)
+            add_graded_threat(result, file, "SSH Empty Password Login", "PermitEmptyPasswords yes", "",
+                              "PERSIST_SSHD_EMPTY_PASSWORDS", "sshd lets accounts with an empty password log in",
+                              SEVERITY_HIGH);
+        return;
+    }
+    // AuthorizedKeysCommand hands sshd the keys to accept; SSSD, FreeIPA and cloud agents use one, so a system
+    // helper is MEDIUM. ForceCommand runs instead of what the client asked for; internal-sftp is stock.
+    bool akc = k == 21 && strncasecmp(line, "AuthorizedKeysCommand", k) == 0;
+    bool force = k == 12 && strncasecmp(line, "ForceCommand", k) == 0;
+    if ((!akc && !force) || !first[0] || strcasecmp(first, "none") == 0 || strcmp(first, "internal-sftp") == 0) return;
+    const char *rule = akc ? "PERSIST_SSHD_AUTHKEYS_COMMAND" : "PERSIST_SSHD_FORCE_COMMAND";
+    const char *name = akc ? "SSH Authorized Keys Command" : "SSH Forced Command";
+    const char *desc = akc ? "sshd asks a program which keys may log in" : "sshd runs a fixed command on every login";
+    if (!check_command(rootfs, file, v, name, rule, desc, result))
+        report_program(rootfs, file, first, name, rule, desc, SEVERITY_MEDIUM, result);
 }
 
 // Copies colon field idx (0-based) of line into out; false when the line has fewer fields.
@@ -1030,6 +1058,8 @@ booto_error_t preload_scan_rootfs(const char *target_rootfs, preload_scan_result
     scan_conf_dir(target_rootfs, "/root", "profile", profile_line, result);
     scan_conf_dir(target_rootfs, "/root/.ssh", "authorized_keys", ssh_key_line, result);
     scan_homes(target_rootfs, result);
+    scan_conf_dir(target_rootfs, "/etc/ssh", "sshd_config", sshd_line, result);
+    scan_conf_dir(target_rootfs, "/etc/ssh/sshd_config.d", ".conf", sshd_line, result);
     scan_conf_dir(target_rootfs, "/etc", "passwd", passwd_line, result);
     scan_conf_dir(target_rootfs, "/etc", "shadow", shadow_line, result);
     scan_conf_dir(target_rootfs, "/etc", "sudoers", sudoers_line, result);
