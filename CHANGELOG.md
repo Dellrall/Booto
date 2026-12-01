@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A crafted Windows registry hive whose subkey lists alias each other through an `ri` list no longer hangs the Windows boot checks, and one corrupt subkey entry no longer hides the valid services, BCD objects or IFEO keys listed after it.
 - `--undelete` keeps the clusters a deleted file's run list still holds when it ends before the file's size, instead of writing an empty file, and refuses a sparse run so long its byte offset wraps 64 bits, instead of copying the wrong clusters.
 - Quarantine refuses a FIFO planted at a flagged path at once, instead of hanging the export waiting for a writer, and dates the ZIP entries 1980 instead of an undefined value when the clock reads before 1980 (reset CMOS).
+- `--acquire` refuses a directory or FIFO as the source, instead of zero-filling an 8 EiB image or hanging, and writes the `.log` and `.sha256` sidecars of an image path over 500 characters next to it, instead of under a truncated name.
 
 ## [1.12.2-beta] - 2026-11-22
 

@@ -8,9 +8,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define IMG_CHUNK (1u << 20)
@@ -38,8 +40,8 @@ static void read_chunk(int fd, uint8_t *buf, size_t len, off_t off, FILE **log, 
         memset(buf + pos, 0, blk);
         *bad += blk;
         if (!*log) {
-            char path[600];
-            snprintf(path, sizeof(path), "%.500s.log", dst);
+            char path[PATH_MAX + 8];
+            snprintf(path, sizeof(path), "%s.log", dst);
             *log = fopen_output(path, false);
             if (*log) fprintf(*log, "# unreadable ranges, zero-filled in the image: offset length (bytes)\n");
         }
@@ -50,8 +52,13 @@ static void read_chunk(int fd, uint8_t *buf, size_t len, off_t off, FILE **log, 
 booto_error_t disk_image_acquire(const char *src, const char *dst, disk_image_result_t *res) {
     if (!src || !dst || !res) return BOOTO_ERR_INVALID_ARG;
     memset(res, 0, sizeof(*res));
-    int in = open(src, O_RDONLY | O_CLOEXEC);  // never O_RDWR: the evidence stays untouched
+    int in = open(src, O_RDONLY | O_CLOEXEC | O_NONBLOCK);  // never O_RDWR: the evidence stays untouched
     if (in < 0) return errno == EACCES ? BOOTO_ERR_PERMISSION_DENIED : BOOTO_ERR_NOT_FOUND;
+    struct stat st;  // a directory seeks to 8 EiB and a FIFO blocks: image only files and block devices
+    if (fstat(in, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISBLK(st.st_mode))) {
+        close(in);
+        return BOOTO_ERR_INVALID_ARG;
+    }
     off_t size = lseek(in, 0, SEEK_END);
     int out = size >= 0 ? open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600) : -1;  // never overwrite
     uint8_t *buf = out >= 0 ? malloc(IMG_CHUNK) : NULL;
@@ -83,8 +90,8 @@ booto_error_t disk_image_acquire(const char *src, const char *dst, disk_image_re
     uint8_t digest[32];
     sha256_final(&sha, digest);
     for (int i = 0; i < 32; i++) snprintf(res->sha256 + i * 2, 3, "%02x", digest[i]);
-    char path[600];
-    snprintf(path, sizeof(path), "%.500s.sha256", dst);
+    char path[PATH_MAX + 8];
+    snprintf(path, sizeof(path), "%s.sha256", dst);
     FILE *fp = fopen_output(path, false);
     const char *base = strrchr(dst, '/');
     ok = fp && fprintf(fp, "%s  %s\n", res->sha256, base ? base + 1 : dst) > 0;
