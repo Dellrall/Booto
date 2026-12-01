@@ -660,9 +660,14 @@ names a DLL, which Windows loads into every GUI process.
 or
 .B RunOnce
 value starts a script host (PowerShell, mshta, wscript, cscript,
-.BR "cmd /c" )
+.BR "cmd /c" ,
+quoted or not)
 or a program in a folder any user can write
-.RI ( Users\ePublic ", " Temp ", " $Recycle.Bin ", " PerfLogs ).
+.RI ( Users\ePublic ", " Temp ", " $Recycle.Bin ", " PerfLogs ,
+.BR %TEMP% ", " %PUBLIC% ", " %APPDATA% ).
+A script host counts only as a whole program name, so a folder such as
+.I powershell_notes
+is not reported.
 Ordinary programs from
 .I Program Files
 are not reported.

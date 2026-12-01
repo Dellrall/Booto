@@ -441,6 +441,31 @@ static void test_ifeo_sample(void) {
     TEST_PASS("test_ifeo_sample");
 }
 
+/* Script hosts count only as whole program names; quoted hosts and %TEMP%-style folders count. */
+static void test_suspect_command(void) {
+    TEST_START("test_suspect_command");
+    static const struct { const char *cmd; bool bad; } cases[] = {
+        { "C:\\Users\\alice\\powershell_notes\\readme.txt", false },
+        { "C:\\Program Files\\cmd_tools\\helper.exe /c", false },
+        { "\"C:\\Program Files\\Vendor\\cscripts.exe\" --tray", false },
+        { "C:\\Program Files\\WindowsPowerShell\\Modules\\x.exe", false },
+        { "%LOCALAPPDATA%\\Microsoft\\Teams\\Update.exe --processStart Teams.exe", false },
+        { "\"cmd.exe\" /c start x", true },
+        { "\"C:\\Windows\\System32\\cmd.exe\"/C x.bat", true },
+        { "\"powershell.exe\" -w hidden", true },
+        { "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -enc AAAA", true },
+        { "'wscript.exe' x.vbs", true },
+        { "C:\\powershell_notes\\x.exe & powershell -enc AAAA", true },
+        { "C:\\cmd_tools\\a.exe & cmd /k x", true },
+        { "%TEMP%\\upd.exe", true },
+        { "%Public%\\svc.exe", true },
+        { "%APPDATA%\\x\\y.exe", true },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        ASSERT_TRUE((winboot_suspect_command(cases[i].cmd) != NULL) == cases[i].bad, cases[i].cmd);
+    TEST_PASS("test_suspect_command");
+}
+
 /* A Run value whose name is 128-255 bytes long is still read. */
 static void test_long_run_name(void) {
     TEST_START("test_long_run_name");
@@ -625,6 +650,7 @@ int main(void) {
     test_persistence();
     test_winlogon_entries();
     test_ifeo_sample();
+    test_suspect_command();
     test_long_run_name();
     test_no_drivers_dir();
     test_ransomware();
