@@ -308,12 +308,13 @@ static const char *first_program(const char *s, char *out, size_t out_len) {
 }
 
 static void report_program(const char *rootfs, const char *file, const char *program, const char *threat_name,
-                           const char *rule_id, const char *description, preload_scan_result_t *result) {
+                           const char *rule_id, const char *description, booto_severity_t severity,
+                           preload_scan_result_t *result) {
     char full[PATH_MAX];
     char sha256[65] = "0000000000000000000000000000000000000000000000000000000000000000";
     if (program[0] && disk_resolve_in_root(rootfs, program, S_IFREG, full, sizeof(full)) == BOOTO_OK)
         sha256_file_hex(full, sha256);
-    add_preload_threat(result, file, threat_name, program, sha256, rule_id, description);
+    add_graded_threat(result, file, threat_name, program, sha256, rule_id, description, severity);
 }
 
 // Copies the first absolute path in s (the program a hook runs) into out; empty when there is none.
@@ -369,6 +370,12 @@ static bool next_command_word(cmd_iter_t *it, char *out, size_t out_len) {
     }
 }
 
+// /usr/bin, /usr/sbin, /bin, /sbin: package-managed binaries, with no ".." to climb out of them.
+static bool is_system_bin(const char *w) {
+    return (strncmp(w, "/usr/bin/", 9) == 0 || strncmp(w, "/usr/sbin/", 10) == 0 || strncmp(w, "/bin/", 5) == 0 ||
+            strncmp(w, "/sbin/", 6) == 0) && !strstr(w, "/..");
+}
+
 // Reports cmd when a program it runs lives in a temp/hidden path or it pipes fetched code into a shell.
 // Only programs are path-checked: units and cron jobs pass /tmp and dot-files as arguments all the time
 // (rm -f /usr/lib/sysimage/rpm/.rebuilddb, find /tmp -delete).
@@ -382,7 +389,7 @@ static void check_command(const char *rootfs, const char *file, const char *cmd,
         if (hit || (!program[0] && word[0] == '/')) snprintf(program, sizeof(program), "%s", word);
     }
     if (hit || runs_hidden_code(cmd))
-        report_program(rootfs, file, program, threat_name, rule_id, description, result);
+        report_program(rootfs, file, program, threat_name, rule_id, description, SEVERITY_CRITICAL, result);
 }
 
 // ExecStart=/ExecStartPre=/... run as the unit's user (root by default) at boot or on activation.
@@ -438,7 +445,8 @@ static void profile_line(const char *rootfs, const char *file, const char *line,
     if (!temp && !runs_hidden_code(line) && !strstr(line, "LD_PRELOAD")) return;
     first_abs_path(p, program, sizeof(program));
     report_program(rootfs, file, program, "Shell Login Hook", "PERSIST_SHELL_PROFILE",
-                   "shell profile runs a temp-path program, fetched code or sets LD_PRELOAD on every login", result);
+                   "shell profile runs a temp-path program, fetched code or sets LD_PRELOAD on every login",
+                   SEVERITY_CRITICAL, result);
 }
 
 // command="..." forces a program on every login with that key: a backdoor when it runs from temp or fetches code.
@@ -576,20 +584,33 @@ static void scan_homes(const char *rootfs, preload_scan_result_t *result) {
     closedir(dir);
 }
 
-// "install <module> <command>" runs <command> as root whenever the module is requested. Distros only use it to
-// blacklist (true/false) or chain modprobe calls; anything else, or a temp/hidden path anywhere, is a hook.
+// "install <module> <command>" runs <command> as root whenever the module is requested. Distros use it to blacklist
+// (true/false/:) and chain modprobe calls: silent. A system binary (nvdimm-security.conf runs /usr/bin/ndctl) is
+// MEDIUM; any other program, a temp/hidden path or fetched code is CRITICAL.
 static void modprobe_line(const char *rootfs, const char *file, const char *line, preload_scan_result_t *result) {
     if (strncmp(line, "install", 7) != 0 || !isspace((unsigned char)line[7])) return;
     const char *p = line + 7;
     while (*p && isspace((unsigned char)*p)) p++;
     while (*p && !isspace((unsigned char)*p)) p++; // module name
-    char program[256];
-    const char *base = first_program(p, program, sizeof(program));
+    cmd_iter_t it = { p, true, false };
+    char word[256], program[256] = "";
+    bool noop = true, sys_only = true;
+    while (next_command_word(&it, word, sizeof(word))) {
+        if (!program[0]) snprintf(program, sizeof(program), "%s", word);
+        bool sys = is_system_bin(word);
+        const char *slash = strrchr(word, '/');
+        const char *base = slash ? slash + 1 : word;
+        bool chain = strcmp(base, "true") == 0 || strcmp(base, "false") == 0 || strcmp(base, ":") == 0 ||
+                     strcmp(base, "modprobe") == 0;
+        noop &= chain && (sys || !slash);
+        sys_only &= sys;
+    }
     if (!program[0]) return;
-    bool benign = strcmp(base, "true") == 0 || strcmp(base, "false") == 0 || strcmp(base, "modprobe") == 0;
-    if (benign && !is_suspicious_path(p)) return;
+    bool bad = is_suspicious_path(p) || runs_hidden_code(p);
+    if (noop && !bad) return;
     report_program(rootfs, file, program, "Kernel Module Load Hook", "PERSIST_MODPROBE_INSTALL",
-                   "modprobe.d install directive runs a non-modprobe command as root on every module load", result);
+                   "modprobe.d install directive runs a non-modprobe command as root on every module load",
+                   sys_only && !bad ? SEVERITY_MEDIUM : SEVERITY_CRITICAL, result);
 }
 
 // RUN+="..." / RUN{program}+="..." executes as root on every matching device event.
@@ -616,7 +637,8 @@ static void udev_line(const char *rootfs, const char *file, const char *line, pr
         // Shipped rules (/usr/lib) do use "sh -c"; an admin-dir rule doing so is how sedexp-style droppers persist.
         if (is_suspicious_path(value) || (admin_dir && shell && strstr(value, " -c"))) {
             report_program(rootfs, file, program, "udev Event Execution Hook", "PERSIST_UDEV_RUN",
-                           "udev rule runs a shell or a temp/hidden-path program as root on device events", result);
+                           "udev rule runs a shell or a temp/hidden-path program as root on device events", SEVERITY_CRITICAL,
+                           result);
         }
     }
 }

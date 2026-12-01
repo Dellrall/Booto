@@ -412,7 +412,18 @@ entry forces a command that runs on every SSH login.
 .B PERSIST_MODPROBE_INSTALL
 A modprobe
 .B install
-rule runs a program whenever a module loads.
+rule runs a program whenever a module loads. Blacklists
+.RB ( true ", " false ", " : )
+and
+.B modprobe
+chains are not reported. A rule that runs only binaries from
+.IR /usr/bin ", " /usr/sbin ", " /bin " or " /sbin
+(the stock
+.I nvdimm-security.conf
+runs
+.BR ndctl )
+is MEDIUM; any other program, a temporary or hidden path, or fetched code is
+CRITICAL.
 .TP
 .B PERSIST_UDEV_RUN
 A udev rule runs a shell or a temporary-path or hidden-path program as root on
