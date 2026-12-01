@@ -274,7 +274,7 @@ static bool resolve_link(const char *root, char *path, size_t cap, struct stat *
 }
 
 static void scan_dir_recursive(const char *base_path, kernel_scan_result_t *result, int depth, lkm_walk_t *w) {
-    if (depth > 6) return;
+    if (depth > 16) return;  // distro modules sit 7-9 levels under /lib/modules/<kver>/; full_path caps the rest
 
     DIR *dir = opendir(base_path);
     if (!dir) return;

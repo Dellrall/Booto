@@ -206,6 +206,30 @@ static void test_unsigned_lkm_flagged(void) {
     TEST_PASS("test_unsigned_lkm_flagged");
 }
 
+/* Real modules sit 7-9 levels under /lib/modules/<kver>/ (brcmfmac/wcc); a rootkit planted there is still read. */
+static void test_deep_lkm_scanned(void) {
+    TEST_START("test_deep_lkm_scanned");
+    char dir[] = "/tmp/booto_lkm_deep_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL, "mkdtemp");
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd),
+             "cd %s && mkdir -p a/b/c/d/e/f/g/h && printf 'author=x\\0' > mi && "
+             "objcopy --add-section .modinfo=mi /bin/true a/b/c/d/e/f/g/h/rk.ko && rm mi && "
+             "printf 'license=GPL\\0' > mi && objcopy --add-section .modinfo=mi /bin/true a/b/ok.ko && rm mi", dir);
+    if (system(cmd) != 0) {
+        printf("    [SKIP] objcopy or /bin/true unavailable\n");
+        return;
+    }
+    kernel_scan_result_t res;
+    memset(&res, 0, sizeof(res));
+    kernel_inspect_directory(NULL, dir, &res);
+    ASSERT_INT_EQ(res.modules_scanned, 2, "Shallow and depth-8 modules both scanned");
+    ASSERT_INT_EQ(count_rule(&res, "LKM_MISSING_LICENSE"), 1, "Only the deep module lacks a license");
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+    ASSERT_TRUE(system(cmd) == 0, "cleanup");
+    TEST_PASS("test_deep_lkm_scanned");
+}
+
 /* An absolute module symlink resolves inside the target, as its own kernel would, not on the live system. */
 static void test_lkm_symlink_in_root(void) {
     TEST_START("test_lkm_symlink_in_root");
@@ -339,6 +363,7 @@ int main(void) {
     test_compressed_lkm_piped();
     test_unsigned_lkm_flagged();
     test_lkm_symlink_in_root();
+    test_deep_lkm_scanned();
     test_elf_wrapping_shoff_rejected();
     test_elf_unterminated_shstrtab();
     test_elf_tables_not_hidden();
