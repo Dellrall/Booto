@@ -96,6 +96,7 @@ static uint32_t list_at(const reg_hive_t *h, uint32_t list, uint32_t i, int dept
         const uint8_t *sl = cell(h, sub, &sn);
         if (!sl || sn < 4) return 0;
         uint16_t c = rd16(sl + 2);
+        if (c == 0) return 0;                           // each sublist covers an index, so the walk is O(i)
         if (i < c) return list_at(h, sub, i, depth + 1);
         i -= c;
     }
@@ -105,9 +106,11 @@ static uint32_t list_at(const reg_hive_t *h, uint32_t list, uint32_t i, int dept
 uint32_t reg_hive_subkey_at(const reg_hive_t *h, uint32_t key, uint32_t i, char *name, size_t n) {
     uint32_t cn;
     const uint8_t *k = typed(h, key, "nk", NK_NAME, &cn);
-    if (!k || i >= rd32(k + 0x14)) return 0;
+    // Each distinct child is an nk cell, so a count above len / cell size is forged: cap it, aliased lists can't loop
+    if (!k || i >= rd32(k + 0x14) || i >= h->len / (NK_NAME + 4u)) return 0;
+    if (name && n) name[0] = '\0';
     uint32_t child = list_at(h, rd32(k + 0x1C), i, 0);
-    if (!child || !key_name(h, child, name ? name : (char[1]){0}, name ? n : 1)) return 0;
+    if (!child || !key_name(h, child, name ? name : (char[1]){0}, name ? n : 1)) return REG_HIVE_BAD_KEY;
     return child;
 }
 
@@ -117,7 +120,7 @@ uint32_t reg_hive_subkey(const reg_hive_t *h, uint32_t key, const char *name) {
     for (uint32_t i = 0;; i++) {
         uint32_t child = reg_hive_subkey_at(h, key, i, cur, sizeof(cur));
         if (!child) return 0;
-        if (strcasecmp(cur, name) == 0) return child;
+        if (child != REG_HIVE_BAD_KEY && strcasecmp(cur, name) == 0) return child;
     }
 }
 

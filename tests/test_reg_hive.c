@@ -90,11 +90,63 @@ static void test_corrupt(void) {
     TEST_PASS("test_corrupt");
 }
 
+/* One corrupt child must not hide the valid ones after it. */
+static void test_bad_child(void) {
+    TEST_START("test_bad_child");
+    hv_t h;
+    hv_init(&h, g_buf, sizeof(g_buf));
+    uint32_t kids[] = { hv_key(&h, "A", NULL, 0, NULL, 0), 0x7FFFFFF0u, hv_key(&h, "Evil", NULL, 0, NULL, 0) };
+    uint32_t top = hv_key(&h, "ROOT", kids, 3, NULL, 0);
+    size_t len = hv_root(&h, top);
+    reg_hive_t hv;
+    ASSERT_INT_EQ(reg_hive_open(g_buf, len, &hv), BOOTO_OK, "Hive opens");
+    char name[16];
+    ASSERT_INT_EQ(reg_hive_subkey_at(&hv, top, 0, name, sizeof(name)), kids[0], "Valid first child");
+    ASSERT_INT_EQ(reg_hive_subkey_at(&hv, top, 1, name, sizeof(name)), REG_HIVE_BAD_KEY, "Corrupt child flagged");
+    ASSERT_STR_EQ(name, "", "Corrupt child has no name");
+    ASSERT_INT_EQ(reg_hive_subkey_at(&hv, top, 2, name, sizeof(name)), kids[2], "Child after the corrupt one");
+    ASSERT_INT_EQ(reg_hive_subkey(&hv, top, "evil"), kids[2], "Lookup walks past the corrupt child");
+    ASSERT_INT_EQ(reg_hive_subkey(&hv, top, ""), 0, "Corrupt child never matches by name");
+    TEST_PASS("test_bad_child");
+}
+
+/* A forged count over an "ri" of aliased lists stops at what the hive can hold, in bounded work. */
+static void test_alias_dos(void) {
+    TEST_START("test_alias_dos");
+    static uint8_t big[0x1000 + 0x40000];
+    hv_t h;
+    hv_init(&h, big, sizeof(big));
+    uint32_t kid = hv_key(&h, "K", NULL, 0, NULL, 0), lh, ri, empty;
+    uint8_t *l = hv_cell(&h, 4 + 8 * 4096, &lh);
+    l[0] = 'l'; l[1] = 'h'; hv_put16(l + 2, 4096);
+    for (uint32_t i = 0; i < 4096; i++) hv_put32(l + 4 + 8 * i, kid);
+    l = hv_cell(&h, 4, &empty);
+    l[0] = 'l'; l[1] = 'i';
+    l = hv_cell(&h, 4 + 4 * 8192, &ri);
+    l[0] = 'r'; l[1] = 'i'; hv_put16(l + 2, 8192);
+    for (uint32_t i = 0; i < 8192; i++) hv_put32(l + 4 + 4 * i, lh);
+    uint32_t top = hv_key(&h, "ROOT", NULL, 0, NULL, 0);
+    hv_put32(big + 0x1000 + top + 4 + 0x14, 0xFFFFFFFFu);
+    hv_put32(big + 0x1000 + top + 4 + 0x1C, ri);
+    size_t len = hv_root(&h, top);
+    reg_hive_t hv;
+    ASSERT_INT_EQ(reg_hive_open(big, len, &hv), BOOTO_OK, "Hive opens");
+    uint32_t n = 0;
+    while (reg_hive_subkey_at(&hv, top, n, NULL, 0)) n++;
+    ASSERT_TRUE(n == len / 0x50, "Iteration capped by the hive size");
+    ASSERT_INT_EQ(reg_hive_subkey(&hv, top, "missing"), 0, "Lookup over aliased lists ends");
+    hv_put32(l + 4, empty); // an empty sublist first
+    ASSERT_INT_EQ(reg_hive_subkey_at(&hv, top, 0, NULL, 0), REG_HIVE_BAD_KEY, "Empty ri sublist rejected");
+    TEST_PASS("test_alias_dos");
+}
+
 int main(void) {
     printf("\n--- Running Registry Hive Tests ---\n");
     test_walk();
     test_indirect();
     test_corrupt();
+    test_bad_child();
+    test_alias_dos();
     TEST_SUMMARY();
     return 0;
 }

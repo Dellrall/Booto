@@ -30,7 +30,10 @@ booto_error_t reg_hive_open(const uint8_t *buf, size_t len, reg_hive_t *h);
 uint32_t reg_hive_root(const reg_hive_t *h);
 /* Child key by name, case-insensitive (ASCII). */
 uint32_t reg_hive_subkey(const reg_hive_t *h, uint32_t key, const char *name);
-/* i-th child: its handle, name in `name` (non-ASCII characters become '?'). 0 when i is past the end. */
+/* Handle of a broken child entry: lookups on it fail, so callers skip it and keep iterating. */
+#define REG_HIVE_BAD_KEY 0xFFFFFFFFu
+/* i-th child: its handle, name in `name` (non-ASCII characters become '?'). 0 when i is past the end;
+ * REG_HIVE_BAD_KEY with name "" when entry i is corrupt. */
 uint32_t reg_hive_subkey_at(const reg_hive_t *h, uint32_t key, uint32_t i, char *name, size_t n);
 /* Value by name (case-insensitive; "" is the default value). Data points into the hive. */
 bool reg_hive_value(const reg_hive_t *h, uint32_t key, const char *name, uint32_t *type, const uint8_t **data,
