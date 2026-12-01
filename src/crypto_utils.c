@@ -182,7 +182,9 @@ bool sha256_file_hex(const char *file_path, char hex_out[65]) {
     while ((bytes_read = fread(buf, 1, sizeof(buf), fp)) > 0) {
         sha256_update(&ctx, buf, bytes_read);
     }
+    bool failed = ferror(fp) != 0;
     fclose(fp);
+    if (failed) return false;  // a read error would hash a truncated file
 
     uint8_t hash[32];
     sha256_final(&ctx, hash);
@@ -206,7 +208,9 @@ bool sha256_head_hex(const char *path, size_t bytes, char hex_out[65]) {
         sha256_update(&ctx, buf, n);
         done += n;
     }
+    bool failed = ferror(fp) != 0;
     fclose(fp);
+    if (failed) return false;
     uint8_t hash[32];
     sha256_final(&ctx, hash);
     for (int i = 0; i < 32; i++) snprintf(&hex_out[i * 2], 3, "%02x", hash[i]);

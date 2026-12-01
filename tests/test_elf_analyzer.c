@@ -256,6 +256,7 @@ static void test_fopen_regular_refuses_special(void) {
     ASSERT_TRUE(fopen_regular(lnk) == NULL && !sha256_file_hex(lnk, hex), "symlink to a device refused");
     ASSERT_TRUE(fopen_regular(fifo) == NULL, "FIFO refused without blocking");
     ASSERT_TRUE(sha256_file_hex(reg, hex), "regular file still hashes");
+    ASSERT_TRUE(!sha256_head_hex("/tmp", 512, hex), "read error (a directory) is no hash");
     unlink(lnk); unlink(fifo); unlink(reg); rmdir(dir);
     TEST_PASS("test_fopen_regular_refuses_special");
 }

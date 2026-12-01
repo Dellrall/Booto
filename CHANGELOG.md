@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Windows core boot file (winload, winresume, ntoskrnl, hal, ci.dll) that cannot be read or is signed only with SHA-1 or SHA-384 makes the scan INCOMPLETE instead of CLEAN, and the Windows engine refuses a DBX rule file that fails its signature.
 - The firmware dbx check reports UNKNOWN instead of PASS when booto's own dbx rules fail to load, since freshness against Microsoft's list was not checked.
 - An RPM package whose file digests use an algorithm booto does not verify (anything but MD5 or SHA-256) now makes the package engine report an error, so the scan is INCOMPLETE instead of CLEAN.
+- A read error while hashing a file or the start of the disk now fails the hash instead of returning the hash of the bytes read so far.
 
 ## [1.12.2-beta] - 2026-11-22
 
