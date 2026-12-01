@@ -464,7 +464,7 @@ static bool next_command_word(cmd_iter_t *it, char *out, size_t out_len) {
 // /usr/bin, /usr/sbin, /bin, /sbin: package-managed binaries, with no ".." to climb out of them.
 static bool is_system_bin(const char *w) {
     return (strncmp(w, "/usr/bin/", 9) == 0 || strncmp(w, "/usr/sbin/", 10) == 0 || strncmp(w, "/bin/", 5) == 0 ||
-            strncmp(w, "/sbin/", 6) == 0) && !strstr(w, "/..");
+            strncmp(w, "/sbin/", 6) == 0) && !strstr(w, "/..") && !has_hidden_segment(w);
 }
 
 // A program in a home's tool folder (~/.local/bin, ~/.acme.sh, ...): hidden by name, but where user-installed tools
@@ -631,6 +631,125 @@ static void sudoers_line(const char *rootfs, const char *file, const char *line,
     snprintf(who, sizeof(who), "%.*s", (int)strcspn(line, " \t"), line);
     add_graded_threat(result, file, "Passwordless Full sudo", who, "", "ACCT_SUDO_NOPASSWD_ALL",
                       "sudoers grants every command as root with no password", SEVERITY_MEDIUM);
+}
+
+// One PAM field: a bracketed control ("[success=1 default=ignore]") is one field, spaces and all. Lowercased: Linux-PAM
+// reads type and control case-insensitively.
+static const char *pam_field(const char *p, char *out, size_t n) {
+    p += strspn(p, " \t");
+    const char *close = *p == '[' ? strchr(p, ']') : NULL;
+    size_t len = close ? (size_t)(close - p) + 1 : strcspn(p, " \t");
+    snprintf(out, n, "%.*s", (int)(len < n ? len : n - 1), p);
+    for (char *c = out; *c; c++) *c = (char)tolower((unsigned char)*c);
+    return p + len;
+}
+
+// Whether a success of this module ends or jumps the stack: "sufficient", or a bracket whose success action (default
+// when success= is absent) is done or a jump. required/requisite/optional pam_permit can never skip another module.
+static bool pam_can_skip(const char *ctl) {
+    if (strcmp(ctl, "sufficient") == 0) return true;
+    if (ctl[0] != '[') return false;
+    const char *keys[] = { "success=", "default=" };
+    for (size_t i = 0; i < 2; i++) {
+        size_t k = strlen(keys[i]);
+        for (const char *p = strstr(ctl, keys[i]); p; p = strstr(p + k, keys[i])) {
+            if (p[-1] != '[' && !isspace((unsigned char)p[-1])) continue;
+            p += k;
+            return strncmp(p, "done", 4) == 0 || (isdigit((unsigned char)*p) && *p != '0');
+        }
+    }
+    return false;
+}
+
+// Distro PAM module folders: /lib/security, /usr/lib64/security, /usr/lib/x86_64-linux-gnu/security, ...
+static bool is_pam_module_dir(const char *m) {
+    const char *slash = strrchr(m, '/');
+    return (strncmp(m, "/lib", 4) == 0 || strncmp(m, "/usr/lib", 8) == 0) && slash - m >= 9 &&
+           strncmp(slash - 9, "/security", 9) == 0 && !strstr(m, "/..") && !has_hidden_segment(m);
+}
+
+// pam_exec.so [options] <command>: options end at the first word that is not one. A command of system binaries and
+// plain names only (the logger or notify hooks admins add) is MEDIUM; any other program or fetched code is CRITICAL.
+static void pam_exec_args(const char *rootfs, const char *file, const char *p, preload_scan_result_t *result) {
+    static const char *const opts[] = { "debug", "expose_authtok", "quiet", "quiet_log", "seteuid", "stdout", "log=",
+                                        "type=" };
+    for (bool opt = true; opt;) {
+        p += strspn(p, " \t");
+        size_t n = strcspn(p, " \t");
+        opt = false;
+        for (size_t i = 0; i < sizeof(opts) / sizeof(opts[0]); i++) {
+            size_t m = strlen(opts[i]);
+            opt |= opts[i][m - 1] == '=' ? n >= m && strncmp(p, opts[i], m) == 0 : n == m && strncmp(p, opts[i], m) == 0;
+        }
+        if (opt) p += n;
+    }
+    cmd_iter_t it = { p, true, false };
+    char word[256], program[256] = "";
+    bool plain = true;
+    while (next_command_word(&it, word, sizeof(word))) {
+        if (!program[0]) snprintf(program, sizeof(program), "%s", word);
+        plain &= is_system_bin(word) || strcspn(word, "/$`") == strlen(word);
+    }
+    if (!program[0]) return;
+    report_program(rootfs, file, program, "PAM Exec Hook", "PERSIST_PAM_EXEC",
+                   "PAM stack runs an external program on authentication or login",
+                   plain && !runs_hidden_code(p) ? SEVERITY_MEDIUM : SEVERITY_CRITICAL, result);
+}
+
+// /etc/pam.d/<service>: "type control module args", '#' to end of line a comment, '\' continuing a line.
+static void pam_file(const char *rootfs, const char *file, char *buf, size_t len, const void *arg,
+                     preload_scan_result_t *result) {
+    (void)arg;
+    // Services whose auth stack, left with pam_permit alone, lets anyone in as anyone.
+    static const char *const gated[] = { "sshd", "login", "sudo", "su", "common-auth", "system-auth", "password-auth" };
+    const char *slash = strrchr(file, '/');
+    const char *service = slash ? slash + 1 : file;
+    bool permit = false, other_auth = false, reported = false;
+    char *cur = buf, *line;
+    while ((line = next_line(&cur, buf + len, JOIN_SPACE))) {
+        line[strcspn(line, "#")] = '\0';
+        if (line[0] == '@') {  // Debian "@include common-auth"
+            other_auth = true;
+            continue;
+        }
+        char type[32], ctl[128], module[256];
+        const char *args = pam_field(pam_field(pam_field(line, type, sizeof(type)), ctl, sizeof(ctl)), module,
+                                     sizeof(module));
+        bool auth = strcmp(type[0] == '-' ? type + 1 : type, "auth") == 0;
+        // include/substack name another service file, not a module.
+        if (strcmp(ctl, "include") == 0 || strcmp(ctl, "substack") == 0 || !module[0]) {
+            other_auth |= auth;
+            continue;
+        }
+        const char *ms = strrchr(module, '/');
+        const char *base = ms ? ms + 1 : module;
+        if (ms && !is_pam_module_dir(module)) {
+            bool bad = module[0] != '/' || is_suspicious_program(module) || strstr(module, "/..");
+            report_program(rootfs, file, module, "PAM Module Outside Library Folder", "PERSIST_PAM_MODULE_PATH",
+                           "PAM loads a module by a path outside the system security library folders",
+                           bad ? SEVERITY_CRITICAL : SEVERITY_MEDIUM, result);
+        }
+        if (strcmp(base, "pam_exec.so") == 0) pam_exec_args(rootfs, file, args, result);
+        if (!auth) continue;
+        if (strcmp(base, "pam_permit.so") != 0) {
+            // sufficient/optional modules never stop a failed login, so only these keep pam_permit from deciding.
+            other_auth |= strcmp(ctl, "required") == 0 || strcmp(ctl, "requisite") == 0 || ctl[0] == '[';
+            continue;
+        }
+        permit = true;
+        if (pam_can_skip(ctl)) {
+            // Fedora's anaconda installer stack ships "auth sufficient pam_permit.so".
+            add_graded_threat(result, file, "PAM Authentication Bypass", module, "", "PERSIST_PAM_PERMIT",
+                              "pam_permit lets authentication succeed without checking a password",
+                              strcmp(service, "anaconda") == 0 ? SEVERITY_MEDIUM : SEVERITY_HIGH);
+            reported = true;
+        }
+    }
+    bool is_gated = false;
+    for (size_t i = 0; i < sizeof(gated) / sizeof(gated[0]); i++) is_gated |= strcmp(service, gated[i]) == 0;
+    if (permit && !other_auth && !reported && is_gated)
+        add_graded_threat(result, file, "PAM Authentication Bypass", "pam_permit.so", "", "PERSIST_PAM_PERMIT",
+                          "auth stack has nothing but pam_permit: any password logs in", SEVERITY_HIGH);
 }
 
 /* <rootfs><rel> with every component but the last resolved inside rootfs, so a /var -> / or absolute /lib link stays in
@@ -812,11 +931,26 @@ static booto_error_t scan_file_iocs(const char *rootfs, preload_scan_result_t *r
 
 /* Signed YARA rules over each ELF file directly in rel_dir, its parents resolved in the root. lstat throughout: a symlinked
  * folder or file may point outside the target (merged /usr links /bin to usr/bin, which is swept itself). */
-static void yara_dir(const char *rootfs, const char *rel_dir, preload_scan_result_t *result) {
+#define YARA_SWEEP_DIRS 32
+
+typedef struct {
+    dev_t dev[YARA_SWEEP_DIRS];
+    ino_t ino[YARA_SWEEP_DIRS];
+    size_t n;
+} dir_set_t;
+
+static void yara_dir(const char *rootfs, const char *rel_dir, dir_set_t *seen, preload_scan_result_t *result) {
     char dir_path[PATH_MAX];
     struct stat st;
     if (!path_in_root(rootfs, rel_dir, dir_path, sizeof(dir_path)) || lstat(dir_path, &st) != 0 || !S_ISDIR(st.st_mode))
         return;
+    // Merged /usr resolves /lib/x86_64-linux-gnu and /usr/lib/x86_64-linux-gnu to one folder: sweep it once.
+    for (size_t i = 0; i < seen->n; i++)
+        if (seen->dev[i] == st.st_dev && seen->ino[i] == st.st_ino) return;
+    if (seen->n < YARA_SWEEP_DIRS) {
+        seen->dev[seen->n] = st.st_dev;
+        seen->ino[seen->n++] = st.st_ino;
+    }
     DIR *d = opendir(dir_path);
     if (!d) return;
     struct dirent *e;
@@ -853,8 +987,14 @@ static booto_error_t scan_yara_dirs(const char *rootfs, preload_scan_result_t *r
     static const char *const dirs[] = { "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin",
                                         "/usr/local/lib", "/lib", "/lib64", "/usr/lib", "/usr/lib64",
                                         "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/etc", "/tmp",
-                                        "/var/tmp", "/dev/shm", "/root" };
-    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) yara_dir(rootfs, dirs[i], result);
+                                        "/var/tmp", "/dev/shm", "/root",
+                                        /* PAM modules: a backdoored pam_unix.so is a compiled .so, not a config line */
+                                        "/lib/security", "/lib64/security", "/usr/lib/security", "/usr/lib64/security",
+                                        "/lib/x86_64-linux-gnu/security", "/usr/lib/x86_64-linux-gnu/security",
+                                        "/lib/aarch64-linux-gnu/security", "/usr/lib/aarch64-linux-gnu/security" };
+    _Static_assert(sizeof(dirs) / sizeof(dirs[0]) <= YARA_SWEEP_DIRS, "dir_set_t holds every swept folder");
+    dir_set_t seen = { .n = 0 };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) yara_dir(rootfs, dirs[i], &seen, result);
     return BOOTO_OK;
 }
 
@@ -894,6 +1034,8 @@ booto_error_t preload_scan_rootfs(const char *target_rootfs, preload_scan_result
     scan_conf_dir(target_rootfs, "/etc", "shadow", shadow_line, result);
     scan_conf_dir(target_rootfs, "/etc", "sudoers", sudoers_line, result);
     scan_conf_dir(target_rootfs, "/etc/sudoers.d", "", sudoers_line, result);
+    for_each_conf_file(target_rootfs, "/etc/pam.d", "", pam_file, NULL, result);
+    for_each_conf_file(target_rootfs, "/usr/lib/pam.d", "", pam_file, NULL, result);  /* openSUSE, Fedora vendor stacks */
     scan_wtmp(target_rootfs, result);
     check_history(target_rootfs, "/root", result);
     booto_error_t ioc_err = scan_file_iocs(target_rootfs, result);

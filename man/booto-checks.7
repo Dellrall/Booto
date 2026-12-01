@@ -264,7 +264,9 @@ Every PE image read by the UEFI and Windows boot checks, every kernel module,
 every ELF file inside the initramfs, and every ELF file directly in the
 target's program, library and temp folders (/bin, /sbin, /usr/bin, /usr/sbin,
 /usr/local, /lib, /lib64, /usr/lib, /usr/lib64, /etc, /tmp, /var/tmp, /dev/shm,
-/root; symlinks are not followed, files over 64 MiB are skipped) is matched against
+/root, and the PAM module folders /lib*/security, /usr/lib*/security and their
+x86_64 and aarch64 multiarch twins; symlinks are not followed, a folder reached by
+two paths is swept once, files over 64 MiB are skipped) is matched against
 .IR rules/bootkits.yar ,
 which must carry a valid Ed25519
 .I bootkits.yar.sig
@@ -484,6 +486,55 @@ comments and
 An
 .I authorized_keys
 entry forces a command that runs on every SSH login.
+.TP
+.B PERSIST_PAM_PERMIT
+(HIGH) A PAM
+.B auth
+line lets
+.I pam_permit.so
+end or jump the stack
+.RB ( sufficient ,
+.BR success=done ,
+.BR success=N ),
+so any password passes; or the auth stack of
+.IR sshd ", " login ", " sudo ", " su ", " common-auth ", " system-auth " or " password-auth
+holds nothing but
+.IR pam_permit.so .
+A
+.B required
+.I pam_permit.so
+after other modules (the stock Debian
+.I common-auth
+and display-manager stacks) and
+.B account
+or
+.B session
+lines are not reported. Fedora's
+.I anaconda
+stack is MEDIUM. Type and control are read case-insensitively, a
+.B #
+starts a comment anywhere, and a trailing
+.B \e
+joins the next line.
+.TP
+.B PERSIST_PAM_EXEC
+A PAM line runs
+.IR pam_exec.so .
+After its options, a command of
+.IR /usr/bin ", " /usr/sbin ", " /bin " or " /sbin
+binaries and plain names only (a
+.B logger
+hook) is MEDIUM; any other program, a temporary or hidden path, or fetched
+code, including inside a
+.B sh -c
+payload, is CRITICAL.
+.TP
+.B PERSIST_PAM_MODULE_PATH
+A PAM line loads a module by a path outside
+.IR /lib*/.../security " and " /usr/lib*/.../security :
+MEDIUM, or CRITICAL for a temporary or hidden path, a relative path or one that
+climbs with
+.BR .. .
 .TP
 .B PERSIST_MODPROBE_INSTALL
 A modprobe
