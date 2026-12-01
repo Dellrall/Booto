@@ -118,11 +118,13 @@ typedef struct {
     uint64_t cs, clusters;
 } vol_t;
 
-/* Read @p n bytes at byte @p pos of the stream described by @p r (an MFT or file runlist). */
-static bool read_stream(const vol_t *v, const ntfs_record_t *r, uint64_t pos, uint8_t *buf, size_t n) {
+/* Read up to @p n bytes at byte @p pos of the stream described by @p r (an MFT or file runlist); returns the
+ * count read, short when the runs end first. */
+static size_t read_stream(const vol_t *v, const ntfs_record_t *r, uint64_t pos, uint8_t *buf, size_t n) {
     uint64_t base = 0;
+    size_t want = n;
     for (size_t i = 0; i < r->nruns && n > 0; i++) {
-        uint64_t rlen = r->runs[i].len * v->cs;
+        uint64_t rlen = r->runs[i].len * v->cs;  // runs_fit bounds len, so neither this nor base wraps
         if (pos < base + rlen) {
             size_t take = (size_t)(base + rlen - pos < n ? base + rlen - pos : n);
             if (r->runs[i].lcn < 0) memset(buf, 0, take);
@@ -132,13 +134,17 @@ static bool read_stream(const vol_t *v, const ntfs_record_t *r, uint64_t pos, ui
         }
         base += rlen;
     }
-    return n == 0;
+    return want - n;
 }
 
+/* Real runs lie on the volume; a sparse one is capped so the byte offsets of all NTFS_MAX_RUNS runs fit in 64 bits. */
 static bool runs_fit(const vol_t *v, const ntfs_record_t *r) {
-    for (size_t i = 0; i < r->nruns; i++)
-        if (r->runs[i].lcn >= 0 && (r->runs[i].len > v->clusters || (uint64_t)r->runs[i].lcn > v->clusters - r->runs[i].len))
+    for (size_t i = 0; i < r->nruns; i++) {
+        uint64_t len = r->runs[i].len;
+        if (r->runs[i].lcn < 0 ? len > UINT64_MAX / v->cs / NTFS_MAX_RUNS
+                               : len > v->clusters || (uint64_t)r->runs[i].lcn > v->clusters - len)
             return false;
+    }
     return true;
 }
 
@@ -164,8 +170,9 @@ static int recover(const vol_t *v, int dfd, uint64_t idx, const ntfs_record_t *r
     if (r->resident) ok = write_all(fd, r->data, r->data_len);
     for (uint64_t pos = 0; ok && !r->resident && pos < size; pos += COPY_CHUNK) {
         size_t n = (size_t)(size - pos < COPY_CHUNK ? size - pos : COPY_CHUNK);
-        if (!read_stream(v, r, pos, chunk, n)) break;  // runs end before the size: keep what they hold
-        ok = write_all(fd, chunk, n);
+        size_t got = read_stream(v, r, pos, chunk, n);
+        ok = write_all(fd, chunk, got);
+        if (got < n) break;  // runs end before the size: keep what they hold
     }
     close(fd);
     if (!ok) unlinkat(dfd, name, 0);
@@ -207,7 +214,7 @@ booto_error_t ntfs_undelete(const char *dev, const char *out_dir, ntfs_undelete_
     chunk = malloc(COPY_CHUNK);
     if (dfd < 0 || !chunk) goto out;
     err = BOOTO_OK;
-    for (uint64_t i = 0; (i + 1) * rs <= mft.size && read_stream(&v, &mft, i * rs, rec, rs); i++) {
+    for (uint64_t i = 0; (i + 1) * rs <= mft.size && read_stream(&v, &mft, i * rs, rec, rs) == rs; i++) {
         res->records++;
         if (ntfs_parse_record(rec, rs, &r) != BOOTO_OK || r.in_use || r.is_dir || !r.has_data) continue;
         res->deleted++;
