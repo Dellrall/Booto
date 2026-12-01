@@ -20,6 +20,7 @@ typedef struct {
     char expected_hash[65]; /**< MD5 (dpkg, 32 hex) or SHA-256 (pacman, 64 hex) recorded by the package manager */
     char actual_hash[65];   /**< Same algorithm, on disk; "" when the file is no longer a regular file */
     char reason[48];
+    booto_severity_t severity; /**< CRITICAL for a changed program or library; MEDIUM for a config file */
 } pkg_finding_t;
 
 typedef struct {

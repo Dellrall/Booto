@@ -32,16 +32,24 @@
 
 /* RPM header tags and types (rpmtag.h) used to rebuild each file's path and digest. */
 #define RPMTAG_NAME 1000u
+#define RPMTAG_FILESTATES 1029u
+#define RPMTAG_FILEFLAGS 1037u
+#define RPMTAG_FILEVERIFYFLAGS 1045u
 #define RPMTAG_FILEDIGESTS 1035u
 #define RPMTAG_DIRINDEXES 1116u
 #define RPMTAG_BASENAMES 1117u
 #define RPMTAG_DIRNAMES 1118u
 #define RPMTAG_FILEDIGESTALGO 5011u
+#define RPM_CHAR_TYPE 1u
 #define RPM_INT32_TYPE 4u
 #define RPM_STRING_TYPE 6u
 #define RPM_STRING_ARRAY_TYPE 8u
 #define RPM_ALGO_MD5 1u
 #define RPM_ALGO_SHA256 8u
+#define RPMFILE_STATE_NORMAL 0u
+#define RPMFILE_CONFIG 0x1u
+#define RPMFILE_GHOST 0x40u
+#define RPMVERIFY_FILEDIGEST 0x1u
 
 /* Directories whose files a rootkit replaces; docs, headers and data under usr/share are not hashed. */
 static bool is_system_path(const char *rel) {
@@ -99,7 +107,7 @@ static char *read_diversions(int rootfd) {
 }
 
 static void add_finding(pkg_scan_result_t *res, const char *rel, const char *pkg, const char *expected,
-                        const char *actual, const char *reason) {
+                        const char *actual, const char *reason, booto_severity_t sev) {
     if (res->threats_detected >= MAX_PKG_THREATS) return;
     pkg_finding_t *f = &res->findings[res->threats_detected++];
     snprintf(f->file_path, sizeof(f->file_path), "/%.254s", rel);
@@ -107,14 +115,48 @@ static void add_finding(pkg_scan_result_t *res, const char *rel, const char *pkg
     snprintf(f->expected_hash, sizeof(f->expected_hash), "%.64s", expected);
     snprintf(f->actual_hash, sizeof(f->actual_hash), "%.64s", actual);
     snprintf(f->reason, sizeof(f->reason), "%.47s", reason);
-    LOG_CRITICAL("[PKG ALERT] %s: %s (package %s)", f->file_path, f->reason, f->package);
+    f->severity = sev;
+    if (sev >= SEVERITY_HIGH) LOG_CRITICAL("[PKG ALERT] %s: %s (package %s)", f->file_path, f->reason, f->package);
+    else LOG_WARN("[PKG ALERT] %s: %s (package %s)", f->file_path, f->reason, f->package);
 }
 
-static void check_file(int rootfd, const char *rel, const char *expected, const char *pkg, pkg_scan_result_t *res) {
+/* Reads the target of the symlink rel, resolving its parent directories inside the root; false if not a symlink. */
+static bool link_in_root(int rootfd, const char *rel, char *out, size_t out_len) {
+    struct open_how how = {.flags = O_PATH | O_NOFOLLOW | O_CLOEXEC, .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS};
+    int fd = (int)syscall(SYS_openat2, rootfd, rel, &how, sizeof(how));
+    if (fd < 0) return false;
+    ssize_t n = readlinkat(fd, "", out, out_len - 1);
+    close(fd);
+    if (n < 0) return false;
+    out[n] = '\0';
+    return true;
+}
+
+/* rel -> /etc/alternatives/<name> -> an absolute path outside /tmp, /var/tmp and /dev/shm with no hidden part.
+ * shortcut: only these two hops are checked; the final file is verified by the package that owns it. */
+static bool is_alternatives_link(int rootfd, const char *rel) {
+    static const char *const temp[] = {"/tmp/", "/var/tmp/", "/dev/shm/"};
+    char t[PATH_MAX], t2[PATH_MAX];
+    if (!link_in_root(rootfd, rel, t, sizeof(t)) || strncmp(t, "/etc/alternatives/", 18) != 0 || !t[18] ||
+        strchr(t + 18, '/') || t[18] == '.' || !link_in_root(rootfd, t + 1, t2, sizeof(t2)) || t2[0] != '/' ||
+        strstr(t2, "/."))
+        return false;
+    for (size_t i = 0; i < sizeof(temp) / sizeof(temp[0]); i++)
+        if (strncmp(t2, temp[i], strlen(temp[i])) == 0) return false;
+    return true;
+}
+
+/* sev grades a changed file; a symlink in place of a file stays CRITICAL. varies: the package declares the content
+ * changes at runtime (rpm %verify(not md5)), so only an unexpected symlink is reported. */
+static void check_file(int rootfd, const char *rel, const char *expected, const char *pkg, pkg_scan_result_t *res,
+                       booto_severity_t sev, bool varies) {
     int fd = open_in_root(rootfd, rel);
     if (fd < 0) {
         if (errno == ENOENT || errno == ENOTDIR) res->files_missing++;
-        else if (errno == ELOOP) add_finding(res, rel, pkg, expected, "", "replaced by a symlink");
+        else if (errno == ELOOP) {
+            if (!varies || !is_alternatives_link(rootfd, rel))
+                add_finding(res, rel, pkg, expected, "", "replaced by a symlink", SEVERITY_CRITICAL);
+        }
         else {
             res->files_unreadable++;
             LOG_WARN("Cannot open /%s: %s", rel, strerror(errno));
@@ -124,7 +166,11 @@ static void check_file(int rootfd, const char *rel, const char *expected, const 
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(fd);
-        add_finding(res, rel, pkg, expected, "", "no longer a regular file");
+        add_finding(res, rel, pkg, expected, "", "no longer a regular file", sev);
+        return;
+    }
+    if (varies) {
+        close(fd);
         return;
     }
     bool sha = strlen(expected) == 64;
@@ -151,7 +197,7 @@ static void check_file(int rootfd, const char *rel, const char *expected, const 
     char hex[65];
     for (size_t i = 0; i < dlen; i++) snprintf(hex + i * 2, 3, "%02x", digest[i]);
     res->files_checked++;
-    if (strcmp(hex, expected) != 0) add_finding(res, rel, pkg, expected, hex, "content differs from package");
+    if (strcmp(hex, expected) != 0) add_finding(res, rel, pkg, expected, hex, "content differs from package", sev);
 }
 
 /* One md5sums list: lines of "<32 lowercase hex>  <path relative to />". Malformed lines are skipped. */
@@ -190,7 +236,7 @@ static void check_list(int rootfd, int infofd, const char *name, const char *div
         const char *rel = line + 34;
         while (*rel == '/' || (rel[0] == '.' && rel[1] == '/')) rel += *rel == '/' ? 1 : 2;
         if (!is_system_path(rel) || is_diverted(diversions, rel)) continue;
-        check_file(rootfd, rel, line, pkg, res);
+        check_file(rootfd, rel, line, pkg, res, SEVERITY_CRITICAL, false);
     }
     fclose(fp);
 }
@@ -269,7 +315,7 @@ static void check_mtree(int rootfd, char *text, const char *pkg, pkg_scan_result
         char *rel = line + 2;
         mtree_unescape(rel);
         if (!is_system_path(rel)) continue;
-        check_file(rootfd, rel, digest, pkg, res);
+        check_file(rootfd, rel, digest, pkg, res, SEVERITY_CRITICAL, false);
     }
 }
 
@@ -409,6 +455,15 @@ static void check_rpm_header(int rootfd, const uint8_t *blob, size_t len, pkg_sc
     }
     size_t hex_len = algo_id == RPM_ALGO_SHA256 ? 64 : 32;
 
+    /* Optional per-file tags; one that is malformed is ignored, so every file is then verified in full. */
+    rpm_tag_t states, fflags, vflags;
+    bool has_states = rpm_find_tag(blob, len, RPMTAG_FILESTATES, RPM_CHAR_TYPE, &states) &&
+                      states.count == base.count && states.avail >= states.count;
+    bool has_fflags = rpm_find_tag(blob, len, RPMTAG_FILEFLAGS, RPM_INT32_TYPE, &fflags) &&
+                      fflags.count == base.count && fflags.avail / 4 >= fflags.count;
+    bool has_vflags = rpm_find_tag(blob, len, RPMTAG_FILEVERIFYFLAGS, RPM_INT32_TYPE, &vflags) &&
+                      vflags.count == base.count && vflags.avail / 4 >= vflags.count;
+
     const char **bases = NULL, **dirnames = NULL, **digests = NULL;
     bool ok = rpm_find_tag(blob, len, RPMTAG_DIRNAMES, RPM_STRING_ARRAY_TYPE, &dirs) &&
               rpm_find_tag(blob, len, RPMTAG_DIRINDEXES, RPM_INT32_TYPE, &idx) &&
@@ -422,13 +477,20 @@ static void check_rpm_header(int rootfd, const uint8_t *blob, size_t len, pkg_sc
             break;
         }
         if (strlen(digests[i]) != hex_len) continue; /* directories, symlinks and %ghost files carry no digest */
+        /* Not installed by this package, e.g. the i686 copy of a multilib /usr/bin file (WRONGCOLOR). */
+        if (has_states && states.data[i] != RPMFILE_STATE_NORMAL) continue;
+        uint32_t ff = has_fflags ? be32(fflags.data + (size_t)i * 4u) : 0;
+        uint32_t vf = has_vflags ? be32(vflags.data + (size_t)i * 4u) : ~0u;
+        if (ff & RPMFILE_GHOST) continue; /* created at runtime, never shipped */
+        bool varies = !(vf & RPMVERIFY_FILEDIGEST);
+        booto_severity_t sev = (ff & RPMFILE_CONFIG) || varies ? SEVERITY_MEDIUM : SEVERITY_CRITICAL;
         char path[PATH_MAX], hex[65];
         if (snprintf(path, sizeof(path), "%s%s", dirnames[d], bases[i]) >= (int)sizeof(path)) continue;
         snprintf(hex, sizeof(hex), "%s", digests[i]);
         for (char *c = hex; *c; c++) *c = (char)tolower((unsigned char)*c);
         const char *rel = path;
         while (*rel == '/') rel++;
-        if (is_system_path(rel)) check_file(rootfd, rel, hex, pkg, res);
+        if (is_system_path(rel)) check_file(rootfd, rel, hex, pkg, res, sev, varies);
     }
     if (!ok) {
         res->files_unreadable++;

@@ -15,11 +15,13 @@ Severities, lowest to highest:
 .BR CRITICAL .
 A case report's
 .B highest_severity
-is the highest one among its findings. Initramfs, preload/persistence and
-package findings carry no severity of their own and count as
+is the highest one among its findings. Initramfs and preload/persistence
+findings carry no severity of their own and count as
 .BR CRITICAL ,
 except a YARA match on an installed program, which keeps its rule's severity,
-because each one is direct evidence of tampering.
+because each one is direct evidence of tampering. Package findings carry
+their own severity (see
+.BR "PACKAGE INTEGRITY" ).
 .PP
 A HIGH or CRITICAL finding makes the verdict
 .BR THREATS ;
@@ -519,13 +521,43 @@ finding names the file, its package and the reason:
 .B content differs from package
 The file was changed after install, for example a trojaned
 .BR sshd (8).
-A config file the admin edited can also show up here.
+.B CRITICAL
+for a program or library;
+.B MEDIUM
+for a file the package marks as config (rpm
+.BR %config ),
+which the admin may have edited.
 .TP
 .B replaced by a symlink
+.BR CRITICAL .
 .TP
 .B no longer a regular file
+.B CRITICAL
+for a program or library,
+.B MEDIUM
+for a config file.
 .PP
 Missing and unreadable files are counted in the log but are not findings.
+.PP
+rpm files that the package never installed (file state other than normal,
+such as the 32-bit copy of a multilib
+.I /usr/bin
+file) and
+.B %ghost
+files are not checked. A file whose verify flags exclude the digest
+.RB ( "%verify(not md5)" ,
+for example
+.IR gconv-modules.cache )
+is not hashed, as
+.B rpm -V
+does not hash it; if it is a symlink, it must point to
+.IR /etc/alternatives/<name> ,
+which must in turn point to an absolute path outside
+.IR /tmp ,
+.I /var/tmp
+and
+.I /dev/shm
+with no hidden component, or it is reported as replaced by a symlink.
 .SH WINDOWS BOOT CHAIN
 Runs when the target root holds
 .IR Windows/System32/ntoskrnl.exe ;
