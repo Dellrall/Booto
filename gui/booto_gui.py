@@ -141,8 +141,9 @@ class BootoWindow(Gtk.ApplicationWindow):
         self.cancelled = False
         self.sev_filter = "all"
         self.selected = None
-        self.set_default_size(1280, 860)
-        self.set_size_request(1000, 700)
+        self.set_icon_name("security-high")
+        self.set_default_size(1200, 740)
+        self.set_size_request(900, 600)
 
         self.build_header()
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=12)
@@ -176,7 +177,7 @@ class BootoWindow(Gtk.ApplicationWindow):
 
     # ---------- header ----------
     def build_header(self):
-        hb = Gtk.HeaderBar(show_close_button=False)
+        hb = Gtk.HeaderBar(show_close_button=True)
         hb.set_title("Booto")
         hb.set_subtitle("Offline rootkit & bootkit scanner" + ("  (demo: mock drives)" if self.mock else ""))
         self.header = hb
