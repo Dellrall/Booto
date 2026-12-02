@@ -44,6 +44,7 @@ Run `make test` before every commit; `make asan` and `make zoo` before a PR that
 
 - One commit per change, one PR per session or phase; PRs merge with `gh pr merge --rebase`. Fix a broken commit with a fixup into that commit.
 - Conventional commit subjects: `feat(tui):`, `fix(iso):`, `docs:`.
+- Do not add AI attribution trailers or footers (no `Co-Authored-By:` lines for Claude/AI in commits, and no `Generated with Claude Code` or similar lines in PR descriptions).
 - Every user-visible change adds a line under `## [Unreleased]` in `CHANGELOG.md`.
 - Release: rename `[Unreleased]` to `[X.Y.Z-beta] - <date>`, update the README milestone table, commit `docs: release X.Y.Z-beta`, push tag `vX.Y.Z-beta`. The tag triggers `.github/workflows/iso-builder.yml`, which builds the ISO and publishes the release from the changelog section.
 - Versions carry `-beta` until validated on real hardware against real samples. Fixes bump the patch number; features bump the minor.
