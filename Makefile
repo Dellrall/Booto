@@ -49,7 +49,7 @@ TEST_BINS = $(patsubst $(TESTDIR)/%.c, $(BUILDDIR)/%, $(TEST_SOURCES))
 
 TARGET = $(BINDIR)/booto
 
-.PHONY: all clean test run version iso dry-run asan fuzz coverage zoo
+.PHONY: all clean test test-gui run version iso dry-run asan fuzz coverage zoo
 
 all: version $(TARGET)
 
@@ -94,7 +94,12 @@ test: version $(TARGET) $(TEST_BINS)
 		$$t || exit 1; \
 	done
 	@scripts/check_man.sh
+	@$(MAKE) --no-print-directory test-gui
 	@echo "All tests passed successfully!"
+
+# GUI core tests need only python3; no bytecode so the tree stays clean.
+test-gui:
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_booto_gui.py' -v
 
 $(BUILDDIR)/zoo_mkpe: $(TESTDIR)/zoo/mkpe.c $(TESTDIR)/pe_fixture.h $(TESTDIR)/hive_fixture.h $(OBJECTS) | $(BUILDDIR)
 	$(CC) $(CFLAGS) $(INCLUDES) $< $(OBJECTS) $(LDFLAGS) $(LDLIBS) -o $@
