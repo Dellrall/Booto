@@ -79,7 +79,7 @@ rm -rf "${ROOTFS_DIR}/tmp/booto-src"
 in_chroot apt-get -y purge ${BUILD_DEPS}
 in_chroot apt-get -y --purge autoremove
 # Default boot mode: a minimal XFCE desktop running booto-gui. No recommends: they pull in automounters.
-DESKTOP_PKGS="xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-video-vesa xserver-xorg-input-libinput xinit x11-xserver-utils dbus-x11 xfwm4 xfce4-panel xfce4-session xfce4-settings xfdesktop4 xfce4-terminal thunar mousepad adwaita-icon-theme fonts-dejavu-core python3-gi gir1.2-gtk-3.0"
+DESKTOP_PKGS="xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-video-vesa xserver-xorg-input-libinput xinit x11-xserver-utils dbus-x11 xfwm4 xfce4-panel xfce4-session xfce4-settings xfdesktop4 xfce4-terminal thunar mousepad adwaita-icon-theme gnome-themes-extra fonts-dejavu-core python3-gi gir1.2-gtk-3.0"
 in_chroot apt-get install -y --no-install-recommends ${DESKTOP_PKGS}
 # Forensic gate: an automounter would mount a suspect partition the moment the desktop sees it.
 for bad in udisks2 gvfs gvfs-daemons gvfs-backends thunar-volman; do
@@ -156,7 +156,14 @@ printf '[Daemon]\nTheme=booto\nDeviceTimeout=2\n' > "${ROOTFS_DIR}/etc/plymouth/
 chroot "${ROOTFS_DIR}" update-initramfs -u
 # XFCE desktop for root (the live user): settings, panel launchers, desktop icons and booto-gui autostart.
 XFCONF_DIR="${ROOTFS_DIR}/root/.config/xfce4/xfconf/xfce-perchannel-xml"
-install -d -m 755 "${XFCONF_DIR}" "${ROOTFS_DIR}/root/Desktop" "${ROOTFS_DIR}/root/.config/autostart"
+install -d -m 755 "${XFCONF_DIR}" "${ROOTFS_DIR}/root/Desktop" "${ROOTFS_DIR}/root/.config/autostart" "${ROOTFS_DIR}/root/.config/gtk-3.0"
+cat << 'GTKCFG' > "${ROOTFS_DIR}/root/.config/gtk-3.0/settings.ini"
+[Settings]
+gtk-theme-name=Adwaita-dark
+gtk-application-prefer-dark-theme=1
+gtk-icon-theme-name=Adwaita
+gtk-font-name=DejaVu Sans 10
+GTKCFG
 install -m 644 "${REPO_ROOT}"/assets/xfce/*.xml "${XFCONF_DIR}/"
 install -m 755 "${REPO_ROOT}/assets/xfce/xinitrc" "${ROOTFS_DIR}/root/.xinitrc"
 for app in booto-gui booto-tui booto-reports booto-manual; do
