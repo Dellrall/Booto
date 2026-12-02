@@ -435,7 +435,8 @@ booto_error_t uefi_inspect_efi_file(const char *efi_path, uefi_scan_result_t *re
 
     if (pe.authenticode_state == AUTHENTICODE_HASH_MISMATCH) {
         add_uefi_threat(result,
-                        "Tampered Signed EFI Image",
+                        ext_is_efi(base) ? "Tampered Signed EFI Image"
+                                         : "Signed Non-EFI Image Hash Mismatch",
                         efi_path,
                         pe.sha256,
                         "UEFI_AUTHENTICODE_HASH_MISMATCH",

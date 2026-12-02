@@ -599,19 +599,26 @@ static void test_shim_vendor_signer(void) {
     TEST_PASS("test_shim_vendor_signer");
 }
 
-/* Severity of rule on a one-file scan of b written as name, or -1 when not reported. */
-static int rule_severity(const char *name, const uint8_t *b, size_t len, const char *rule) {
+/* Scan b written as name and return the finding matching rule (or NULL). */
+static const uefi_threat_finding_t *rule_finding(const char *name, const uint8_t *b, size_t len, const char *rule,
+                                                 uefi_scan_result_t *res) {
     char dir[] = "/tmp/booto_sev_XXXXXX", cmd[64];
-    if (!mkdtemp(dir)) return -1;
+    memset(res, 0, sizeof(*res));
+    if (!mkdtemp(dir)) return NULL;
     write_pe(dir, name, b, len);
-    uefi_scan_result_t res;
-    memset(&res, 0, sizeof(res));
-    uefi_inspect_esp_directory(dir, &res);
+    uefi_inspect_esp_directory(dir, res);
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     if (system(cmd) != 0) perror("rm");
-    for (int i = 0; i < res.bootkits_detected; i++)
-        if (strcmp(res.findings[i].rule_id, rule) == 0) return (int)res.findings[i].severity;
-    return -1;
+    for (int i = 0; i < res->bootkits_detected; i++)
+        if (strcmp(res->findings[i].rule_id, rule) == 0) return &res->findings[i];
+    return NULL;
+}
+
+/* Severity of rule on a one-file scan of b written as name, or -1 when not reported. */
+static int rule_severity(const char *name, const uint8_t *b, size_t len, const char *rule) {
+    uefi_scan_result_t res;
+    const uefi_threat_finding_t *f = rule_finding(name, b, len, rule, &res);
+    return f ? (int)f->severity : -1;
 }
 
 static void test_real_hardware_false_positives(void) {
@@ -642,10 +649,15 @@ static void test_real_hardware_false_positives(void) {
 
     len = sign_pe(b, sizeof(b));
     b[0x250] ^= 0x01;
-    ASSERT_INT_EQ(rule_severity("EFI/BOOT/BOOTX64.EFI", b, len, "UEFI_AUTHENTICODE_HASH_MISMATCH"), SEVERITY_CRITICAL,
-                  "Patched signed .efi loader is CRITICAL");
-    ASSERT_INT_EQ(rule_severity("EFI/Dell/BIOS/BIOS_CUR.rcv", b, len, "UEFI_AUTHENTICODE_HASH_MISMATCH"), SEVERITY_MEDIUM,
-                  "Dell .rcv recovery capsule failing the hash is MEDIUM");
+    uefi_scan_result_t res;
+    const uefi_threat_finding_t *f = rule_finding("EFI/BOOT/BOOTX64.EFI", b, len, "UEFI_AUTHENTICODE_HASH_MISMATCH", &res);
+    ASSERT_TRUE(f != NULL && f->severity == SEVERITY_CRITICAL &&
+                strcmp(f->threat_name, "Tampered Signed EFI Image") == 0,
+                "Patched signed .efi loader is CRITICAL with tampered title");
+    f = rule_finding("EFI/Dell/BIOS/BIOS_CUR.rcv", b, len, "UEFI_AUTHENTICODE_HASH_MISMATCH", &res);
+    ASSERT_TRUE(f != NULL && f->severity == SEVERITY_MEDIUM &&
+                strcmp(f->threat_name, "Signed Non-EFI Image Hash Mismatch") == 0,
+                "Dell .rcv recovery capsule failing the hash is MEDIUM with non-EFI title");
     TEST_PASS("test_real_hardware_false_positives");
 }
 
