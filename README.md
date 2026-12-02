@@ -16,6 +16,7 @@ Built with **C11**, Booto runs from a trusted Debian Live USB environment so the
 ## Key Features
 
 - **Amnesic Live OS (Debian 12 Base)**: Runs 100% in RAM (`SquashFS` + `OverlayFS`) with zero host disk tampering. Boots with Secure Boot on (Debian's signed shim, GRUB and kernel) or off, and carries Debian's security updates.
+- **Two Boot Modes**: the default GRUB entry, **Graphical Desktop**, starts a minimal XFCE desktop (no compositor, so it runs on i915, modesetting, fbdev or vesa) with `booto-gui` open and panel launchers for the Booto TUI, the reports and a terminal. **Console TUI Only** (`booto.mode=tui`) never starts X. When X fails to start, the console TUI starts instead. From the console TUI, `F10` then `G` opens the desktop. The desktop has no automounter (the ISO build fails if `udisks2`, `gvfs` or `thunar-volman` gets in) and no drive icons, so only Booto ever mounts a suspect disk, and only read-only.
 - **Report Storage on the USB (`BOOTO_DATA`)**: reports, logs and custom rules persist on a partition of the stick, LUKS2-encrypted (passphrase asked when the TUI starts) or plain ext4 (mounted without asking). Booto only uses the partition on the stick it booted from.
 - **Dual-Partition USB Setup Utility (`scripts/setup_usb.sh`)**: One-command installer creating the Amnesic Live bootloader partition and the report partition, with or without a passphrase. Written raw instead (`dd`, Rufus DD mode, caligula, Etcher)? `F4` in Booto runs `booto-storage create` to add the report partition from inside the live system, like Tails.
 - **Zellij-Inspired Movable TUI**: Raw termios/ANSI terminal interface (no ncurses) with a Binary Space Partitioning (BSP) window manager supporting movable, resizable, and zoomable panes.
@@ -179,7 +180,7 @@ These numbers cover synthetic look-alikes only: one or two cases per engine, no 
 | `F5` | **Start Scan** | Trigger forensic scanning sequence |
 | `F6` | **Export Report** | Export JSON & Markdown case reports with SHA-256 checksums |
 | `F7` | **Quarantine** | Toggle export of flagged files to a password-locked ZIP (ZipCrypto, password `infected`) on report storage. The password stops accidental opening and antivirus deletion; it is not confidentiality |
-| `F10` / `q` | **Exit** | Gracefully shutdown TUI and restore terminal |
+| `F10` / `q` | **Exit** | Power off, reboot, root shell or quit; on a Console TUI Only boot, `G` opens the graphical desktop |
 
 The TUI draws with line and symbol glyphs that exist in the Linux console's default (CP437) font, using only the 16 standard colours, so it looks the same on a bare VT as in a terminal emulator. On a terminal without those glyphs (for example some serial consoles), start it with `BOOTO_ASCII=1 booto` to draw plain ASCII instead.
 

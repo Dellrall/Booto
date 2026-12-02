@@ -207,6 +207,11 @@ static int modal_key(int x, int y, int end, const char *key, const char *label, 
     return x;
 }
 
+#define BOOTO_DESKTOP "/usr/local/bin/booto-desktop"
+
+/* Live ISO booted with booto.mode=tui: the console TUI can hand over to the XFCE desktop. */
+static bool desktop_available(void) { return !getenv("DISPLAY") && access(BOOTO_DESKTOP, X_OK) == 0; }
+
 static void render_exit_modal(tui_app_state_t *app, int rows, int cols) {
     int mx, my, mw;
     if (app->exit_confirm) {
@@ -218,7 +223,8 @@ static void render_exit_modal(tui_app_state_t *app, int rows, int cols) {
         modal_key(x + 3, my + 4, end, " Esc ", " Back", KEY_ESC);
         return;
     }
-    modal_frame(rows, cols, 40, 9, "Exit", &mx, &my, &mw);
+    bool desktop = desktop_available();
+    modal_frame(rows, cols, 40, desktop ? 10 : 9, "Exit", &mx, &my, &mw);
     int end = mx + mw - 2;
     static const struct {
         const char *key;
@@ -230,14 +236,17 @@ static void render_exit_modal(tui_app_state_t *app, int rows, int cols) {
         {" P ", "Power off", 2, KEY_CHAR, 'p'},
         {" R ", "Reboot", 3, KEY_CHAR, 'r'},
         {" S ", "Open a root shell", 4, KEY_CHAR, 's'},
+        {" G ", "Graphical desktop", 5, KEY_CHAR, 'g'},
         {" Esc ", "Back to Booto", 6, KEY_ESC, 0},
     };
     for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
+        if (items[i].ch == 'g' && !desktop) continue;
+        int dy = items[i].dy + (desktop && items[i].type == KEY_ESC);
         int x = mx + 3;
-        put_clip(&x, my + items[i].dy, end, items[i].key, A_KEYCAP);
+        put_clip(&x, my + dy, end, items[i].key, A_KEYCAP);
         x = mx + 3 + 7; /* labels aligned after the widest keycap (" Esc ") */
-        put_clip(&x, my + items[i].dy, end, items[i].label, A_TEXT);
-        term_add_click_zone(mx + 3, x, my + items[i].dy, items[i].type, items[i].ch);
+        put_clip(&x, my + dy, end, items[i].label, A_TEXT);
+        term_add_click_zone(mx + 3, x, my + dy, items[i].type, items[i].ch);
     }
 }
 
@@ -452,7 +461,7 @@ static void render_help_modal(int rows, int cols) {
         {"F3", "Unlock an encrypted drive (read-only)"}, {"F6", "Save the report"},
         {"F4", "Booto storage: where reports are kept"}, {"1 2 3 4", "Panes, Findings, Firmware, Evidence pages"},
         {"f  /", "Findings: show only MEDIUM or HIGH; search by word"}, {"E", "Expert view: engines, log, pane layout"},
-        {"Mouse", "Click to select, double-click to open, wheel to scroll"}, {"F10", "Power off, reboot, shell or quit"},
+        {"Mouse", "Click to select, double-click to open, wheel to scroll"}, {"F10", "Power off, reboot, shell, desktop or quit"},
         {"Root shell", "booto --acquire / --undelete / --hashlist (page 4)"},
     };
     enum { N = (int)(sizeof(keys) / sizeof(keys[0])) };
@@ -792,6 +801,7 @@ int tui_app_run(booto_context_t *ctx) {
     tui_app_state_init(&app, ctx);
     app.wm = wm_tree_create_simple(cols, rows);
     wm_tree_t *other_wm = wm_tree_create_default(cols, rows); /* the layout E switches to */
+    bool start_desktop = false; /* F10 then G: hand the console over to booto-desktop on exit */
     if (ctx && ctx->start_expert) {
         wm_tree_t *t = app.wm;
         app.wm = other_wm;
@@ -907,6 +917,9 @@ int tui_app_run(booto_context_t *ctx) {
                     app.show_exit_modal = false;
                     if (!run_shell(NULL)) app.running = false;
                 } else if (event.type == KEY_CHAR && (event.ch == 'q' || event.ch == 'Q')) {
+                    app.running = false;
+                } else if (event.type == KEY_CHAR && (event.ch == 'g' || event.ch == 'G') && desktop_available()) {
+                    start_desktop = true; /* exec'd after the same cleanup as q */
                     app.running = false;
                 } else if (event.type == KEY_ESC || event.type == KEY_F10 || (event.type == KEY_CHAR && (event.ch == 'c' || event.ch == 'C'))) {
                     app.show_exit_modal = false;
@@ -1274,5 +1287,10 @@ int tui_app_run(booto_context_t *ctx) {
     free(app.last_scan);
     pthread_mutex_destroy(&app.log_lock);
     term_shutdown();
+    if (start_desktop) {
+        logger_shutdown();
+        execl(BOOTO_DESKTOP, "booto-desktop", (char *)NULL);
+        fprintf(stderr, "booto: cannot start %s: %s\n", BOOTO_DESKTOP, strerror(errno));
+    }
     return 0;
 }
