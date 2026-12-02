@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - TUI options `--no-mouse` (or `BOOTO_NO_MOUSE=1`) for keyboard-only use: no mouse tracking and no console pointer, so the terminal's own text selection works; `--expert` opens in the Expert view instead of the Simple view.
+- `--list-drives` prints the drives as one JSON object on stdout for front ends such as booto-gui (`dev`, `name`, `fs_type`, `size`, `size_bytes`, `label`, `uuid`, `is_target`, `is_boot_media`, `is_removable`, `is_encrypted`, `kind`), with the same default target and drive kind as the TUI; `-m` adds the mock drives.
 
 ## [1.12.4-beta] - 2026-12-02
 

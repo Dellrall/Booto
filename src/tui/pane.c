@@ -974,3 +974,62 @@ bool pane_handle_input(wm_node_t *node, const input_event_t *event, tui_app_stat
 
     return false;
 }
+
+/* Length of the well-formed UTF-8 sequence at p (2-4), or 0. */
+static int utf8_len(const unsigned char *p) {
+    unsigned char c = p[0], lo = 0x80, hi = 0xBF;
+    int n = (c >= 0xC2 && c <= 0xDF) ? 2 : (c >= 0xE0 && c <= 0xEF) ? 3 : (c >= 0xF0 && c <= 0xF4) ? 4 : 0;
+    if (c == 0xE0) lo = 0xA0;      /* no overlong forms */
+    else if (c == 0xED) hi = 0x9F; /* no surrogates */
+    else if (c == 0xF0) lo = 0x90;
+    else if (c == 0xF4) hi = 0x8F; /* nothing past U+10FFFF */
+    if (n == 0 || p[1] < lo || p[1] > hi) return 0;
+    for (int i = 2; i < n; i++)
+        if (p[i] < 0x80 || p[i] > 0xBF) return 0;
+    return n;
+}
+
+/* s as a JSON string. Labels come from disk bytes: ", \ and control bytes are escaped, bad UTF-8 becomes U+FFFD. */
+static void json_put_string(FILE *fp, const char *s) {
+    fputc('"', fp);
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        int n;
+        if (*p == '"' || *p == '\\') fprintf(fp, "\\%c", *p);
+        else if (*p < 0x20 || *p == 0x7F) fprintf(fp, "\\u%04x", *p);
+        else if (*p < 0x80) fputc(*p, fp);
+        else if ((n = utf8_len(p)) > 0) p += fwrite(p, 1, (size_t)n, fp) - 1;
+        else fputs("\\ufffd", fp);
+    }
+    fputc('"', fp);
+}
+
+void pane_write_drives_json(FILE *fp, const disk_discovery_result_t *res) {
+    drive_item_t d[MAX_DISCOVERED_PARTITIONS];
+    int n = res->count < 0 ? 0 : res->count > MAX_DISCOVERED_PARTITIONS ? MAX_DISCOVERED_PARTITIONS : res->count;
+    for (int i = 0; i < n; i++) {
+        const disk_partition_t *p = &res->partitions[i];
+        memset(&d[i], 0, sizeof(d[i]));
+        snprintf(d[i].name, sizeof(d[i].name), "%s", p->dev_path);
+        snprintf(d[i].fs_type, sizeof(d[i].fs_type), "%s", p->fs_type);
+        d[i].is_boot_media = p->is_boot_media;
+    }
+    int pick = pane_pick_target(d, n < MAX_DRIVES ? n : MAX_DRIVES); /* the TUI lists the first MAX_DRIVES */
+    fputs("{\"drives\":[", fp);
+    for (int i = 0; i < n; i++) {
+        const disk_partition_t *p = &res->partitions[i];
+        fputs(i ? ",\n{" : "\n{", fp);
+        fputs("\"dev\":", fp), json_put_string(fp, p->dev_path);
+        fputs(",\"name\":", fp), json_put_string(fp, p->name);
+        fputs(",\"fs_type\":", fp), json_put_string(fp, p->fs_type);
+        fputs(",\"size\":", fp), json_put_string(fp, p->size_str);
+        fprintf(fp, ",\"size_bytes\":%llu", (unsigned long long)p->size_bytes);
+        fputs(",\"label\":", fp), json_put_string(fp, p->label);
+        fputs(",\"uuid\":", fp), json_put_string(fp, p->uuid);
+        fprintf(fp, ",\"is_target\":%s,\"is_boot_media\":%s,\"is_removable\":%s,\"is_encrypted\":%s",
+                i == pick ? "true" : "false", p->is_boot_media ? "true" : "false", p->is_removable ? "true" : "false",
+                strcasecmp(p->fs_type, "crypto_LUKS") == 0 || strcasecmp(p->fs_type, "BitLocker") == 0 ? "true" : "false");
+        fputs(",\"kind\":", fp), json_put_string(fp, pane_drive_kind(&d[i]));
+        fputc('}', fp);
+    }
+    fputs("\n]}\n", fp);
+}

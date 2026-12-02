@@ -19,6 +19,7 @@
 #include "forensic_scan.h"
 #include "rules_loader.h"
 #include "tui/tui_app.h"
+#include "tui/pane.h"
 
 #include <getopt.h>
 #include <stdio.h>
@@ -73,6 +74,7 @@ static void print_help(const char *prog_name) {
     printf("      --no-mouse             TUI: keyboard only; no mouse tracking, so the terminal's own text\n");
     printf("                             selection works (also BOOTO_NO_MOUSE=1)\n");
     printf("      --expert               TUI: open in the Expert view (engines, log, pane layout)\n");
+    printf("      --list-drives          Print the drives as one JSON object on stdout and exit (with -m: mock drives)\n");
     printf("  -t, --target <dev>         Raw block device to scan (mounted read-only)\n");
     printf("  -s, --scan-dir <path>      Specify local rootfs path to inspect\n");
     printf("  -p, --persistence-dir <dir>Write JSON+Markdown case reports to <dir>\n");
@@ -417,6 +419,7 @@ int main(int argc, char *argv[]) {
     booto_context_init(&ctx);
     const char *no_mouse = getenv("BOOTO_NO_MOUSE");
     ctx.no_mouse = no_mouse && strcmp(no_mouse, "1") == 0;
+    bool list_drives = false;
 
     static struct option long_options[] = {
         {"help",            no_argument,       0, 'h'},
@@ -444,6 +447,7 @@ int main(int argc, char *argv[]) {
         {"notes",           required_argument, 0, 'O'},
         {"no-mouse",        no_argument,       0, 'M'},
         {"expert",          no_argument,       0, 'X'},
+        {"list-drives",     no_argument,       0, 'J'},
         {0, 0, 0, 0}
     };
 
@@ -538,10 +542,22 @@ int main(int argc, char *argv[]) {
             case 'X':
                 ctx.start_expert = true;
                 break;
+            case 'J':
+                list_drives = true;
+                break;
             default:
                 print_help(argv[0]);
                 return 1;
         }
+    }
+
+    if (list_drives) { /* for booto-gui: stdout carries only the JSON, logs go to stderr */
+        disk_discovery_result_t *res = calloc(1, sizeof(*res));
+        if (!res) return 2;
+        if (disk_discover_partitions(res, ctx.mock_drives) != BOOTO_OK) res->count = 0;
+        pane_write_drives_json(stdout, res);
+        free(res);
+        return fflush(stdout) == 0 ? 0 : 2;
     }
 
     logger_init(ctx.verbose ? LOG_LEVEL_DEBUG : LOG_LEVEL_INFO, NULL);
