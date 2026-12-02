@@ -27,6 +27,8 @@ class DesktopAssets(unittest.TestCase):
     def test_no_compositor_and_no_mount_icons(self):
         self.assertEqual(prop("xfwm4", "general/use_compositing"), "false")
         self.assertEqual(prop("thunar", "misc-volume-management"), "false")
+        self.assertEqual(prop("xfce4-panel", "panels/dark-mode"), "true")
+        self.assertEqual(prop("xfce4-panel", "panels/panel-1/background-style"), "1")
         for icon in ("show-removable", "show-filesystem", "show-home", "show-trash"):
             self.assertEqual(prop("xfce4-desktop", "desktop-icons/file-icons/" + icon), "false", icon)
 
