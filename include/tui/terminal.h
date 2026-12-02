@@ -110,13 +110,16 @@ typedef struct {
 } input_event_t;
 
 /**
- * @brief Initialize terminal in raw mode, enabling mouse tracking.
+ * @brief Initialize terminal in raw mode, enabling mouse tracking unless term_set_mouse_enabled(false).
  *
  * Installs SIGWINCH plus fatal-signal handlers (TERM/HUP/INT/QUIT/SEGV/BUS/ABRT/FPE)
  * and an atexit hook that restore the terminal; term_shutdown() reinstates the
  * previous signal dispositions.
  */
 int term_init(void);
+
+/** Call before term_init(): false = keyboard only (no mouse tracking, no evdev pointers, mouse reports dropped). */
+void term_set_mouse_enabled(bool on);
 
 /** Decodes one complete CSI sequence s[0..len) (ESC '[' ... final) into event; leaves KEY_NONE if unknown. */
 void term_parse_csi(const unsigned char *s, size_t len, input_event_t *event);

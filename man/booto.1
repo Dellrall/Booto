@@ -101,6 +101,18 @@ without touching any disk.
 .BR \-m ", " \-\-mock\-drives
 Show virtual drives in the TUI. For testing the interface without real disks.
 .TP
+.B \-\-no\-mouse
+TUI: keyboard only. Booto turns on no mouse tracking and opens no console
+pointer device, so the terminal's own text selection keeps working; mouse
+reports that still arrive are ignored. Setting
+.B BOOTO_NO_MOUSE=1
+in the environment does the same.
+.TP
+.B \-\-expert
+TUI: open in the Expert view (engines, log and pane layout) instead of the
+Simple view.
+E switches between the two views.
+.TP
 .BR \-t ", " \-\-target " \fIdev\fR"
 Raw block device to scan, for example
 .IR /dev/sda .
@@ -603,6 +615,12 @@ When set to
 draw the banner with
 .B #
 instead of block characters.
+.TP
+.B BOOTO_NO_MOUSE
+When set to
+.BR 1 ,
+run the TUI keyboard only, as with
+.BR \-\-no\-mouse .
 .TP
 .B NO_COLOR
 When set, print no colors.

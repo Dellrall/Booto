@@ -26,7 +26,9 @@
 
 /* Disable mouse tracking, reset attributes, show cursor, leave alternate screen. */
 static const char RESTORE_SEQ[] = "\033[?1006l\033[?1003l\033[?1002l\033[?1000l\033[0m\033[?25h\033[?1049l";
-static const char ENTER_SEQ[] = "\033[?1049h\033[?25l\033[?1000h\033[?1002h\033[?1003h\033[?1006h"; /* 1003: hover motion too */
+static const char ENTER_SEQ[] = "\033[?1049h\033[?25l";
+static const char MOUSE_SEQ[] = "\033[?1000h\033[?1002h\033[?1003h\033[?1006h"; /* 1003: hover motion too */
+static bool g_mouse_enabled = true;
 
 static struct termios g_orig_termios;
 static bool g_raw_active = false;
@@ -211,14 +213,17 @@ int term_init(void) {
     g_pending_len = 0;
 
     ssize_t w = write(STDOUT_FILENO, ENTER_SEQ, sizeof(ENTER_SEQ) - 1);
+    if (g_mouse_enabled) w = write(STDOUT_FILENO, MOUSE_SEQ, sizeof(MOUSE_SEQ) - 1);
     (void)w;
 
     update_dimensions();
     /* Only on a Linux console: grabbing in a desktop terminal or over SSH would steal the machine's own pointer. */
     char kb;
-    g_abs_count = ioctl(STDIN_FILENO, KDGKBTYPE, &kb) == 0 ? evdev_ptr_open_all(g_abs, MAX_ABS_PTRS) : 0;
+    g_abs_count = g_mouse_enabled && ioctl(STDIN_FILENO, KDGKBTYPE, &kb) == 0 ? evdev_ptr_open_all(g_abs, MAX_ABS_PTRS) : 0;
     return 0;
 }
+
+void term_set_mouse_enabled(bool on) { g_mouse_enabled = on; }
 
 void term_shutdown(void) {
     if (!g_raw_active) return;
@@ -571,6 +576,7 @@ void term_present(void) {
 /* Decodes a complete CSI sequence s[0..len) (ESC '[' params final, len >= 3); leaves KEY_NONE if unknown. */
 /* Mouse button code (+32 motion, +64 wheel, bit 0 of a wheel = down) -> event; motion is a drag only with the left button held. */
 static void mouse_event(int btn, bool release, int x, int y, input_event_t *event) {
+    if (!g_mouse_enabled) return; /* a stray report (gpm, a terminal that ignored the mode reset) is not a key */
     g_ptr_x = x; /* every report moves the hover cell, including button-less motion (mode 1003) */
     g_ptr_y = y;
     if (btn & 32) g_ptr_moves = true;
