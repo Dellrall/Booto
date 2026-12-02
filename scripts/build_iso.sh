@@ -78,7 +78,27 @@ install -m 755 "${ROOTFS_DIR}/tmp/booto-src/bin/booto" "${ROOTFS_DIR}/usr/local/
 rm -rf "${ROOTFS_DIR}/tmp/booto-src"
 in_chroot apt-get -y purge ${BUILD_DEPS}
 in_chroot apt-get -y --purge autoremove
+# Default boot mode: a minimal XFCE desktop running booto-gui. No recommends: they pull in automounters.
+DESKTOP_PKGS="xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-video-vesa xserver-xorg-input-libinput xinit x11-xserver-utils dbus-x11 xfwm4 xfce4-panel xfce4-session xfce4-settings xfdesktop4 xfce4-terminal thunar mousepad adwaita-icon-theme fonts-dejavu-core python3-gi gir1.2-gtk-3.0"
+in_chroot apt-get install -y --no-install-recommends ${DESKTOP_PKGS}
+# Forensic gate: an automounter would mount a suspect partition the moment the desktop sees it.
+for bad in udisks2 gvfs gvfs-daemons gvfs-backends thunar-volman; do
+    if in_chroot dpkg-query -W -f='${Status}' "$bad" 2>/dev/null | grep -q "install ok installed"; then
+        echo "[-] Error: automounter $bad must not be in the live ISO."
+        exit 1
+    fi
+done
 in_chroot apt-get clean
+# booto-gui and the desktop launchers; the X session and XFCE settings go in with the data files below.
+install -d -m 755 "${ROOTFS_DIR}/usr/local/share/booto/gui"
+install -m 755 "${REPO_ROOT}/gui/booto_gui.py" "${ROOTFS_DIR}/usr/local/share/booto/gui/"
+install -m 644 "${REPO_ROOT}/gui/booto_gui_core.py" "${REPO_ROOT}/gui/booto_gui.css" "${ROOTFS_DIR}/usr/local/share/booto/gui/"
+ln -sf /usr/local/share/booto/gui/booto_gui.py "${ROOTFS_DIR}/usr/local/bin/booto-gui"
+install -m 644 "${REPO_ROOT}/assets/plymouth/logo.png" "${ROOTFS_DIR}/usr/local/share/booto/logo.png"
+install -m 755 "${REPO_ROOT}/assets/xfce/booto-desktop" "${REPO_ROOT}/assets/xfce/booto-reports" "${ROOTFS_DIR}/usr/local/bin/"
+in_chroot python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' ||
+    { echo "[-] Error: GTK 3 for Python does not load in the live system."; exit 1; }
+in_chroot /usr/local/bin/booto-gui --help > /dev/null || { echo "[-] Error: booto-gui does not start."; exit 1; }
 # Secure Boot: Debian's shim (signed by Microsoft) loads Debian's signed GRUB, which checks Debian's signed kernel.
 # With Secure Boot off shim runs the same GRUB unchecked, so one chain boots both ways.
 SIGNED_DIR="${WORK_DIR}/signed"
@@ -90,7 +110,9 @@ if in_chroot ldd /usr/local/bin/booto | grep -q "not found"; then
     exit 1
 fi
 # Every program booto runs at scan time (grep execlp/execvp in src/ when adding one).
-for tool in bash cryptsetup vgchange lvs pvs xz gzip zstd lz4 bzip2 flashrom systemctl man vi nano sgdisk partx wipefs mkfs.ext4 udevadm; do
+# Then everything the desktop session runs (assets/xfce).
+for tool in bash cryptsetup vgchange lvs pvs xz gzip zstd lz4 bzip2 flashrom systemctl man vi nano sgdisk partx wipefs mkfs.ext4 udevadm \
+            booto-gui booto-desktop booto-reports startx Xorg xsetroot xrandr xfconf-query dbus-launch startxfce4 thunar xfce4-terminal; do
     in_chroot sh -c "command -v ${tool}" > /dev/null || { echo "[-] Error: live system lacks ${tool}."; exit 1; }
 done
 # Unmount before the rootfs is squashed, or the host's /proc, /sys and /dev end up in the image.
@@ -132,6 +154,22 @@ install -m 644 "${REPO_ROOT}"/assets/plymouth/* "${ROOTFS_DIR}/usr/share/plymout
 echo "i915" >> "${ROOTFS_DIR}/etc/initramfs-tools/modules"
 printf '[Daemon]\nTheme=booto\nDeviceTimeout=2\n' > "${ROOTFS_DIR}/etc/plymouth/plymouthd.conf"
 chroot "${ROOTFS_DIR}" update-initramfs -u
+# XFCE desktop for root (the live user): settings, panel launchers, desktop icons and booto-gui autostart.
+XFCONF_DIR="${ROOTFS_DIR}/root/.config/xfce4/xfconf/xfce-perchannel-xml"
+install -d -m 755 "${XFCONF_DIR}" "${ROOTFS_DIR}/root/Desktop" "${ROOTFS_DIR}/root/.config/autostart"
+install -m 644 "${REPO_ROOT}"/assets/xfce/*.xml "${XFCONF_DIR}/"
+install -m 755 "${REPO_ROOT}/assets/xfce/xinitrc" "${ROOTFS_DIR}/root/.xinitrc"
+for app in booto-gui booto-tui booto-reports booto-manual; do
+    install -m 755 "${REPO_ROOT}/assets/xfce/${app}.desktop" "${ROOTFS_DIR}/usr/share/applications/"
+    install -m 755 "${REPO_ROOT}/assets/xfce/${app}.desktop" "${ROOTFS_DIR}/root/Desktop/"
+done
+install -m 644 "${REPO_ROOT}/assets/xfce/booto-gui.desktop" "${ROOTFS_DIR}/root/.config/autostart/"
+# Panel launcher N reads its item from launcher-N (plugin ids in xfce4-panel.xml).
+n=1
+for item in booto-gui.desktop booto-tui.desktop booto-reports.desktop xfce4-terminal.desktop; do
+    install -D -m 644 "${ROOTFS_DIR}/usr/share/applications/${item}" "${ROOTFS_DIR}/root/.config/xfce4/panel/launcher-${n}/${item}"
+    n=$((n + 1))
+done
 
 # Configure Hostname and Network
 echo "booto-live" > "${ROOTFS_DIR}/etc/hostname"
@@ -140,14 +178,18 @@ cat << 'SYSCONFIG' > "${ROOTFS_DIR}/etc/hosts"
 127.0.1.1   booto-live
 SYSCONFIG
 
-# Configure Autologin on TTY1 to directly launch Booto TUI and drop to bash on exit
+# Autologin on TTY1: the XFCE desktop with booto-gui (booto-desktop falls back to the TUI when X fails),
+# or only the console TUI when booted with booto.mode=tui; bash once either exits.
+# No $ in ExecStart: systemd would expand it.
 mkdir -p "${ROOTFS_DIR}/etc/systemd/system/getty@tty1.service.d"
 cat << 'SYSCONFIG' > "${ROOTFS_DIR}/etc/systemd/system/getty@tty1.service.d/override.conf"
 [Service]
+Environment=HOME=/root
+Environment=USER=root
 # Terminus: crisper than the VGA font, same 8x16 cell, and has every glyph the TUI draws
 ExecStartPre=-/usr/bin/setfont /usr/share/consolefonts/Uni2-Terminus16.psf.gz
 ExecStart=
-ExecStart=-/bin/bash -c "/usr/local/bin/booto; exec /bin/bash 2>&1"
+ExecStart=-/bin/bash -c "if grep -qw booto.mode=tui /proc/cmdline; then /usr/local/bin/booto; else /usr/local/bin/booto-desktop; fi; exec /bin/bash 2>&1"
 StandardInput=tty
 StandardOutput=tty
 StandardError=journal
@@ -196,9 +238,16 @@ insmod gfxterm
 
 search --no-floppy --set=root --file ${BOOT_MARKER}
 
-menuentry "Booto - Live Rootkit & Bootkit Forensic System (Amnesic RAM Mode)" {
+menuentry "Booto - Graphical Desktop (XFCE + GUI/TUI, Amnesic RAM Mode)" {
     search --no-floppy --set=root --file ${BOOT_MARKER}
     linux  /live/vmlinuz boot=live components live-media=removable systemd.swap=no iomem=relaxed ${KERNEL_HARDEN} quiet splash systemd.show_status=0 loglevel=3
+    initrd /live/initrd.img
+}
+
+# booto.mode=tui: the getty on tty1 runs the console TUI and never starts X.
+menuentry "Booto - Console TUI Only (Fast / Low RAM / Safe Graphics)" {
+    search --no-floppy --set=root --file ${BOOT_MARKER}
+    linux  /live/vmlinuz boot=live components live-media=removable systemd.swap=no iomem=relaxed ${KERNEL_HARDEN} quiet splash systemd.show_status=0 loglevel=3 booto.mode=tui
     initrd /live/initrd.img
 }
 
@@ -211,7 +260,7 @@ menuentry "Booto - USB not detected (non-removable USB drive)" {
 
 menuentry "Booto - Live Rootkit & Bootkit Forensic System (Debug Verbose)" {
     search --no-floppy --set=root --file ${BOOT_MARKER}
-    linux  /live/vmlinuz boot=live components live-media=removable systemd.swap=no iomem=relaxed ${KERNEL_HARDEN} verbose
+    linux  /live/vmlinuz boot=live components live-media=removable systemd.swap=no iomem=relaxed ${KERNEL_HARDEN} verbose booto.mode=tui
     initrd /live/initrd.img
 }
 
