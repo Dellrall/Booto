@@ -70,6 +70,9 @@ static void print_help(const char *prog_name) {
     printf("  -c, --cli                  Run in headless CLI mode (default: TUI)\n");
     printf("  -d, --dry-run              Print the planned scan and exit without touching any disk\n");
     printf("  -m, --mock-drives          Inject virtual mock drives for TUI testing\n");
+    printf("      --no-mouse             TUI: keyboard only; no mouse tracking, so the terminal's own text\n");
+    printf("                             selection works (also BOOTO_NO_MOUSE=1)\n");
+    printf("      --expert               TUI: open in the Expert view (engines, log, pane layout)\n");
     printf("  -t, --target <dev>         Raw block device to scan (mounted read-only)\n");
     printf("  -s, --scan-dir <path>      Specify local rootfs path to inspect\n");
     printf("  -p, --persistence-dir <dir>Write JSON+Markdown case reports to <dir>\n");
@@ -412,6 +415,8 @@ static void print_dry_run(const booto_context_t *ctx) {
 int main(int argc, char *argv[]) {
     booto_context_t ctx;
     booto_context_init(&ctx);
+    const char *no_mouse = getenv("BOOTO_NO_MOUSE");
+    ctx.no_mouse = no_mouse && strcmp(no_mouse, "1") == 0;
 
     static struct option long_options[] = {
         {"help",            no_argument,       0, 'h'},
@@ -437,6 +442,8 @@ int main(int argc, char *argv[]) {
         {"examiner",        required_argument, 0, 'E'},
         {"evidence-number", required_argument, 0, 'N'},
         {"notes",           required_argument, 0, 'O'},
+        {"no-mouse",        no_argument,       0, 'M'},
+        {"expert",          no_argument,       0, 'X'},
         {0, 0, 0, 0}
     };
 
@@ -524,6 +531,12 @@ int main(int argc, char *argv[]) {
                 break;
             case 'O':
                 snprintf(ctx.notes, sizeof(ctx.notes), "%s", optarg);
+                break;
+            case 'M':
+                ctx.no_mouse = true;
+                break;
+            case 'X':
+                ctx.start_expert = true;
                 break;
             default:
                 print_help(argv[0]);

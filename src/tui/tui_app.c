@@ -779,6 +779,7 @@ static void prepare_exit(tui_app_state_t *app, int rows, int cols) {
 }
 
 int tui_app_run(booto_context_t *ctx) {
+    term_set_mouse_enabled(!(ctx && ctx->no_mouse));
     if (term_init() != 0) {
         fprintf(stderr, "Error: Terminal initialization failed (requires interactive TTY)\n");
         return -1;
@@ -791,6 +792,12 @@ int tui_app_run(booto_context_t *ctx) {
     tui_app_state_init(&app, ctx);
     app.wm = wm_tree_create_simple(cols, rows);
     wm_tree_t *other_wm = wm_tree_create_default(cols, rows); /* the layout E switches to */
+    if (ctx && ctx->start_expert) {
+        wm_tree_t *t = app.wm;
+        app.wm = other_wm;
+        other_wm = t;
+        app.expert = true;
+    }
 
     g_current_app = &app;
     logger_set_callback(tui_logger_hook, NULL);

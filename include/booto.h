@@ -62,6 +62,8 @@ typedef struct {
     bool mock_drives;
     bool expert_firmware;      /**< Slow, root-only NVRAM scan and SPI flash dump (-x) */
     bool quarantine;           /**< Export flagged files to <persistence_dir>/quarantine (-q) */
+    bool no_mouse;             /**< TUI: keyboard only, no mouse tracking (--no-mouse, BOOTO_NO_MOUSE=1) */
+    bool start_expert;         /**< TUI: open in the Expert view (--expert) */
     char target_dev[128];      /**< Raw block device to scan (-t) */
     char target_rootfs[512];   /**< Already-available rootfs directory to inspect (-s) */
     char persistence_dir[512]; /**< Case report output directory (-p) */

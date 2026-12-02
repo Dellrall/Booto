@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- TUI options `--no-mouse` (or `BOOTO_NO_MOUSE=1`) for keyboard-only use: no mouse tracking and no console pointer, so the terminal's own text selection works; `--expert` opens in the Expert view instead of the Simple view.
+
 ## [1.12.4-beta] - 2026-12-02
 
 ### Added

@@ -83,6 +83,17 @@ static void test_x10_mouse(void) {
     TEST_PASS("test_x10_mouse");
 }
 
+static void test_no_mouse(void) {
+    TEST_START("test_no_mouse");
+    term_set_mouse_enabled(false);
+    ASSERT_INT_EQ(parse("\033[<0;10;5M").type, KEY_NONE, "SGR click is dropped with the mouse off");
+    ASSERT_INT_EQ(feed("\033[M *%", 6).type, KEY_NONE, "Console click is dropped with the mouse off");
+    ASSERT_INT_EQ(feed("\033[A", 3).type, KEY_UP, "Keys still decode with the mouse off");
+    term_set_mouse_enabled(true);
+    ASSERT_INT_EQ(parse("\033[<0;10;5M").type, KEY_MOUSE_CLICK, "Turning the mouse back on decodes clicks");
+    TEST_PASS("test_no_mouse");
+}
+
 static void test_click_zones(void) {
     TEST_START("test_click_zones");
     term_clear();
@@ -138,6 +149,7 @@ int main(void) {
     test_sgr_mouse();
     test_sgr_attrs();
     test_x10_mouse();
+    test_no_mouse();
     TEST_SUMMARY();
     return 0;
 }
