@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - TUI options `--no-mouse` (or `BOOTO_NO_MOUSE=1`) for keyboard-only use: no mouse tracking and no console pointer, so the terminal's own text selection works; `--expert` opens in the Expert view instead of the Simple view.
 - `--list-drives` prints the drives as one JSON object on stdout for front ends such as booto-gui (`dev`, `name`, `fs_type`, `size`, `size_bytes`, `label`, `uuid`, `is_target`, `is_boot_media`, `is_removable`, `is_encrypted`, `kind`), with the same default target and drive kind as the TUI; `-m` adds the mock drives.
+- `booto-gui`: a GTK 3 desktop frontend in `gui/` with a guided Simple view (pick drive, scan, findings with plain-English next steps, export) and an Expert view (engine and firmware status, live scan log). It runs `booto` as a subprocess and never mounts a disk itself; encrypted drives unlock read-only with the passphrase sent on stdin. `make test-gui` tests its core logic headlessly.
 
 ### Changed
 - The README explains why Booto inspects offline disk and firmware state rather than live network traffic or GPU telemetry.

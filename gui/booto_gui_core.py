@@ -420,9 +420,9 @@ def build_terminal_args(command, which=shutil.which):
     return None
 
 
-def build_tui_args(booto, mock=False, which=shutil.which):
-    # booto has no --expert option (getopt would read it as --expert-firmware), so only -m is passed.
-    return build_terminal_args([booto] + (["-m"] if mock else []), which)
+def build_tui_args(booto, mock=False, which=shutil.which, expert=False):
+    cmd = [booto] + (["-m"] if mock else []) + (["--expert"] if expert else [])
+    return build_terminal_args(cmd, which)
 
 
 def power_args(action, mock=False):

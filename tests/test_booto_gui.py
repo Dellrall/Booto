@@ -285,6 +285,8 @@ class ArgTests(unittest.TestCase):
         self.assertIsNone(core.build_tui_args("/b", False, lambda _: None))
         self.assertEqual(core.build_terminal_args(None, which), ["/usr/bin/xfce4-terminal", "--maximize"])
         self.assertEqual(core.build_tui_args("/a b/booto", False, which)[-1], "'/a b/booto'")
+        self.assertEqual(core.build_tui_args("/usr/local/bin/booto", True, which, expert=True),
+                         ["/usr/bin/xfce4-terminal", "--maximize", "-e", "/usr/local/bin/booto -m --expert"])
 
     def test_power_guarded_in_mock(self):
         self.assertIsNone(core.power_args("poweroff", mock=True))
