@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.4-beta] - 2026-12-02
+
 ### Added
 - The UEFI engine scans every EFI System Partition on the target's disk, not only the first, each mounted read-only; one that cannot be mounted leaves the scan INCOMPLETE. The BCD check uses the ESP holding `EFI/Microsoft/Boot/BCD`.
 - systemd persistence checks: `*.service.d/*.conf` drop-ins go through `PERSIST_SYSTEMD_EXEC`; `PERSIST_SYSTEMD_PRELOAD` flags `LD_PRELOAD`/`LD_AUDIT` in a unit's `Environment=` (a known allocator such as jemalloc in a library folder is MEDIUM); `PERSIST_SYSTEMD_GENERATOR` flags admin generators in `/etc/systemd/system-generators` and `/usr/local/lib/systemd/system-generators` (CRITICAL for temporary, hidden or fetched-code commands, MEDIUM otherwise; masked or empty generators are silent), and generator folders join the YARA sweep. `LD_AUDIT` is now checked alongside `LD_PRELOAD` in `/etc/environment` and shell profiles, and a trailing `\` no longer splits a hook across lines in units, drop-ins, PAM files, profiles, cron scripts and `rc.local`.

@@ -214,6 +214,7 @@ Set `NO_COLOR=1` (see [no-color.org](https://no-color.org)) for a monochrome TUI
 | **Stage 21.1** | `v1.12.1-beta` | Real-Hardware Fixes: Parent-Disk MBR Audit, Fedora/Dell ESP False Positives, Per-Finding Reports, Readable Report Folders | **Completed** |
 | **Stage 21.2** | `v1.12.2-beta` | Target Symlinks Resolved Inside the Scanned Root, Output Files Never Follow Symlinks | **Completed** |
 | **Stage 21.3** | `v1.12.3-beta` | Security & Hardening Audit: Dual Authenticode, Verdict Honesty, Symlink & FIFO Containment, Parser DoS, LVM BLKROSET, TUI & Script Fixes | **Completed** |
+| **Stage 21.4** | `v1.12.4-beta` | Real-World False-Positive Reduction & Detection Coverage: Multi-Distro Initramfs, Multi-ESP, PAM/sshd/Systemd Persistence, Signed v2 Rules Anti-Rollback & Clean-OS Zoo | **Completed** |
 
 Releases tagged `-beta` are pre-releases: Booto has not yet been validated against real bootkits on real hardware.
 
