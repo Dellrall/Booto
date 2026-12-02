@@ -97,9 +97,9 @@ test: version $(TARGET) $(TEST_BINS)
 	@$(MAKE) --no-print-directory test-gui
 	@echo "All tests passed successfully!"
 
-# GUI core tests need only python3; no bytecode so the tree stays clean.
+# GUI core and live desktop asset tests need only python3; no bytecode so the tree stays clean.
 test-gui:
-	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_booto_gui.py' -v
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 $(BUILDDIR)/zoo_mkpe: $(TESTDIR)/zoo/mkpe.c $(TESTDIR)/pe_fixture.h $(TESTDIR)/hive_fixture.h $(OBJECTS) | $(BUILDDIR)
 	$(CC) $(CFLAGS) $(INCLUDES) $< $(OBJECTS) $(LDFLAGS) $(LDLIBS) -o $@
