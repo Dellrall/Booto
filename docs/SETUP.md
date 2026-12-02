@@ -130,7 +130,11 @@ Get the key first: changing firmware settings to boot Booto (Secure Boot off, a 
 
 1. Shut the machine down completely (not sleep or hibernate).
 2. Plug in the stick, open the boot menu (often `F12`, `F8`, `Esc` or `Option` on Macs) and choose the USB stick. If the firmware refuses it (owner-enrolled keys only), turn Secure Boot off for this boot.
-3. Choose **Booto - Live Rootkit & Bootkit Forensic System** in the menu. The Booto TUI starts by itself on the first console.
+3. Choose a boot mode in the menu:
+   - **Booto - Graphical Desktop** (the default): an XFCE desktop opens with `booto-gui`. The top panel starts the Booto TUI in a terminal, opens the reports folder or a terminal. If the graphics card has no working driver, the console TUI starts instead.
+   - **Booto - Console TUI Only**: the Booto TUI on the first console, without X. Use it on machines with little RAM or broken graphics. `F10` then `G` switches to the desktop later.
+
+   The desktop never mounts a drive: it ships no automounter and shows no drive icons. Booto mounts the target read-only when you scan it, as in the TUI.
 
 ### Step 4: Unlock the report partition
 
