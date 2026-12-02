@@ -226,6 +226,7 @@ Live network traffic and GPU telemetry are not on that list: with the suspect sy
 | **Stage 21.3** | `v1.12.3-beta` | Security & Hardening Audit: Dual Authenticode, Verdict Honesty, Symlink & FIFO Containment, Parser DoS, LVM BLKROSET, TUI & Script Fixes | **Completed** |
 | **Stage 21.4** | `v1.12.4-beta` | Real-World False-Positive Reduction & Detection Coverage: Multi-Distro Initramfs, Multi-ESP, PAM/sshd/Systemd Persistence, Signed v2 Rules Anti-Rollback & Clean-OS Zoo | **Completed** |
 | **Stage 22** | `v1.13.0-beta` | Minimal XFCE Live Desktop, Native GTK 3 `booto-gui`, Two-Way GUI/TUI Switching, `--list-drives`, `--no-mouse`, `--expert` & Zero-Automount Live ISO | **Completed** |
+| **Stage 22.1** | `v1.13.1` | Real-Hardware Desktop & UEFI Polish: Dark XFCE Panel (`Adwaita-dark`), `booto-gui` Window Controls & 768p Sizing, Clearer Non-EFI Capsule Finding Title | **Completed** |
 
 Releases tagged `-beta` are pre-releases: Booto has not yet been validated against real bootkits on real hardware.
 

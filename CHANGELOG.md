@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-03
+
 ### Fixed
 - Live desktop top panel now renders dark (`#161b22`) and ships `gnome-themes-extra` plus `/root/.config/gtk-3.0/settings.ini` so `Adwaita-dark` actually loads (making the white `BOOTO` launcher logo and panel labels readable on dark slate) with zero automounters pulled in.
 - `booto-gui` now enables standard window controls (`show_close_button=True`), sets an Adwaita window icon, and uses a `1200x740` default (`900x600` minimum) size so it fits 1366x768 displays cleanly.
