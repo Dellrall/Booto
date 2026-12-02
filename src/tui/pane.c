@@ -26,9 +26,9 @@ static const struct {
     {"MBR/VBR boot code", "sector 0, track 0 gap, VBRs"},
     {"UEFI boot files", "/boot/efi"},
     {"Kernel modules", "/lib/modules"},
-    {"Initramfs scripts", "/boot/initrd.img*"},
-    {"Preload, hooks, accounts", "ld.so.preload, udev, passwd, sudoers, wtmp"},
-    {"Package integrity", "dpkg md5sums, pacman mtree"},
+    {"Initramfs scripts", "/boot/initrd*, /boot/initramfs-*"},
+    {"Preload, hooks, accounts", "ld.so.preload, PAM, sshd, systemd, udev, cron, accounts"},
+    {"Package integrity", "dpkg, rpm, pacman"},
     {"Windows boot & triage", "winload, drivers, Run keys, event logs"},
 };
 

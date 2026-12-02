@@ -111,6 +111,9 @@ sudo ./bin/booto -c -s /mnt/evidence                      # scan an already-moun
 | `-p`, `--persistence-dir <dir>` | Write JSON + Markdown case reports to `<dir>` |
 | `-d`, `--dry-run` | Print the planned scan and exit without touching any disk |
 | `-m`, `--mock-drives` | Inject virtual mock drives for TUI testing |
+| `--no-mouse` | TUI, keyboard only: no mouse tracking, so the terminal's own text selection works (also `BOOTO_NO_MOUSE=1`) |
+| `--expert` | TUI: open in the Expert view instead of the Simple view |
+| `--list-drives` | Print the drives as one JSON object on stdout and exit, for front ends such as booto-gui (`-m` adds the mock drives) |
 | `-u`, `--update-rules` | Regenerate rule files (`scripts/update_rules.sh`) |
 | `-V`, `--verbose` | Verbose/debug logging |
 | `-x`, `--expert-firmware` | Off by default. After a CLI scan, as root: check for a hidden hypervisor under Booto (CPUID slow but no hypervisor announced), flag UEFI variables that hide a PE/ELF image or a large packed blob, and dump the SPI flash read-only with `flashrom` (saved as `spi_flash.bin` in `-p <dir>`, else `/tmp`, with its SHA-256), then walk the image: LZMA sections are inflated by the sandboxed `xz` and a Windows executable hidden in the firmware is flagged. Slower; reported like the host firmware audit, never part of the verdict |
@@ -181,6 +184,12 @@ These numbers cover synthetic look-alikes only: one or two cases per engine, no 
 The TUI draws with line and symbol glyphs that exist in the Linux console's default (CP437) font, using only the 16 standard colours, so it looks the same on a bare VT as in a terminal emulator. On a terminal without those glyphs (for example some serial consoles), start it with `BOOTO_ASCII=1 booto` to draw plain ASCII instead.
 
 Set `NO_COLOR=1` (see [no-color.org](https://no-color.org)) for a monochrome TUI: bold, dim and reverse video still mark focus, the cursor row and key labels, and every severity is also written out in words. Log and banner colors are also dropped when output is not a terminal.
+
+## Scope: why offline disk and firmware state
+
+Booto boots from its own USB and reads the suspect machine's disks and firmware while that machine's own system is switched off. A bootkit or rootkit controls what the infected system reports about itself: it can hide its files, processes, kernel modules and network connections from any tool running under it. It cannot hide the bytes it has to leave on disk and in firmware to survive a reboot (the MBR, EFI loaders, the kernel and its modules, the initramfs, persistence hooks), and that is what Booto inspects.
+
+Live network traffic and GPU telemetry are not on that list: with the suspect system off there is no traffic to watch, and while it runs, what it reports cannot be trusted. Watch the network from another device (a router, a tap or an IDS) instead. For evidence that lives only in memory, take a memory image before shutdown and pass Volatility 3 output with `--volatility`.
 
 ---
 
