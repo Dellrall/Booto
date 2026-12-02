@@ -22,6 +22,7 @@
 #include "preload_scanner.h"
 #define build_pe fixture_build_pe // this file has its own build_pe seed
 #include "pe_fixture.h"
+#include "tui/pane.h"
 #undef build_pe
 
 #include <stdint.h>
@@ -386,6 +387,31 @@ static void target_volatility(const uint8_t *buf, size_t len) {
     (void)rules_parse_volatility((const char *)buf, len, rows, 4, &n);
 }
 
+/* Disk labels reach --list-drives JSON: the output must hold no raw control byte and only well-formed UTF-8. */
+static bool g_drives_bad;
+static void target_drives_json(const uint8_t *buf, size_t len) {
+    static disk_discovery_result_t res;
+    static char out[8192];
+    disk_partition_t *p = &res.partitions[0];
+    res.count = 1;
+    size_t n = len < sizeof(p->label) - 1 ? len : sizeof(p->label) - 1;
+    memcpy(p->label, buf, n), p->label[n] = '\0';
+    n = len < sizeof(p->fs_type) - 1 ? len : sizeof(p->fs_type) - 1;
+    memcpy(p->fs_type, buf, n), p->fs_type[n] = '\0';
+    FILE *fp = fmemopen(out, sizeof(out), "w");
+    if (!fp) return;
+    pane_write_drives_json(fp, &res);
+    long end = ftell(fp);
+    fclose(fp);
+    for (long i = 0; i < end; i++) {
+        unsigned char c = (unsigned char)out[i];
+        int k = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : -1;
+        if ((c < 0x20 && c != '\n') || k < 0 || (k == 0 && c >= 0x80)) g_drives_bad = true;
+        for (; k > 0; k--)
+            if (++i >= end || ((unsigned char)out[i] & 0xC0) != 0x80) g_drives_bad = true;
+    }
+}
+
 static void target_yara_version(const uint8_t *buf, size_t len) {
     (void)rules_yara_version((const char *)buf, len);
 }
@@ -625,6 +651,18 @@ static void test_fuzz_volatility(void) {
     TEST_PASS("test_fuzz_volatility");
 }
 
+static void test_fuzz_drives_json(void) {
+    TEST_START("test_fuzz_drives_json");
+    static const char label[] = "a\"b\\c\x01\x7f\xc3\xa9\xe2\x82\xac\xf0\x9f\x92\xbe\xed\xa0\x80\xff\xc0\xaf";
+    size_t len = sizeof(label) - 1;
+    memcpy(g_seed_a, label, len);
+    static const fuzz_region_t hot[] = {{0, 24}};
+    fuzz_seed_t seed = {g_seed_a, len, hot, 1};
+    ASSERT_TRUE(fuzz_run(target_drives_json, &seed, 1, 0x165667B19E3779F9ULL), "Drives JSON fuzz run");
+    ASSERT_TRUE(!g_drives_bad, "Drives JSON holds no raw control byte and only UTF-8 sequences");
+    TEST_PASS("test_fuzz_drives_json");
+}
+
 static void test_fuzz_ifd(void) {
     TEST_START("test_fuzz_ifd");
     uint8_t *b = g_seed_a;
@@ -818,6 +856,7 @@ int main(void) {
     test_fuzz_tpm_log();
     test_fuzz_ifd();
     test_fuzz_volatility();
+    test_fuzz_drives_json();
     test_fuzz_yara_version();
     test_fuzz_reg_hive();
     test_fuzz_evtx();

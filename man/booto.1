@@ -113,6 +113,19 @@ TUI: open in the Expert view (engines, log and pane layout) instead of the
 Simple view.
 E switches between the two views.
 .TP
+.B \-\-list\-drives
+Print the drives Booto sees as one JSON object on standard output and exit 0,
+for front ends such as booto\-gui; with
+.B \-m
+the mock drives are listed too. Logs go to standard error. Each entry of
+.B drives
+has
+.BR dev ", " name ", " fs_type ", " size ", " size_bytes ", " label ", " uuid ,
+.BR is_target " (the drive the TUI preselects), " is_boot_media ", " is_removable ,
+.BR is_encrypted " (LUKS or BitLocker) and " kind
+(the TUI's plain\-language drive type).
+Text read from the disk is JSON\-escaped; bytes that are not UTF\-8 become U+FFFD.
+.TP
 .BR \-t ", " \-\-target " \fIdev\fR"
 Raw block device to scan, for example
 .IR /dev/sda .
