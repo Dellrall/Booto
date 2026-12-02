@@ -1,0 +1,12 @@
+#!/bin/sh
+# X session of the Booto live desktop, started by booto-desktop. booto-gui starts from ~/.config/autostart.
+xsetroot -solid '#0f1419'
+eval "$(dbus-launch --sh-syntax --exit-with-x11)"
+# xfdesktop keys its backdrop by connector name: paint every connected output solid slate, never a wallpaper.
+for out in $(xrandr 2>/dev/null | awk '$2 == "connected" {print $1}'); do
+    p="/backdrop/screen0/monitor${out}/workspace0"
+    xfconf-query -c xfce4-desktop -p "$p/color-style" -n -t int -s 0
+    xfconf-query -c xfce4-desktop -p "$p/image-style" -n -t int -s 0
+    xfconf-query -c xfce4-desktop -p "$p/rgba1" -n -t double -s 0.0588 -t double -s 0.0784 -t double -s 0.098 -t double -s 1
+done
+exec startxfce4

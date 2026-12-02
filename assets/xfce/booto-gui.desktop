@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Booto GUI
+Comment=Scan a drive for rootkits and bootkits (read-only)
+Exec=/usr/local/bin/booto-gui
+Icon=/usr/local/share/booto/logo.png
+Terminal=false
+Categories=System;Security;
