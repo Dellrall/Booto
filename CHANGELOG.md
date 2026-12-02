@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Live desktop top panel now renders dark (`#161b22`) and ships `gnome-themes-extra` plus `/root/.config/gtk-3.0/settings.ini` so `Adwaita-dark` actually loads (making the white `BOOTO` launcher logo and panel labels readable on dark slate) with zero automounters pulled in.
+- `booto-gui` now enables standard window controls (`show_close_button=True`), sets an Adwaita window icon, and uses a `1200x740` default (`900x600` minimum) size so it fits 1366x768 displays cleanly.
+- `UEFI_AUTHENTICODE_HASH_MISMATCH` on non-`.efi` files (such as Dell `BIOS_CUR.rcv` / `BIOS_PRE.rcv` recovery capsules, MEDIUM) now uses the clearer title `"Signed Non-EFI Image Hash Mismatch"` instead of `"Tampered Signed EFI Image"` (which stays CRITICAL on `.efi` loaders).
+
 ## [1.13.0-beta] - 2026-12-02
 
 ### Added
