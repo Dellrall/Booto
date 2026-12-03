@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 /* case_id becomes part of the report filename: allow only [A-Za-z0-9_-]{1,50}. */
@@ -453,6 +454,181 @@ booto_error_t case_report_generate_markdown(const forensic_case_summary_t *summa
             fputs(" |\n", fp);
         }
     }
+
+    booto_error_t err = finish_report(fp, filename);
+    if (err != BOOTO_OK) return err;
+
+    snprintf(saved_path, max_path, "%s", filename);
+
+    char seal[65];
+    return case_report_sign_and_seal(filename, seal);
+}
+
+/* Emit s as HTML text: every untrusted byte that can open a tag or attribute is an entity, control chars a space. */
+static void html_put(FILE *fp, const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        switch (*p) {
+            case '&':  fputs("&amp;", fp); break;
+            case '<':  fputs("&lt;", fp); break;
+            case '>':  fputs("&gt;", fp); break;
+            case '"':  fputs("&quot;", fp); break;
+            case '\'': fputs("&#39;", fp); break;
+            default:   fputc(*p < 0x20 ? ' ' : *p, fp);
+        }
+    }
+}
+
+/* CSS class from a fixed set, never from report text: unknown values get "na". */
+static const char *html_class(const char *s) {
+    static const char *const known[] = {"clean", "threats", "suspicious", "incomplete", "critical", "high", "medium",
+                                        "low", "info", "ok", "error", "pass", "fail", "skipped"};
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++)
+        if (strcasecmp(s, known[i]) == 0) return known[i];
+    return "na";
+}
+
+static void html_badge(FILE *fp, const char *s) {
+    fprintf(fp, "<span class=\"b %s\">", html_class(s));
+    html_put(fp, s);
+    fputs("</span>", fp);
+}
+
+static void html_td(FILE *fp, const char *s) {
+    fputs("<td>", fp);
+    html_put(fp, s);
+    fputs("</td>", fp);
+}
+
+static void html_row(FILE *fp, const char *k, const char *v) {
+    if (!v[0]) return;
+    fprintf(fp, "<tr><th>%s</th>", k);
+    html_td(fp, v);
+    fputs("</tr>\n", fp);
+}
+
+static const char HTML_CSS[] =
+    ":root{--bg:#0d1117;--fg:#e6edf3;--mut:#8b949e;--card:#161b22;--line:#30363d;--ok:#3fb950;--bad:#f85149;"
+    "--warn:#d29922;--info:#58a6ff}"
+    "*{box-sizing:border-box}body{margin:0;padding:24px;background:var(--bg);color:var(--fg);"
+    "font:14px/1.5 system-ui,sans-serif}main{max-width:1100px;margin:auto}"
+    "h1{margin:0 0 4px;font-size:24px}h2{margin:28px 0 8px;font-size:17px;border-bottom:1px solid var(--line)}"
+    ".sub{color:var(--mut)}table{width:100%;border-collapse:collapse;background:var(--card);margin:8px 0}"
+    "th,td{padding:6px 10px;border:1px solid var(--line);text-align:left;vertical-align:top;word-break:break-word}"
+    "th{color:var(--mut);font-weight:600;width:1%;white-space:nowrap}thead th{width:auto}"
+    "code,.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px}"
+    ".b{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;font-weight:700;border:1px solid}"
+    ".v{font-size:16px;padding:3px 14px}"
+    ".clean,.ok,.pass{color:var(--ok)}.threats,.critical,.high,.fail,.error{color:var(--bad)}"
+    ".suspicious,.medium,.incomplete{color:var(--warn)}.low,.info,.skipped,.na{color:var(--info)}"
+    "@media print{body{background:#fff;color:#000;padding:0}table{background:#fff}th,td{border-color:#999}"
+    ".sub,th{color:#333}.b{border-color:#000;color:#000!important}h2{border-color:#000}}";
+
+booto_error_t case_report_generate_html(const forensic_case_summary_t *summary,
+                                        const char *output_dir,
+                                        char *saved_path,
+                                        size_t max_path) {
+    if (!summary || !output_dir || !saved_path || max_path == 0) return BOOTO_ERR_INVALID_ARG;
+    if (!case_id_is_safe(summary->case_id)) {
+        LOG_ERROR("Rejected unsafe case ID '%.64s' (allowed: A-Z a-z 0-9 _ -)", summary->case_id);
+        return BOOTO_ERR_INVALID_ARG;
+    }
+
+    char filename[512];
+    snprintf(filename, sizeof(filename), "%.400s/case_%.50s.html", output_dir, summary->case_id);
+
+    // O_EXCL | O_NOFOLLOW: an existing report or a planted symlink is refused, never followed or replaced.
+    int fd = open(filename, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    FILE *fp = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!fp) {
+        if (fd >= 0) close(fd);
+        LOG_ERROR("Failed to create HTML case report '%s': %s", filename, strerror(errno));
+        return BOOTO_ERR_IO;
+    }
+
+    // No script, no external URL: one file that opens offline and prints cleanly.
+    fputs("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+          "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+          "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">"
+          "<title>Booto case ", fp);
+    html_put(fp, summary->case_id);
+    fprintf(fp, "</title>\n<style>%s</style></head><body><main>\n<h1>Booto case ", HTML_CSS);
+    html_put(fp, summary->case_id);
+    fputs("</h1>\n<p class=\"sub\">", fp);
+    html_put(fp, summary->timestamp);
+    fputs(", examiner ", fp); html_put(fp, summary->examiner);
+    fprintf(fp, ", Booto %s (%s)</p>\n<p>", BOOTO_VERSION_STRING, BOOTO_GIT_HASH);
+    fprintf(fp, "<span class=\"b v %s\">", html_class(summary->verdict));
+    html_put(fp, summary->verdict);
+    fprintf(fp, "</span> %d threat(s), highest severity ", summary->total_threats);
+    html_put(fp, summary->highest_severity);
+    fputs("</p>\n<h2>Case</h2>\n<table>\n", fp);
+    html_row(fp, "Target", summary->target_disk);
+    html_row(fp, "Model", summary->target_model);
+    html_row(fp, "Serial", summary->target_serial);
+    html_row(fp, "Filesystem", summary->target_fs);
+    html_row(fp, "Evidence number", summary->evidence_number);
+    html_row(fp, "Notes", summary->notes);
+    if (summary->head_before[0]) {
+        fputs("<tr><th>First 1 MiB SHA-256</th><td class=\"mono\">before ", fp);
+        html_put(fp, summary->head_before);
+        fputs("<br>after ", fp);
+        html_put(fp, summary->head_after[0] ? summary->head_after : "unreadable");
+        fprintf(fp, "<br>%s</td></tr>\n", strcmp(summary->head_before, summary->head_after) == 0 ? "unchanged" : "CHANGED");
+    }
+    if (summary->volatility_file[0]) {
+        fputs("<tr><th>Memory (Volatility 3)</th><td>", fp);
+        html_put(fp, summary->volatility_file);
+        if (summary->volatility_rows < 0) fputs(", unreadable", fp);
+        else fprintf(fp, ", %d suspicious row(s)", summary->volatility_rows);
+        fputs("</td></tr>\n", fp);
+    }
+    fputs("</table>\n<h2>Engines</h2>\n<table>\n<thead><tr><th>Engine</th><th>Threats</th><th>Status</th>"
+          "<th>Note</th></tr></thead>\n", fp);
+    for (int i = 0; i < SCAN_MOD_COUNT; i++) {
+        fprintf(fp, "<tr><td>%s</td><td>%d</td><td>", forensic_scan_module_name((scan_module_id_t)i),
+                summary_module_threats(summary, (scan_module_id_t)i));
+        html_badge(fp, summary->module_status[i]);
+        fputs("</td>", fp);
+        html_td(fp, summary->module_note[i]);
+        fputs("</tr>\n", fp);
+    }
+    fputs("</table>\n<h2>Findings</h2>\n", fp);
+
+    scan_finding_t f;
+    int n = 0;
+    for (int i = 0; summary->scan && forensic_scan_finding(summary->scan, i, &f); i++) {
+        if (n++ == 0)
+            fputs("<table>\n<thead><tr><th>Severity</th><th>Engine</th><th>Finding</th><th>Where</th><th>Rule</th>"
+                  "<th>Hash</th><th>Detail</th></tr></thead>\n", fp);
+        fputs("<tr><td>", fp);
+        html_badge(fp, booto_severity_str(f.severity));
+        fprintf(fp, "</td><td>%s</td>", forensic_scan_module_name(f.engine));
+        html_td(fp, f.name);
+        html_td(fp, f.where);
+        html_td(fp, f.rule);
+        fputs("<td class=\"mono\">", fp); html_put(fp, f.hash); fputs("</td>", fp);
+        html_td(fp, f.detail);
+        fputs("</tr>\n", fp);
+    }
+    fputs(n ? "</table>\n" : "<p>No findings.</p>\n", fp);
+
+    fputs("<h2>Host firmware</h2>\n", fp);
+    if (!summary->firmware_ran) {
+        fputs("<p>Not run (no raw target device).</p>\n", fp);
+    } else {
+        fputs("<p class=\"sub\">Describes the machine Booto booted on; these checks do not affect the disk verdict.</p>\n"
+              "<table>\n<thead><tr><th>Check</th><th>Result</th><th>Detail</th></tr></thead>\n", fp);
+        for (int i = 0; i < FW_CHECK_COUNT; i++) {
+            const fw_check_t *c = &summary->firmware.checks[i];
+            fprintf(fp, "<tr><td>%s</td><td>", firmware_check_name((fw_check_id_t)i));
+            html_badge(fp, firmware_result_str(c->result));
+            fputs("</td>", fp);
+            html_td(fp, c->detail);
+            fputs("</tr>\n", fp);
+        }
+        fputs("</table>\n", fp);
+    }
+    fputs("</main></body></html>\n", fp);
 
     booto_error_t err = finish_report(fp, filename);
     if (err != BOOTO_OK) return err;

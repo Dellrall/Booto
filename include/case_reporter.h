@@ -1,6 +1,6 @@
 /**
  * @file case_reporter.h
- * @brief Structured cryptographic forensic case report generator (JSON & Markdown).
+ * @brief Structured cryptographic forensic case report generator (JSON, Markdown & HTML).
  */
 #ifndef BOOTO_CASE_REPORTER_H
 #define BOOTO_CASE_REPORTER_H
@@ -73,6 +73,20 @@ booto_error_t case_report_generate_markdown(const forensic_case_summary_t *summa
                                             const char *output_dir,
                                             char *saved_path,
                                             size_t max_path);
+
+/**
+ * @brief Generate a self-contained, offline, print-friendly HTML forensic case report (case_<id>.html), sealed and
+ *        signed like the JSON and Markdown reports. Every report string is HTML-escaped.
+ * @param summary Aggregated scan results.
+ * @param output_dir Destination directory (e.g. /persistence/cases).
+ * @param saved_path Output buffer to receive full filepath of generated report.
+ * @param max_path Max buffer length.
+ * @return BOOTO_OK on success.
+ */
+booto_error_t case_report_generate_html(const forensic_case_summary_t *summary,
+                                        const char *output_dir,
+                                        char *saved_path,
+                                        size_t max_path);
 
 /**
  * @brief Compute SHA-256 integrity seal for an exported case report, written as <report>.sha256, and sign it:

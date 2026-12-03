@@ -20,6 +20,7 @@ import shlex
 import shutil
 import signal
 import stat
+import subprocess
 import time
 
 MAX_JSON_BYTES = 16 * 1024 * 1024
@@ -616,6 +617,17 @@ def build_storage_args(booto, action):
     return [booto, STORAGE_ACTIONS[action]]
 
 
+def fetch_storage_status(booto, cwd=None, timeout=15, action="status"):
+    """Fresh `booto --storage-status` (or unlock without a passphrase) -> dict, or None when booto fails
+    (callers keep what they had)."""
+    try:
+        r = subprocess.run(build_storage_args(booto, action), input=b"", capture_output=True, timeout=timeout,
+                           cwd=cwd)
+        return parse_storage_status(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, BootoDataError):
+        return None
+
+
 def should_auto_unlock(storage):
     """Plain (unencrypted) BOOTO_DATA is mounted without asking, as the TUI does."""
     return bool(storage) and storage["state"] == "locked" and not storage["encrypted"]
@@ -1068,6 +1080,7 @@ def evidence_engine_rows(report):
 # ---------- export ----------
 
 REPORT_SUFFIXES = (".json", ".json.sha256", ".json.sig", ".md", ".md.sha256", ".md.sig")
+HTML_SUFFIXES = (".html", ".html.sha256", ".html.sig")  # absent from cases made before the HTML report
 INSPECT_SUFFIXES = ("_inspect.json", "_inspect.json.sha256", "_inspect.json.sig")
 
 
@@ -1076,6 +1089,9 @@ def report_files(report_dir, case_id):
     if not is_safe_case_id(case_id):
         raise ValueError("unsafe case ID")
     names = ["case_%s%s" % (case_id, s) for s in REPORT_SUFFIXES]
+    html_names = ["case_%s%s" % (case_id, s) for s in HTML_SUFFIXES]
+    if any(os.path.isfile(os.path.join(report_dir, n)) for n in html_names):
+        names += html_names
     inspect_names = ["case_%s%s" % (case_id, s) for s in INSPECT_SUFFIXES]
     if any(os.path.isfile(os.path.join(report_dir, n)) for n in inspect_names):
         names += inspect_names
@@ -1142,7 +1158,7 @@ def export_report(src_dir, case_id, dest_dir):
         dst_hashes[name] = dst_hash
         out.append((name, "saved" if src_h.hexdigest() == dst_hash else "copy CHANGED: hash differs"))
     for name, status in list(out):
-        if name.endswith((".json", ".md")) and status in ("saved", "already there"):
+        if name.endswith((".json", ".md", ".html")) and status in ("saved", "already there"):
             if not verify_seal(os.path.join(dest_dir, name), dst_hashes.get(name)):
                 out[out.index((name, status))] = (name, status + ", seal does NOT match")
     return out

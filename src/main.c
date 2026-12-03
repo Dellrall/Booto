@@ -238,6 +238,9 @@ static void write_reports(const booto_context_t *ctx, const forensic_scan_report
     e = case_report_generate_markdown(&sum, dir, path, sizeof(path));
     if (e == BOOTO_OK) printf("Markdown report: %s\n", path);
     else fprintf(stderr, "Failed to write Markdown report to %s (error %d)\n", dir, e);
+    e = case_report_generate_html(&sum, dir, path, sizeof(path));
+    if (e == BOOTO_OK) printf("HTML report:     %s\n", path);
+    else fprintf(stderr, "Failed to write HTML report to %s (error %d)\n", dir, e);
 }
 
 #define VOL_MAX_BYTES (64u * 1024u * 1024u)

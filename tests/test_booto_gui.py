@@ -394,6 +394,28 @@ class ExportTests(unittest.TestCase):
             self.assertIn("different report key", res["case_C1.md.sig"])
             self.assertFalse(os.path.exists(os.path.join(dst, "case_C1.json.sig")))
 
+    def test_html_report_exported_and_sealed_but_optional(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            self.make_case(src)  # a case from before the HTML report: no .html names, no "missing" noise
+            self.assertFalse(any(n.endswith(".html") for n, _ in core.report_files(src, "C1")))
+            self.assertNotIn("case_C1.html", dict(core.export_report(src, "C1", dst)))
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            self.make_case(src)
+            p = os.path.join(src, "case_C1.html")
+            with open(p, "w") as f:
+                f.write("<!doctype html><title>x</title>")
+            with open(p + ".sha256", "w") as f:
+                f.write("%s  case_C1.html\n" % core.sha256_file(p))
+            res = dict(core.export_report(src, "C1", dst))
+            self.assertEqual(res["case_C1.html"], "saved")
+            self.assertEqual(res["case_C1.html.sha256"], "saved")
+            self.assertEqual(res["case_C1.html.sig"], "not signed (no report key)")
+            self.assertTrue(core.verify_seal(os.path.join(dst, "case_C1.html")))
+            with open(p, "a") as f:
+                f.write(" ")
+            with tempfile.TemporaryDirectory() as dst2:
+                self.assertIn("seal does NOT match", dict(core.export_report(src, "C1", dst2))["case_C1.html"])
+
     def test_default_dir(self):
         self.assertEqual(core.default_export_dir("/r"), "/r")
         with tempfile.TemporaryDirectory() as d:
@@ -468,6 +490,19 @@ class StorageTests(unittest.TestCase):
         self.assertFalse(core.should_auto_unlock({"state": "locked", "encrypted": True}))
         self.assertFalse(core.should_auto_unlock({"state": "unlocked", "encrypted": False}))
         self.assertFalse(core.should_auto_unlock(None))
+
+    def test_fetch_storage_status(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "booto")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\n[ \"$1\" = --storage-status ] || exit 2\nprintf '%s' '" + self.UNLOCKED + "'\n")
+            os.chmod(fake, 0o755)
+            self.assertEqual(core.fetch_storage_status(fake)["state"], "unlocked")
+            self.assertIsNone(core.fetch_storage_status(fake, action="unlock"))  # nonzero exit
+            self.assertIsNone(core.fetch_storage_status(os.path.join(d, "missing")))  # cannot start
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\necho garbage\n")
+            self.assertIsNone(core.fetch_storage_status(fake))  # not a storage status
 
     def test_args(self):
         self.assertEqual(core.build_storage_args("/b", "status"), ["/b", "--storage-status"])

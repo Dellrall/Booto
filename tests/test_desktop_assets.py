@@ -5,6 +5,7 @@ import glob
 import os
 import pty
 import struct
+import configparser
 import subprocess
 import tempfile
 import unittest
@@ -36,6 +37,22 @@ class DesktopAssets(unittest.TestCase):
         self.assertEqual(prop("xfce4-panel", "panels/panel-1/background-style"), "1")
         for icon in ("show-removable", "show-filesystem", "show-home", "show-trash"):
             self.assertEqual(prop("xfce4-desktop", "desktop-icons/file-icons/" + icon), "false", icon)
+
+    def test_terminalrc_dark_palette_installed(self):
+        cp = configparser.RawConfigParser()
+        cp.optionxform = str
+        self.assertEqual(cp.read(os.path.join(XFCE, "terminalrc")), [os.path.join(XFCE, "terminalrc")])
+        cfg = cp["Configuration"]
+        self.assertEqual((cfg["ColorBackground"], cfg["ColorForeground"]), ("#0d1117", "#e6edf3"))
+        self.assertEqual(cfg["FontName"], "DejaVu Sans Mono 11")
+        self.assertEqual((cfg["MiscMenubarDefault"], cfg["MiscToolbarDefault"]), ("FALSE", "FALSE"))
+        palette = cfg["ColorPalette"].split(";")
+        self.assertEqual(len(palette), 16)
+        for colour in palette:
+            self.assertRegex(colour, r"^#[0-9a-f]{6}$")
+        with open(os.path.join(ROOT, "scripts", "build_iso.sh")) as f:
+            text = f.read()
+        self.assertIn('"${REPO_ROOT}/assets/xfce/terminalrc" "${ROOTFS_DIR}/root/.config/xfce4/terminal/terminalrc"', text)
 
     def run_desktop(self, startx_status, tty_size=None):
         with tempfile.TemporaryDirectory() as d:

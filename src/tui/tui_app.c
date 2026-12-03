@@ -693,8 +693,11 @@ static void export_case_report(tui_app_state_t *app) {
     char saved_md[512] = "";
     booto_error_t jerr = case_report_generate_json(&sum, out_dir, saved_json, sizeof(saved_json));
     booto_error_t merr = case_report_generate_markdown(&sum, out_dir, saved_md, sizeof(saved_md));
-    if (jerr != BOOTO_OK || merr != BOOTO_OK) {
-        snprintf(app->status_msg, sizeof(app->status_msg), "Export failed: JSON error %d, Markdown error %d", (int)jerr, (int)merr);
+    char saved_html[512] = "";
+    booto_error_t herr = case_report_generate_html(&sum, out_dir, saved_html, sizeof(saved_html));
+    if (jerr != BOOTO_OK || merr != BOOTO_OK || herr != BOOTO_OK) {
+        snprintf(app->status_msg, sizeof(app->status_msg), "Export failed: JSON error %d, Markdown error %d, HTML error %d",
+                 (int)jerr, (int)merr, (int)herr);
         tui_app_append_log(app, LOG_LEVEL_ERROR, NULL, app->status_msg);
         return;
     }
