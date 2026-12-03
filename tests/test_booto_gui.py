@@ -1157,6 +1157,50 @@ class DiskHealthTests(unittest.TestCase):
         self.assertTrue(core.disk_health_error(nv, 1, core.parse_smart_summary(NVME_CLI)))
         self.assertEqual(core.disk_health_error(nv, 0, core.parse_smart_summary(NVME_CLI)), "")
 
+class SaveArtifactTests(unittest.TestCase):
+    def test_safe_stem(self):
+        self.assertEqual(core.safe_filename_stem("/dev/nvme0n1"), "nvme0n1")
+        self.assertEqual(core.safe_filename_stem("../weird name?.efi"), "weird_name_.efi")
+        self.assertEqual(core.safe_filename_stem("..."), "report")
+
+    def test_write_report_text_safety(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "summary.md")
+            saved, digest = core.write_report_text(dest, "hello\n")
+            self.assertEqual(saved, os.path.realpath(dest))
+            self.assertEqual(len(digest), 64)
+            with open(saved) as f:
+                self.assertEqual(f.read(), "hello\n")
+            link = os.path.join(d, "link.md")
+            os.symlink(dest, link)
+            with self.assertRaises(ValueError):
+                core.write_report_text(link, "nope")
+            with self.assertRaises(ValueError):
+                core.write_report_text("/dev/null", "nope")
+            with self.assertRaises(ValueError):
+                core.write_report_text(os.path.join(d, "inside.md"), "nope", scan_dir=d)
+
+    def test_formatters(self):
+        old, new = core.parse_report(REAL_REPORT), core.parse_report(threat_report())
+        md = core.format_diff_report(core.diff_reports(old, new))
+        self.assertIn("INCOMPLETE -> THREATS", md)
+        self.assertIn("New Findings (3)", md)
+        sm = core.format_smart_report(["/usr/sbin/smartctl", "-i", "-H", "-A", "/dev/sda"],
+                                      core.parse_smart_summary(SMART_SATA), SMART_SATA, 0)
+        self.assertIn("Health: PASSED", sm)
+        self.assertIn("Samsung SSD 860 EVO 500GB", sm)
+        ins = core.parse_inspect(json.dumps({
+            "path": "/EFI/BOOT/BOOTX64.EFI", "format": "PE32+ x86-64", "arch": "x86_64", "entry_offset": 0x200,
+            "file_size": 4096, "sha256": "a" * 64, "md5": "b" * 32, "signer": "CN=Test",
+            "regions": [{"name": ".text", "offset": 0x200, "size": 512, "exec": True, "entropy": 5.5}],
+            "imports_total": 1, "imports": ["KERNEL32.dll!ExitProcess"], "data_b64": "TVo=",
+        }))
+        im = core.format_inspect_report(ins)
+        self.assertIn("PE32+ x86-64", im)
+        self.assertIn("CN=Test", im)
+        self.assertIn("KERNEL32.dll!ExitProcess", im)
+
+
 class SyntaxTests(unittest.TestCase):
     def test_gui_compiles(self):
         with tempfile.TemporaryDirectory() as d:

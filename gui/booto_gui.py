@@ -1131,8 +1131,8 @@ class BootoWindow(Gtk.ApplicationWindow):
         return False
 
     def pick_path(self, title, folder=False, name=None):
-        """File chooser starting in output_dir(); name set -> save a new file, folder -> pick a folder,
-        neither -> open an existing file."""
+        """File chooser starting in output_dir() (USB storage when unlocked); name set -> save a new file,
+        folder -> pick a folder, neither -> open an existing file."""
         action = Gtk.FileChooserAction.SELECT_FOLDER if folder else \
             Gtk.FileChooserAction.SAVE if name else Gtk.FileChooserAction.OPEN
         dlg = Gtk.FileChooserDialog(title=title, transient_for=self, action=action)
@@ -1140,11 +1140,28 @@ class BootoWindow(Gtk.ApplicationWindow):
         if name:
             dlg.set_do_overwrite_confirmation(True)
             dlg.set_current_name(name)
-        if action != Gtk.FileChooserAction.OPEN:
-            dlg.set_current_folder(self.output_dir())
+        if action != Gtk.FileChooserAction.OPEN or self.storage_unlocked() or self.opts.report_dir:
+            start = self.opts.report_dir if (action == Gtk.FileChooserAction.OPEN and self.opts.report_dir
+                                             and os.path.isdir(self.opts.report_dir)) else self.output_dir()
+            dlg.set_current_folder(start)
         path = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
         dlg.destroy()
         return path
+
+    def save_text_artifact(self, title, default_name, text):
+        """Save a text/Markdown summary into USB storage (or a user-chosen folder), never to a suspect disk."""
+        path = self.pick_path(title, name=default_name)
+        if not path:
+            return
+        d = self.selected_drive()
+        target = None if self.scan_dir else (d["dev"] if d else None)
+        try:
+            dest, digest = core.write_report_text(path, text, target_dev=target, scan_dir=self.scan_dir)
+            self.message(title, "Saved to %s\n\nSHA-256: %s" % (dest, digest))
+        except ValueError as e:
+            self.message("Cannot save file", str(e))
+        except OSError as e:
+            self.message("Cannot save file", "Could not write %s: %s" % (path, e.strerror))
 
     # ---------- binary inspector ----------
     def on_inspect_local(self, path=None):
@@ -1196,9 +1213,17 @@ class BootoWindow(Gtk.ApplicationWindow):
         dlg.add_buttons("Close", Gtk.ResponseType.CLOSE)
         dlg.set_default_size(900, 600)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=12)
-        box.pack_start(label("Earlier: %s  %s\nLater:   %s  %s" % (
+        top = Gtk.Box(spacing=12)
+        top.pack_start(label("Earlier: %s  %s\nLater:   %s  %s" % (
             d["old_case_id"] or "-", d["old_time"], d["new_case_id"] or "-", d["new_time"]), css="muted mono",
-            selectable=True), False, False, 0)
+            selectable=True), True, True, 0)
+        save_btn = Gtk.Button(label="Save Diff...")
+        default_name = "diff_%s_vs_%s.md" % (core.safe_filename_stem(d["old_case_id"], "earlier"),
+                                             core.safe_filename_stem(d["new_case_id"], "later"))
+        save_btn.connect("clicked", lambda *_: self.save_text_artifact("Save Report Comparison", default_name,
+                                                                       core.format_diff_report(d)))
+        top.pack_end(save_btn, False, False, 0)
+        box.pack_start(top, False, False, 0)
         strip = Gtk.Box(spacing=8, homogeneous=True)
         strip.get_style_context().add_class("diff-strip")
         verdict = "%s → %s" % (d["old_verdict"], d["new_verdict"]) if d["verdict_changed"] else \
@@ -1382,6 +1407,11 @@ class BootoWindow(Gtk.ApplicationWindow):
         if rc:
             note += " (exit status %d: the drive reports warnings, see the raw output)" % rc
         head.pack_start(label(note, css="muted", wrap=True), True, True, 0)
+        save_btn = Gtk.Button(label="Save Report...")
+        default_name = "smart_%s.txt" % core.safe_filename_stem(args[-1], "disk")
+        save_btn.connect("clicked", lambda *_: self.save_text_artifact("Save Disk Health Report", default_name,
+                                                                       core.format_smart_report(args, s, text, rc)))
+        head.pack_end(save_btn, False, False, 0)
         box.pack_start(head, False, False, 0)
         grid = Gtk.Grid(column_spacing=12, row_spacing=4)
         wear = " / ".join(v for v in (s["media_errors"], s["percentage_used"] and s["percentage_used"] + " used") if v)
@@ -1650,8 +1680,12 @@ class Inspector:
         self.matches, self.match_i, self.match_key = [], -1, None
         self.dlg = Gtk.Dialog(title="Binary Inspector: %s" % (os.path.basename(ins["path"]) or "sample"),
                               transient_for=win, modal=False)
+        save_btn = self.dlg.add_button("Save Summary...", Gtk.ResponseType.NONE)
+        default_name = "inspect_%s.md" % core.safe_filename_stem(ins["path"], "sample")
+        save_btn.connect("clicked", lambda *_: win.save_text_artifact("Save Inspector Summary", default_name,
+                                                                      core.format_inspect_report(self.first)))
         self.dlg.add_buttons("Close", Gtk.ResponseType.CLOSE)
-        self.dlg.connect("response", lambda d, _r: d.destroy())
+        self.dlg.connect("response", lambda d, r: d.destroy() if r != Gtk.ResponseType.NONE else None)
         self.dlg.set_default_size(1020, 680)
         self.nb = Gtk.Notebook()
         self.nb.get_style_context().add_class("inspector")

@@ -1349,3 +1349,107 @@ def disk_health_error(argv, rc, summary):
     if failed or not has_data:
         return "%s could not read SMART data from %s (exit status %d)." % (os.path.basename(argv[0]), argv[-1], rc)
     return ""
+
+
+# ---------- saving tool summaries into report storage ----------
+
+def safe_filename_stem(text, default="report"):
+    """Filename-safe stem (A-Z a-z 0-9 _ - .), never empty or dot-only."""
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(str(text or ""))).strip("._-")[:48]
+    return stem or default
+
+
+def write_report_text(path, text, target_dev=None, scan_dir=None):
+    """Validate path (never /dev, target_dev or scan_dir) and write UTF-8 text without following a symlink."""
+    if isinstance(path, str) and os.path.islink(path):
+        raise ValueError("refusing to write through a symlink")
+    dest = validate_output_path(path, target_dev=target_dev, scan_dir=scan_dir)
+    if os.path.islink(dest):
+        raise ValueError("refusing to write through a symlink")
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    return dest, sha256_file(dest)
+
+
+def format_diff_report(d):
+    """Readable Markdown summary of diff_reports() for saving to USB storage."""
+    verdict = "%s -> %s" % (d["old_verdict"], d["new_verdict"]) if d["verdict_changed"] else (
+        "%s (unchanged)" % d["new_verdict"])
+    disk = {None: "Not compared", False: "Unchanged", True: "CHANGED"}[d["disk_changed"]]
+    lines = [
+        "# Booto Case Report Comparison",
+        "",
+        "- **Earlier:** %s (%s)" % (d["old_case_id"] or "-", d["old_time"] or "-"),
+        "- **Later:** %s (%s)" % (d["new_case_id"] or "-", d["new_time"] or "-"),
+        "- **Verdict:** %s" % verdict,
+        "- **Disk first 1 MiB:** %s" % disk,
+        "- **Findings:** +%d new, -%d resolved, %d unchanged" % (
+            len(d["added_findings"]), len(d["removed_findings"]), d["unchanged_count"]),
+        "",
+    ]
+    for title, items in (("New Findings", d["added_findings"]), ("Resolved Findings", d["removed_findings"])):
+        lines.append("## %s (%d)" % (title, len(items)))
+        if not items:
+            lines.append("- None")
+        for f in items:
+            lines.append("- **[%s]** `%s` — %s (%s)" % (f["severity"], f["rule"], f["name"] or f["rule"], f["where"] or "-"))
+        lines.append("")
+    lines.append("## Firmware Changes (%d)" % len(d["firmware_changes"]))
+    if not d["firmware_changes"]:
+        lines.append("- None")
+    for c in d["firmware_changes"]:
+        lines.append("- **%s:** %s -> %s (%s)" % (
+            c["name"], c["old_status"] or "not checked", c["new_status"] or "not checked",
+            c["new_detail"] or c["old_detail"] or "-"))
+    return "\n".join(lines) + "\n"
+
+
+def format_smart_report(args, summary, raw_text, rc=0):
+    """Readable text report of a read-only SMART / NVMe health check."""
+    lines = [
+        "Booto Disk Health Report (Read-Only)",
+        "====================================",
+        "Device: %s" % (args[-1] if args else "-"),
+        "Command: %s" % " ".join(args or ()),
+        "Exit status: %d" % rc,
+        "Health: %s" % summary.get("health", "UNKNOWN"),
+    ]
+    for label, key in (("Model", "model"), ("Serial", "serial"), ("Temperature", "temperature"),
+                       ("Power-On Hours", "power_on_hours"), ("Reallocated Sectors", "reallocated_sectors"),
+                       ("Pending Sectors", "pending_sectors"), ("Media Errors", "media_errors"),
+                       ("Percentage Used", "percentage_used")):
+        if summary.get(key):
+            lines.append("%s: %s" % (label, summary[key]))
+    lines.extend(["", "--- Raw Output ---", raw_text or ""])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def format_inspect_report(ins):
+    """Readable Markdown summary of a Binary Inspector capture for saving to USB storage."""
+    entry = "0x%x" % ins["entry_offset"] if ins["entry_offset"] >= 0 else "-"
+    lines = [
+        "# Booto Binary Inspector Summary",
+        "",
+        "- **Path:** `%s`" % (ins["path"] or "-"),
+        "- **Format:** %s" % (ins["format"] or "-"),
+        "- **Architecture:** %s" % (ins["arch"] or "-"),
+        "- **Entry offset:** %s" % entry,
+        "- **File size:** %d bytes (%s)" % (ins["file_size"], human_size(ins["file_size"])),
+        "- **SHA-256:** `%s`" % (ins["sha256"] or "-"),
+        "- **MD5:** `%s`" % (ins["md5"] or "-"),
+    ]
+    if ins.get("signer"):
+        lines.append("- **Signer (as written, not verified):** %s" % ins["signer"])
+    lines.extend(["", "## Sections / Regions (%d)" % len(ins["regions"])])
+    if not ins["regions"]:
+        lines.append("- None")
+    for r in ins["regions"]:
+        lines.append("- `%s` offset=`0x%x` size=`%d` exec=%s entropy=%.2f" % (
+            r["name"], r["offset"], r["size"], "yes" if r["exec"] else "no", r["entropy"]))
+    lines.extend(["", "## Imports / Symbols (%d of %d)" % (len(ins["imports"]), ins["imports_total"])])
+    if not ins["imports"]:
+        lines.append("- None")
+    for imp in ins["imports"]:
+        lines.append("- `%s`" % imp)
+    return "\n".join(lines) + "\n"
