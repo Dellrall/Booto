@@ -187,7 +187,8 @@ DATA_DEV="${PART2}"
 if [ "${ENCRYPT}" -eq 1 ]; then
     echo "[+] Step 4/5: Initializing Partition 2 as LUKS2 Encrypted Persistence..."
     echo "Enter passphrase for your forensic encrypted persistence container:"
-    cryptsetup luksFormat --type luks2 "${PART2}"
+    # Cap Argon2id memory at 256 MiB so sticks formatted on a big workstation still unlock on 1-2 GiB target machines.
+    cryptsetup luksFormat --type luks2 --pbkdf-memory 262144 "${PART2}"
     echo "[+] Opening LUKS container to create ext4 filesystem..."
     cryptsetup open "${PART2}" booto_persistence_init
     LUKS_OPENED=1

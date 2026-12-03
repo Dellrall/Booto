@@ -124,11 +124,28 @@ class DesktopAssets(unittest.TestCase):
         self.assertLess(text.index("systemctl disable smartmontools.service"), text.index("systemctl mask smartmontools.service"))
         self.assertIn("in_chroot python3 -c 'import capstone'", text)
 
+    def test_iso_size_and_boot_hygiene(self):
+        with open(os.path.join(ROOT, "scripts", "build_iso.sh")) as f:
+            text = f.read()
+        self.assertIn("SuggestsImportant=false", text)
+        self.assertIn("RecommendsImportant=false", text)
+        self.assertIn("build toolchain (gcc/cc) leaked", text)
+        self.assertIn("-comp zstd -Xcompression-level 19 -no-exports", text)
+        self.assertIn("COMPRESSLEVEL=19", text)
+        self.assertIn("Storage=volatile", text)
+        self.assertIn("--invalidation-mode checked-hash", text)
+        self.assertIn('rm -f "${ROOTFS_DIR}/boot"/vmlinuz-*', text)
+        # Third-party man pages must be pruned BEFORE installing Booto's own man pages.
+        self.assertLess(text.index('rm -rf "${ROOTFS_DIR}/usr/share/man"/*'), text.index('man/booto.1'))
+        # Never prune hwdb.d (SOURCE_DATE_EPOCH can trigger systemd-hwdb-update at boot).
+        code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotIn("hwdb.d", code)
+
     def test_shell_syntax(self):
         for path in ("assets/xfce/booto-desktop", "assets/xfce/xinitrc", "assets/xfce/booto-reports",
-                     "scripts/build_iso.sh"):
+                     "assets/booto-storage", "scripts/build_iso.sh", "scripts/setup_usb.sh"):
             path = os.path.join(ROOT, path)
-            shells = ["bash"] if path.endswith(".sh") else ["bash", "sh"]  # /bin/sh scripts must parse in dash too
+            shells = ["bash"] if (path.endswith(".sh") or path.endswith("booto-storage")) else ["bash", "sh"]
             for sh in shells:
                 r = subprocess.run([sh, "-n", path], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, sh + " " + path + ": " + r.stderr)
