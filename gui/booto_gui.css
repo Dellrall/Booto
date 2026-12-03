@@ -155,3 +155,19 @@ button.storage-unavailable label { color: #8b949e; }
 .ent-mid    { background-color: #1f4f8a; }
 .ent-high   { background-color: #d29922; }
 .ent-packed { background-color: #f85149; }
+
+/* Compare Reports summary strip */
+.diff-strip { padding: 4px 0 8px 0; }
+.diff-cell {
+    background-color: #161d26;
+    border: 1px solid #253040;
+    border-radius: 8px;
+    padding: 8px 12px;
+}
+.diff-value { font-size: 1.1em; font-weight: bold; }
+
+/* Disk Health badge */
+.health-badge { border-radius: 999px; padding: 4px 14px; font-size: 1.2em; font-weight: 800; }
+.health-passed  { background: #0f2a1a; color: #2ea043; border: 1px solid #2ea043; }
+.health-failed  { background: #2d1517; color: #f85149; border: 1px solid #f85149; }
+.health-unknown { background: #2b2210; color: #d29922; border: 1px solid #d29922; }

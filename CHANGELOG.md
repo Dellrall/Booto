@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- booto-gui **Compare Reports** (Expert → Case & Tools, and beside Export once a report is loaded) sets an earlier `case_*.json` beside the current report, or two saved reports side by side: verdict change, whether the disk's first 1 MiB changed, new and resolved findings (matched by rule, path, SHA-256 and severity) and host firmware status changes.
+- booto-gui **View Timeline** runs Sleuth Kit `mactime -d` on a bodyfile (offered right after `--bodyfile` writes one) and shows it with a file/date search, a MACB filter and Save CSV; at most 5000 rows are loaded, with a notice when the rest is cut.
+- booto-gui **Disk Health (SMART)** (Expert → Evidence and Case & Tools) reads the selected drive's whole-disk SMART health strictly read-only with `smartctl -i -H -A` (or `nvme smart-log` when `smartctl` is missing): a PASSED/FAILED/UNKNOWN badge, model, serial, temperature, power-on hours, reallocated/pending sectors, media errors and wear, plus the raw output. No self-test is started and no setting is written.
+
 ## [1.13.2] - 2026-12-03
 
 ### Added

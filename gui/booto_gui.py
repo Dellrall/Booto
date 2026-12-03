@@ -80,6 +80,11 @@ HELP_PAGES = (
                "(--acquire), recover deleted NTFS files (--undelete), write an executable hash list (--hashlist), "
                "a timeline bodyfile (--bodyfile) or a boot baseline (--baseline), and inspect any local file in the "
                "Binary Inspector. Each writes only where you choose, never to the drive being examined.\n\n"
+               "<b>Compare Reports</b> sets an earlier case report beside the current one (or two saved reports): "
+               "verdict change, whether the disk's first 1 MiB changed, new and resolved findings and firmware "
+               "changes. <b>View Timeline</b> runs Sleuth Kit <tt>mactime</tt> on a bodyfile, with search, a MACB "
+               "filter and Save CSV. <b>Disk Health (SMART)</b> reads the selected drive's health with "
+               "<tt>smartctl -i -H -A</tt> (or <tt>nvme smart-log</tt>): read-only, no self-tests, no settings.\n\n"
                "<b>Live Log</b>: booto's output while a scan or tool runs."),
     ("Shortcuts", "<tt>F5</tt>        Scan\n<tt>F6</tt>        Export report\n<tt>F4</tt>        USB storage\n"
                   "<tt>Ctrl+F</tt>    Search findings\n"
@@ -393,6 +398,7 @@ class BootoWindow(Gtk.ApplicationWindow):
         self.scan_btn.set_sensitive(self.proc is None and bool(self.scan_dir or d))
         for b in self.tool_btns:
             b.set_sensitive(self.proc is None)
+        self.health_btn.set_sensitive(self.proc is None and not self.mock and bool(d) and not self.scan_dir)
 
     def on_pick_folder(self):
         dlg = Gtk.FileChooserDialog(title="Choose a system folder to scan", transient_for=self,
@@ -823,7 +829,14 @@ class BootoWindow(Gtk.ApplicationWindow):
         self.export_btn = Gtk.Button(label="Export Signed Report")
         self.export_btn.set_tooltip_text("Copy the sealed JSON and Markdown report (F6)")
         self.export_btn.connect("clicked", lambda *_: self.on_export())
-        c.pack_start(self.export_btn, False, False, 0)
+        row = Gtk.Box(spacing=6)
+        row.pack_start(self.export_btn, True, True, 0)
+        self.compare_btn = Gtk.Button(label="Compare...")
+        self.compare_btn.set_tooltip_text("Compare this report with an earlier case report")
+        self.compare_btn.connect("clicked", lambda *_: self.on_compare_reports())
+        self.compare_btn.set_no_show_all(True)  # shown only once a report is loaded
+        row.pack_start(self.compare_btn, False, False, 0)
+        c.pack_start(row, False, False, 0)
         self.export_hint = label(css="muted", wrap=True)
         c.pack_start(self.export_hint, False, False, 0)
         self.export_status = label(css="muted mono", wrap=True, selectable=True)
@@ -866,6 +879,7 @@ class BootoWindow(Gtk.ApplicationWindow):
         self.export_btn.set_sensitive(ok)
         self.view_md_btn.set_sensitive(ok)
         self.open_folder_btn.set_sensitive(ok)
+        self.compare_btn.set_visible(ok and self.report is not None)
 
     def on_open_folder(self):
         self.open_folder(self.export_dir or self.work_dir)
@@ -974,6 +988,11 @@ class BootoWindow(Gtk.ApplicationWindow):
                 b = Gtk.Button(label="Copy")
                 b.connect("clicked", lambda _b, v=value: self.copy(v))
                 self.ev_grid.attach(b, 2, r, 1, 1)
+            elif key == "Target" and value.startswith("/dev/") and not self.mock:
+                b = Gtk.Button(label="Disk Health (SMART)")
+                b.set_tooltip_text("Read this drive's SMART health, read-only")
+                b.connect("clicked", lambda _b, v=value: self.on_disk_health(v))
+                self.ev_grid.attach(b, 2, r, 1, 1)
         self.ev_grid.show_all()
         self.ev_store.clear()
         for name, status, text in core.evidence_engine_rows(self.report):
@@ -1016,16 +1035,35 @@ class BootoWindow(Gtk.ApplicationWindow):
                              "onto the drive being examined.", css="muted", wrap=True), False, False, 0)
         tools = Gtk.Grid(column_spacing=6, row_spacing=6, column_homogeneous=True)
         self.tool_btns = []
-        for i, (key, title, tip, *_rest) in enumerate(TOOLS):
+        btns = []
+        for key, title, tip, *_rest in TOOLS:
             b = Gtk.Button(label=title)
             b.set_tooltip_text(tip)
             b.connect("clicked", lambda _b, k=key: self.on_tool(k))
-            tools.attach(b, i % 2, i // 2, 1, 1)
             self.tool_btns.append(b)
+            btns.append(b)
+            if key == "acquire":
+                self.health_btn = Gtk.Button(label="Disk Health (SMART)...")
+                self.health_btn.set_tooltip_text("Read the selected drive's SMART health with smartctl -i -H -A "
+                                                 "(read-only: no self-test, no settings)")
+                self.health_btn.connect("clicked", lambda *_: self.on_disk_health())
+                self.health_btn.set_sensitive(False)  # refresh enables it for a real drive
+                btns.append(self.health_btn)
+            elif key == "bodyfile":
+                b = Gtk.Button(label="View Timeline (mactime)...")
+                b.set_tooltip_text("Open a bodyfile as a filesystem timeline (mactime -d -b)")
+                b.connect("clicked", lambda *_: self.on_view_timeline())
+                btns.append(b)
         b = Gtk.Button(label="Inspect Local File...")
         b.set_tooltip_text("Open any file in the Binary Inspector, read-only (--inspect-file)")
         b.connect("clicked", lambda *_: self.on_inspect_local())
-        tools.attach(b, len(TOOLS) % 2, len(TOOLS) // 2, 1, 1)
+        btns.append(b)
+        b = Gtk.Button(label="Compare Reports...")
+        b.set_tooltip_text("What changed between two case reports (case_*.json)")
+        b.connect("clicked", lambda *_: self.on_compare_reports())
+        btns.append(b)
+        for i, b in enumerate(btns):
+            tools.attach(b, i % 2, i // 2, 1, 1)
         box.pack_start(tools, False, False, 0)
         sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
         sw.add(box)
@@ -1061,11 +1099,25 @@ class BootoWindow(Gtk.ApplicationWindow):
                 "Image %s?" % target, "Booto copies the whole drive, read-only, into %s. This needs as much free "
                 "space as the drive is large and can take a long time. A full scan runs afterwards." % args[-1]):
             return
-        err = self.start_booto(args, lambda rc: self.on_tool_done(rc, title))
+        done = (lambda rc: self.on_bodyfile_done(rc, title, args[-1])) if key == "bodyfile" else \
+            (lambda rc: self.on_tool_done(rc, title))
+        err = self.start_booto(args, done)
         if err:
             self.message(title, "Could not start booto: %s" % err.strerror)
             return
         self.expert_nb.set_current_page(self.log_page)
+
+    def on_bodyfile_done(self, rc, title, path):
+        """booto exits non-zero when the scan finds threats, so offer the timeline whenever a bodyfile was written."""
+        self.on_tool_done(rc, title)
+        try:
+            written = not self.cancelled and os.path.getsize(path) > 0
+        except OSError:
+            written = False
+        if written and self.confirm("Open the timeline?", "The bodyfile is saved at %s. Open it in the Timeline "
+                                    "Viewer (mactime)?" % path):
+            self.on_view_timeline(path)
+        return False
 
     def pick_path(self, title, folder=False, name=None):
         """File chooser starting in output_dir(); name set -> save a new file, folder -> pick a folder,
@@ -1210,6 +1262,253 @@ class BootoWindow(Gtk.ApplicationWindow):
         sw.add(tv)
         box.pack_start(sw, True, True, 0)
         return box
+
+    # ---------- compare reports ----------
+    def on_compare_reports(self):
+        """The current report against an earlier one; with no scan yet, two saved reports."""
+        try:
+            if self.report is not None and self.has_report_files():
+                path = self.pick_path("Choose an earlier case report (case_*.json)")
+                if not path:
+                    return
+                old, new = core.load_report_file(path), self.report
+            else:
+                path = self.pick_path("Choose the earlier case report (case_*.json)")
+                if not path:
+                    return
+                old = core.load_report_file(path)
+                path = self.pick_path("Choose the later case report (case_*.json)")
+                if not path:
+                    return
+                new = core.load_report_file(path)
+        except ValueError as e:
+            self.message("Cannot compare reports", str(e))
+            return
+        self.show_compare(core.diff_reports(old, new))
+
+    def show_compare(self, d):
+        dlg = Gtk.Dialog(title="Compare Case Reports", transient_for=self, modal=True)
+        dlg.add_buttons("Close", Gtk.ResponseType.CLOSE)
+        dlg.set_default_size(900, 600)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=12)
+        box.pack_start(label("Earlier: %s  %s\nLater:   %s  %s" % (
+            d["old_case_id"] or "-", d["old_time"], d["new_case_id"] or "-", d["new_time"]), css="muted mono",
+            selectable=True), False, False, 0)
+        strip = Gtk.Box(spacing=8, homogeneous=True)
+        strip.get_style_context().add_class("diff-strip")
+        verdict = "%s → %s" % (d["old_verdict"], d["new_verdict"]) if d["verdict_changed"] else \
+            "%s (unchanged)" % d["new_verdict"]
+        disk = {None: ("Not compared", "muted"), False: ("Unchanged", "ok"), True: ("CHANGED", "bad")}[d["disk_changed"]]
+        added, removed = len(d["added_findings"]), len(d["removed_findings"])
+        for title, value, tone in (
+                ("Verdict", verdict, "warn" if d["verdict_changed"] else "text"),
+                ("Disk first 1 MiB", disk[0], disk[1]),
+                ("Findings", "+%d new   -%d resolved   %d unchanged" % (added, removed, d["unchanged_count"]),
+                 "bad" if added else "ok" if removed else "text")):
+            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            cell.get_style_context().add_class("diff-cell")
+            cell.pack_start(label(title, css="muted"), False, False, 0)
+            cell.pack_start(label(value, css="diff-value tone-" + tone, wrap=True, selectable=True), False, False, 0)
+            strip.pack_start(cell, True, True, 0)
+        box.pack_start(strip, False, False, 0)
+        nb = Gtk.Notebook()
+        for title, findings in (("New Findings", d["added_findings"]), ("Resolved Findings", d["removed_findings"])):
+            store = Gtk.ListStore(str, str, str, str, str)  # severity, colour, finding, rule, where
+            for f in findings:
+                store.append([f["severity"], SEV_COLOURS[f["severity"]], f["name"] or f["rule"], f["rule"], f["where"]])
+            nb.append_page(self.table(store, (("Severity", 0, 1), ("Finding", 2, None), ("Rule", 3, None),
+                                              ("Detail", 4, None)), 200),
+                           Gtk.Label(label="%s (%d)" % (title, len(findings))))
+        store = Gtk.ListStore(str, str, str, str, str, str)  # check, before, colour, after, colour, detail
+        for c in d["firmware_changes"]:
+            old, new = c["old_status"] or "not checked", c["new_status"] or "not checked"
+            store.append([c["name"], old, STATUS_COLOURS.get(old, "#8b949e"), new, STATUS_COLOURS.get(new, "#8b949e"),
+                          c["new_detail"] or c["old_detail"]])
+        nb.append_page(self.table(store, (("Host firmware check", 0, None), ("Before", 1, 2), ("After", 3, 4),
+                                          ("Detail", 5, None)), 200),
+                       Gtk.Label(label="Firmware Changes (%d)" % len(d["firmware_changes"])))
+        box.pack_start(nb, True, True, 0)
+        dlg.get_content_area().pack_start(box, True, True, 0)
+        dlg.show_all()
+        dlg.run()
+        dlg.destroy()
+
+    # ---------- timeline viewer ----------
+    def on_view_timeline(self, path=None):
+        path = path or self.pick_path("Choose a bodyfile (from Timeline Bodyfile)")
+        if not path:
+            return
+        try:
+            args = core.build_mactime_args(path)
+        except ValueError as e:
+            self.message("Cannot open the timeline", str(e))
+            return
+
+        def work():
+            with tempfile.TemporaryFile() as err:
+                proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
+                data = proc.stdout.read(core.MACTIME_MAX_BYTES + 1)
+                capped = len(data) > core.MACTIME_MAX_BYTES
+                if capped:  # keep whole lines only
+                    proc.kill()
+                    data = data[:data.rfind(b"\n", 0, core.MACTIME_MAX_BYTES) + 1]
+                proc.stdout.close()
+                rc = proc.wait()
+                rows, truncated = core.parse_mactime_csv(data)
+                if rc != 0 and not capped and not rows:
+                    err.seek(0)
+                    msg = err.read(4096).decode(errors="replace").strip()[-600:]
+                    raise core.BootoDataError(msg or "mactime exited with status %d" % rc)
+            return rows, truncated or capped
+
+        def done(res):
+            if isinstance(res, Exception):
+                self.message("Cannot open the timeline", str(res))
+            else:
+                self.show_timeline(path, *res)
+        in_thread(work, done)
+
+    def show_timeline(self, path, rows, truncated):
+        dlg = Gtk.Dialog(title="Filesystem Timeline: %s" % os.path.basename(path), transient_for=self, modal=True)
+        dlg.add_buttons("Close", Gtk.ResponseType.CLOSE)
+        dlg.set_default_size(1040, 620)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+        top = Gtk.Box(spacing=8)
+        search = Gtk.SearchEntry(placeholder_text="File / date")
+        search.get_accessible().set_name("Filter timeline")
+        top.pack_start(search, True, True, 0)
+        macb = Gtk.ComboBoxText()
+        for key, title in (("", "All"), ("m", "Modified"), ("a", "Accessed"), ("c", "Changed"), ("b", "Born")):
+            macb.append(key, title)
+        macb.set_active_id("")
+        macb.set_tooltip_text("Only rows where this time is set (MACB)")
+        top.pack_start(macb, False, False, 0)
+        save = Gtk.Button(label="Save CSV...")
+        save.set_tooltip_text("Save the rows shown as CSV")
+        top.pack_start(save, False, False, 0)
+        box.pack_start(top, False, False, 0)
+        count = label(css="muted", wrap=True)
+        box.pack_start(count, False, False, 0)
+        store = Gtk.ListStore(str, str, str, str, str)
+        tv = Gtk.TreeView(model=store)
+        for title, col in (("Date", 0), ("Size", 1), ("MACB", 2), ("Mode", 3), ("File", 4)):
+            column = Gtk.TreeViewColumn(title, Gtk.CellRendererText(family="monospace"), text=col)
+            column.set_resizable(True)
+            tv.append_column(column)
+        shown = []
+
+        def fill(*_):
+            shown[:] = core.filter_timeline_rows(rows, search.get_text(), macb.get_active_id() or "")
+            store.clear()
+            for r in shown:
+                store.append([r["date"], r["size"], r["macb"], r["mode"], r["file"]])
+            count.set_text("%d of %d rows%s" % (len(shown), len(rows), (
+                "; only the first %d timeline rows are loaded, use mactime in a terminal for the rest"
+                % len(rows)) if truncated else ""))
+        search.connect("search-changed", fill)
+        macb.connect("changed", fill)
+        save.connect("clicked", lambda *_: self.save_timeline_csv(shown))
+        fill()
+        sw = Gtk.ScrolledWindow(vexpand=True)
+        sw.add(tv)
+        box.pack_start(sw, True, True, 0)
+        dlg.get_content_area().pack_start(box, True, True, 0)
+        dlg.show_all()
+        dlg.run()
+        dlg.destroy()
+
+    def save_timeline_csv(self, rows):
+        path = self.pick_path("Save timeline CSV", name="timeline.csv")
+        if not path:
+            return
+        d = self.selected_drive()
+        try:
+            out = core.validate_output_path(path, None if self.scan_dir else (d["dev"] if d else None), self.scan_dir)
+            with open(out, "w", newline="", encoding="utf-8") as f:
+                f.write(core.timeline_csv_text(rows))
+        except ValueError as e:
+            self.message("Cannot save the timeline", str(e))
+        except OSError as e:
+            self.message("Cannot save the timeline", "Could not write %s: %s" % (path, e.strerror))
+
+    # ---------- disk health ----------
+    def on_disk_health(self, dev=None):
+        if self.mock:
+            self.message("Demo mode", "Disk health is off with mock drives: there is no real disk to read.")
+            return
+        if dev is None:
+            d = None if self.scan_dir else self.selected_drive()
+            if not d:
+                self.message("Disk Health", "Pick a drive in step 1 first; SMART health is read from a device.")
+                return
+            dev = d["dev"]
+        try:
+            args = core.build_disk_health_args(dev)
+        except ValueError as e:
+            self.message("Disk Health", str(e))
+            return
+
+        def work():
+            r = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+            text = r.stdout[:core.SMART_MAX_TEXT].decode("utf-8", errors="replace")
+            summary = core.parse_smart_summary(text)
+            err = core.disk_health_error(args, r.returncode, summary)
+            if err:
+                tail = (text + r.stderr[:4096].decode(errors="replace")).strip()[-600:]
+                raise core.BootoDataError(err + ("\n\n" + tail if tail else ""))
+            return text, summary, r.returncode
+
+        def done(res):
+            if isinstance(res, Exception):
+                self.message("Disk Health", str(res))
+            else:
+                self.show_disk_health(args, *res)
+        in_thread(work, done)
+
+    def show_disk_health(self, args, text, s, rc):
+        dlg = Gtk.Dialog(title="Disk Health (Read-Only)", transient_for=self, modal=True)
+        dlg.add_buttons("Close", Gtk.ResponseType.CLOSE)
+        dlg.set_default_size(820, 560)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=12)
+        head = Gtk.Box(spacing=12)
+        badge = label(s["health"], css="health-badge health-" + s["health"].lower())
+        head.pack_start(badge, False, False, 0)
+        note = "SMART overall health of %s, read with %s" % (args[-1], os.path.basename(args[0]))
+        if rc:
+            note += " (exit status %d: the drive reports warnings, see the raw output)" % rc
+        head.pack_start(label(note, css="muted", wrap=True), True, True, 0)
+        box.pack_start(head, False, False, 0)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=4)
+        wear = " / ".join(v for v in (s["media_errors"], s["percentage_used"] and s["percentage_used"] + " used") if v)
+        sectors = " / ".join(v or "-" for v in (s["reallocated_sectors"], s["pending_sectors"])) \
+            if s["reallocated_sectors"] or s["pending_sectors"] else ""
+        for r, (key, value) in enumerate((
+                ("Device", args[-1]), ("Model", s["model"]), ("Serial", s["serial"]),
+                ("Temperature", s["temperature"]), ("Power-On Hours", s["power_on_hours"]),
+                ("Reallocated / Pending Sectors", sectors), ("Media Errors / Wear", wear))):
+            grid.attach(label(key, css="muted"), 0, r, 1, 1)
+            v = label(value or "-", css="mono", wrap=True, selectable=True)
+            v.set_hexpand(True)
+            grid.attach(v, 1, r, 1, 1)
+        box.pack_start(grid, False, False, 0)
+        exp = Gtk.Expander(label="Raw SMART Output")
+        raw = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        tv = Gtk.TextView(editable=False, monospace=True, cursor_visible=False, left_margin=8, top_margin=8)
+        tv.get_style_context().add_class("log")
+        tv.get_buffer().set_text("$ %s\n%s" % (" ".join(args), text))
+        sw = Gtk.ScrolledWindow(vexpand=True)
+        sw.set_min_content_height(220)
+        sw.add(tv)
+        raw.pack_start(sw, True, True, 0)
+        copy = Gtk.Button(label="Copy")
+        copy.connect("clicked", lambda *_: self.copy(text))
+        raw.pack_start(copy, False, False, 0)
+        exp.add(raw)
+        box.pack_start(exp, True, True, 0)
+        dlg.get_content_area().pack_start(box, True, True, 0)
+        dlg.show_all()
+        dlg.run()
+        dlg.destroy()
 
     def table(self, store, cols, min_height=90, wrap=False):
         """Wide columns (Note, Detail) ellipsize, or wrap when wrap is set."""
