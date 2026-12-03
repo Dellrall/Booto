@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/openat2.h>
+#include <openssl/evp.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -186,28 +187,38 @@ static void check_file(int rootfd, const char *rel, const char *expected, const 
         return;
     }
     bool sha = strlen(expected) == 64;
-    md5_ctx_t md5;
-    sha256_ctx_t sha256;
-    if (sha) sha256_init(&sha256);
-    else md5_init(&md5);
-    uint8_t buf[16384];
+    EVP_MD_CTX *md = EVP_MD_CTX_new();
+    if (!md || EVP_DigestInit_ex(md, sha ? EVP_sha256() : EVP_md5(), NULL) != 1) {
+        EVP_MD_CTX_free(md);
+        close(fd);
+        res->files_unreadable++;
+        LOG_WARN("Digest init failed for /%s", rel);
+        return;
+    }
+    uint8_t buf[65536];
     ssize_t n;
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        if (sha) sha256_update(&sha256, buf, (size_t)n);
-        else md5_update(&md5, buf, (size_t)n);
+    bool ok = true;
+    while (ok && (n = read(fd, buf, sizeof(buf))) > 0) {
+        ok = EVP_DigestUpdate(md, buf, (size_t)n) == 1;
     }
     close(fd);
-    if (n < 0) {
+    uint8_t digest[32];
+    unsigned int dlen = 0;
+    unsigned int want_len = sha ? 32u : 16u;
+    if (!ok || n < 0 || EVP_DigestFinal_ex(md, digest, &dlen) != 1 || dlen != want_len) {
+        EVP_MD_CTX_free(md);
         res->files_unreadable++;
         LOG_WARN("Read error on /%s", rel);
         return;
     }
-    uint8_t digest[32];
-    size_t dlen = sha ? 32 : 16;
-    if (sha) sha256_final(&sha256, digest);
-    else md5_final(&md5, digest);
+    EVP_MD_CTX_free(md);
+    static const char HEX[] = "0123456789abcdef";
     char hex[65];
-    for (size_t i = 0; i < dlen; i++) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    for (unsigned int i = 0; i < dlen; i++) {
+        hex[i * 2] = HEX[digest[i] >> 4];
+        hex[i * 2 + 1] = HEX[digest[i] & 0x0fu];
+    }
+    hex[dlen * 2] = '\0';
     res->files_checked++;
     if (strcmp(hex, expected) != 0) add_finding(res, rel, pkg, expected, hex, "content differs from package", sev);
 }
@@ -306,16 +317,17 @@ static bool mtree_keyword(const char *kw, const char *key, char *out, size_t out
 }
 
 /* pacman's desc lists config files the admin may edit under "%BACKUP%" as "<path>\t<md5>", up to a blank line. */
-static bool is_backup(const char *desc, const char *rel) {
-    if (!desc) return false;
-    const char *p = desc;
-    if (strncmp(p, "%BACKUP%\n", 9) != 0) {
-        p = strstr(p, "\n%BACKUP%\n");
-        if (!p) return false;
-        p++;
-    }
+static const char *find_backup_section(const char *desc) {
+    if (!desc) return NULL;
+    if (strncmp(desc, "%BACKUP%\n", 9) == 0) return desc + 9;
+    const char *p = strstr(desc, "\n%BACKUP%\n");
+    return p ? p + 10 : NULL;
+}
+
+static bool is_backup(const char *backup_sec, const char *rel) {
+    if (!backup_sec) return false;
     size_t rlen = strlen(rel);
-    for (p += 9; *p && *p != '\n' && *p != '%';) {
+    for (const char *p = backup_sec; *p && *p != '\n' && *p != '%';) {
         const char *nl = strchr(p, '\n');
         const char *q = *p == '/' ? p + 1 : p;
         if (strncmp(q, rel, rlen) == 0 && q[rlen] == '\t') return true;
@@ -328,6 +340,7 @@ static bool is_backup(const char *desc, const char *rel) {
 /* Lines are "./path key=value ..."; "/set key=value ..." sets defaults (type) for later lines.
  * A changed %BACKUP% file (desc) is MEDIUM; any other changed file is CRITICAL. */
 static void check_mtree(int rootfd, char *text, const char *desc, const char *pkg, pkg_scan_result_t *res) {
+    const char *backup_sec = find_backup_section(desc);
     char set_type[16] = "file";
     for (char *line = text, *next; line; line = next) {
         next = strchr(line, '\n');
@@ -348,23 +361,60 @@ static void check_mtree(int rootfd, char *text, const char *desc, const char *pk
         char *rel = line + 2;
         mtree_unescape(rel);
         if (!is_system_path(rel)) continue;
-        check_file(rootfd, rel, digest, pkg, res, is_backup(desc, rel) ? SEVERITY_MEDIUM : SEVERITY_CRITICAL, false);
+        check_file(rootfd, rel, digest, pkg, res, is_backup(backup_sec, rel) ? SEVERITY_MEDIUM : SEVERITY_CRITICAL, false);
     }
 }
 
-/* Reads at most cap bytes of an untrusted regular file inside the root without following a final symlink. */
+/* Reads at most cap bytes of an untrusted regular file inside the root without following a final symlink.
+ * Leaves at least one spare byte past *len for callers that NUL-terminate the returned buffer. */
 static uint8_t *read_in_root(int dirfd, const char *rel, size_t cap, size_t *len) {
     int fd = open_typed(dirfd, rel, S_IFREG);
     if (fd < 0) return NULL;
-    uint8_t *buf = malloc(cap + 1);
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return NULL;
+    }
+    if (st.st_size > 0 && (uint64_t)st.st_size > cap) {
+        close(fd);
+        errno = EFBIG;
+        return NULL;
+    }
+    size_t alloc = (st.st_size > 0 ? (size_t)st.st_size : 4096u) + 1u;
+    if (alloc > cap + 1u) alloc = cap + 1u;
+    uint8_t *buf = malloc(alloc);
     size_t n = 0;
     ssize_t r = 0;
-    while (buf && n <= cap && (r = read(fd, buf + n, cap + 1 - n)) > 0) n += (size_t)r;
+    while (buf) {
+        if (n == alloc) {
+            if (alloc > cap) break; /* n == cap + 1: exceeded cap */
+            size_t next = alloc <= (cap + 1u) / 2u ? alloc * 2u : cap + 1u;
+            uint8_t *grown = realloc(buf, next);
+            if (!grown) {
+                free(buf);
+                buf = NULL;
+                break;
+            }
+            buf = grown;
+            alloc = next;
+        }
+        r = read(fd, buf + n, alloc - n);
+        if (r <= 0) break;
+        n += (size_t)r;
+    }
     close(fd);
     if (!buf || r < 0 || n > cap) {
         free(buf);
         if (n > cap) errno = EFBIG;
         return NULL;
+    }
+    if (n == alloc) {
+        uint8_t *grown = realloc(buf, n + 1u);
+        if (!grown) {
+            free(buf);
+            return NULL;
+        }
+        buf = grown;
     }
     *len = n;
     return buf;

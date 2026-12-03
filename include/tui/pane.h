@@ -124,7 +124,10 @@ static inline int pane_finding_index(const forensic_scan_report_t *r, booto_seve
 static inline int pane_finding_shown(const forensic_scan_report_t *r, booto_severity_t min, const char *q) {
     int n = 0;
     scan_finding_t f;
-    while (pane_finding_index(r, min, q, n, &f) >= 0) n++;
+    for (int i = 0; forensic_scan_finding(r, i, &f); i++)
+        if (f.severity >= min &&
+            (pane_has_text(f.name, q) || pane_has_text(f.where, q) || pane_has_text(f.rule, q) || pane_has_text(f.detail, q)))
+            n++;
     return n;
 }
 

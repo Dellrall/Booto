@@ -278,7 +278,11 @@ booto_error_t uefi_parse_pe_file(const char *path, pe_efi_info_t *info) {
     if (ret == BOOTO_OK && info->sbat_size) sbat_check(buf + info->sbat_ptr, info->sbat_size, info->sbat_revoked,
                                                        sizeof(info->sbat_revoked));
     if (ret == BOOTO_OK) authenticode_verify(buf, (size_t)fsize, info);
-    if (ret == BOOTO_OK) ret = yara_scan_buffer(buf, (size_t)fsize, info->yara, YARA_MAX_MATCHES, &info->yara_count);
+    // Callers ignore YARA hits on Microsoft-signed binaries; still check rule load status so missing rules stay INCOMPLETE.
+    if (ret == BOOTO_OK) {
+        if (info->authenticode_microsoft) ret = yara_rules_status();
+        else ret = yara_scan_buffer(buf, (size_t)fsize, info->yara, YARA_MAX_MATCHES, &info->yara_count);
+    }
     snprintf(info->file_path, sizeof(info->file_path), "%s", path);
     free(buf);
 

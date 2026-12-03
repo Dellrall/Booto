@@ -21,8 +21,9 @@
 #define SCN_MEM_EXECUTE 0x20000000u
 #define SHF_EXEC        0x4u
 #define SHT_NOBITS_     8u
-#define META_MAX        (64u * 1024 * 1024) /* PE/ELF bytes read for imports and signer */
-#define META_STEPS      65536u              /* import/symbol entries walked at most */
+#define ELF_MAP_MAX     (100u * 1024 * 1024) /* matches elf_parse_file() 100 MiB cap */
+#define META_MAX        (64u * 1024 * 1024)  /* PE/ELF bytes read for imports and signer */
+#define META_STEPS      65536u               /* import/symbol entries walked at most */
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -68,12 +69,12 @@ static bool map_pe(inspect_sample_t *s) {
     return true;
 }
 
-/* ELF section headers usually sit at the end of the file, past the sample: parse the whole file. */
-static bool map_elf(inspect_sample_t *s, const char *path) {
+/* ELF section headers usually sit at the end of the file, past the sample: parse from one bounded read of fd. */
+static bool map_elf_buf(inspect_sample_t *s, const uint8_t *buf, size_t len) {
     if (s->len < 4 || memcmp(s->data, "\x7f" "ELF", 4) != 0) return false;
     elf_binary_info_t *e = calloc(1, sizeof(*e));
     if (!e) return true;
-    if (elf_parse_file(path, e) == BOOTO_OK) {
+    if (buf && len > 0 && elf_parse_buffer(buf, len, e) == BOOTO_OK) {
         snprintf(s->format, sizeof(s->format), "ELF%s %s", e->is_64bit ? "64" : "32", machine_name(e->machine_type));
         for (int i = 0; i < e->section_count && i < MAX_ELF_SECTIONS; i++) {
             const elf_section_info_t *c = &e->sections[i];
@@ -310,19 +311,24 @@ void inspect_parse_meta(const uint8_t *buf, size_t len, inspect_sample_t *out) {
 }
 
 /* Entropy of each region over the bytes the capture read (offsets past hashed_len count nothing). */
-static void region_entropy(inspect_sample_t *s, int fd, uint8_t *buf) {
+static void region_entropy(inspect_sample_t *s, int fd, uint8_t *buf, const uint8_t *cached, size_t cached_len) {
     for (int i = 0; i < s->region_count; i++) {
         inspect_region_t *r = &s->regions[i];
         size_t hist[256] = {0}, n = 0;
         uint64_t end = r->offset + r->size < r->offset ? s->hashed_len : r->offset + r->size;
         if (end > s->hashed_len) end = s->hashed_len;
-        for (uint64_t off = r->offset; off < end;) {
-            size_t want = end - off < CHUNK ? (size_t)(end - off) : CHUNK;
-            ssize_t got = pread(fd, buf, want, (off_t)off);
-            if (got <= 0) break;
-            for (ssize_t k = 0; k < got; k++) hist[buf[k]]++;
-            n += (size_t)got;
-            off += (uint64_t)got;
+        if (cached && end <= cached_len) {
+            for (uint64_t off = r->offset; off < end; off++) hist[cached[off]]++;
+            n = end > r->offset ? (size_t)(end - r->offset) : 0;
+        } else {
+            for (uint64_t off = r->offset; off < end;) {
+                size_t want = end - off < CHUNK ? (size_t)(end - off) : CHUNK;
+                ssize_t got = pread(fd, buf, want, (off_t)off);
+                if (got <= 0) break;
+                for (ssize_t k = 0; k < got; k++) hist[buf[k]]++;
+                n += (size_t)got;
+                off += (uint64_t)got;
+            }
         }
         r->entropy = entropy_bits(hist, n);
     }
@@ -340,16 +346,13 @@ static ssize_t read_at(int fd, uint8_t *dst, size_t n, uint64_t off) {
     return (ssize_t)got;
 }
 
-/* PE imports and certificates and ELF dynamic tables lie past the sample: parse up to META_MAX of the file. */
-static void parse_meta_file(int fd, inspect_sample_t *s, uint64_t max_bytes) {
-    bool exe = s->len >= 4 && (memcmp(s->data, "MZ", 2) == 0 || memcmp(s->data, "\x7f" "ELF", 4) == 0);
-    uint64_t want = s->file_size < max_bytes ? s->file_size : max_bytes;
-    if (want > META_MAX) want = META_MAX;
-    uint8_t *m = exe && want > s->len ? malloc((size_t)want) : NULL;
-    ssize_t got = m ? read_at(fd, m, (size_t)want, 0) : -1;
-    if (got > 0) inspect_parse_meta(m, (size_t)got, s);
-    else inspect_parse_meta(s->data, s->len, s);
-    free(m);
+static void fmt_hex(const uint8_t *in, size_t n, char *out) {
+    static const char HEX[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[i * 2] = HEX[in[i] >> 4];
+        out[i * 2 + 1] = HEX[in[i] & 0x0fu];
+    }
+    out[n * 2] = '\0';
 }
 
 booto_error_t inspect_capture(const char *root, const char *path, uint64_t max_bytes, inspect_sample_t *out) {
@@ -377,10 +380,22 @@ booto_error_t inspect_capture_at(const char *root, const char *path, uint64_t of
     snprintf(out->path, sizeof(out->path), "%.255s", path);
     off_t end = S_ISBLK(st.st_mode) ? lseek(fd, 0, SEEK_END) : st.st_size;
     out->file_size = end > 0 ? (uint64_t)end : 0;
-    sha256_ctx_t sh;
-    md5_ctx_t m5;
-    sha256_init(&sh);
-    md5_init(&m5);
+
+    EVP_MD_CTX *sh = NULL, *m5 = NULL;
+    if (offset == 0) {
+        sh = EVP_MD_CTX_new();
+        m5 = EVP_MD_CTX_new();
+        if (!sh || !m5 || EVP_DigestInit_ex(sh, EVP_sha256(), NULL) != 1 ||
+            EVP_DigestInit_ex(m5, EVP_md5(), NULL) != 1) {
+            EVP_MD_CTX_free(sh);
+            EVP_MD_CTX_free(m5);
+            free(buf);
+            close(fd);
+            out->path[0] = '\0';
+            return BOOTO_ERR_OUT_OF_MEMORY;
+        }
+    }
+
     // A page skips hashing: only the headers are read here, the page itself after the map is built.
     uint64_t limit = offset == 0 ? max_bytes : max_bytes < INSPECT_MAX_BYTES ? max_bytes : INSPECT_MAX_BYTES;
     while (out->hashed_len < limit) {
@@ -393,22 +408,57 @@ booto_error_t inspect_capture_at(const char *root, const char *path, uint64_t of
             memcpy(out->data + out->len, buf, keep);
             out->len += keep;
         }
-        sha256_update(&sh, buf, (size_t)got);
-        md5_update(&m5, buf, (size_t)got);
+        if (offset == 0 && (EVP_DigestUpdate(sh, buf, (size_t)got) != 1 || EVP_DigestUpdate(m5, buf, (size_t)got) != 1))
+            goto io_error;
         out->hashed_len += (uint64_t)got;
     }
-    uint8_t h[32];
-    sha256_final(&sh, h);
-    for (int i = 0; i < 32; i++) snprintf(out->sha256 + i * 2, 3, "%02x", h[i]);
-    md5_final(&m5, h);
-    for (int i = 0; i < 16; i++) snprintf(out->md5 + i * 2, 3, "%02x", h[i]);
-    if (offset) out->hashed_len = out->file_size < max_bytes ? out->file_size : max_bytes; /* same map as page 0 */
+    if (offset == 0) {
+        uint8_t h[32];
+        unsigned int hlen = 0;
+        if (EVP_DigestFinal_ex(sh, h, &hlen) != 1 || hlen != 32) goto io_error;
+        fmt_hex(h, 32, out->sha256);
+        if (EVP_DigestFinal_ex(m5, h, &hlen) != 1 || hlen != 16) goto io_error;
+        fmt_hex(h, 16, out->md5);
+        EVP_MD_CTX_free(sh);
+        EVP_MD_CTX_free(m5);
+        sh = m5 = NULL;
+    } else {
+        out->hashed_len = out->file_size < max_bytes ? out->file_size : max_bytes; /* same map as page 0 */
+    }
+
+    /* Read the executable once from the already-opened O_NOFOLLOW fd for both ELF mapping and metadata. */
+    bool is_pe = out->len >= 2 && out->data[0] == 'M' && out->data[1] == 'Z';
+    bool is_elf = out->len >= 4 && memcmp(out->data, "\x7f" "ELF", 4) == 0;
+    uint64_t meta_want = out->file_size < max_bytes ? out->file_size : max_bytes;
+    if (meta_want > META_MAX) meta_want = META_MAX;
+    uint64_t elf_want = (is_elf && out->file_size > 0 && out->file_size <= ELF_MAP_MAX) ? out->file_size : 0;
+    uint64_t full_want = elf_want > meta_want ? elf_want : meta_want;
+    uint8_t *full_alloc = NULL;
+    const uint8_t *full_buf = out->data;
+    size_t full_len = out->len;
+    if ((is_pe || is_elf) && full_want > out->len) {
+        full_alloc = malloc((size_t)full_want);
+        ssize_t got = full_alloc ? read_at(fd, full_alloc, (size_t)full_want, 0) : -1;
+        if (got > 0) {
+            full_buf = full_alloc;
+            full_len = (size_t)got;
+        }
+    }
 
     snprintf(out->format, sizeof(out->format), "data");
-    if (!map_pe(out) && !map_elf(out, resolved)) map_mbr(out);
-    parse_meta_file(fd, out, max_bytes);
+    if (!map_pe(out)) {
+        bool mapped_elf = false;
+        if (is_elf) {
+            const uint8_t *ebuf = (elf_want > 0 && (uint64_t)full_len == elf_want) ? full_buf : NULL;
+            mapped_elf = map_elf_buf(out, ebuf, ebuf ? (size_t)elf_want : 0);
+        }
+        if (!mapped_elf) map_mbr(out);
+    }
+    size_t meta_len = full_len < (size_t)meta_want ? full_len : (size_t)meta_want;
+    inspect_parse_meta(full_buf, meta_len, out);
+
     if (offset == 0) {
-        region_entropy(out, fd, buf);
+        region_entropy(out, fd, buf, full_buf, full_len);
     } else {
         out->hashed_len = 0;
         out->sha256[0] = out->md5[0] = '\0';
@@ -417,15 +467,21 @@ booto_error_t inspect_capture_at(const char *root, const char *path, uint64_t of
         if (offset < out->file_size) {
             uint64_t n = out->file_size - offset < INSPECT_MAX_BYTES ? out->file_size - offset : INSPECT_MAX_BYTES;
             ssize_t got = read_at(fd, out->data, (size_t)n, offset);
-            if (got < 0) goto io_error;
+            if (got < 0) {
+                free(full_alloc);
+                goto io_error;
+            }
             out->len = (size_t)got;
         }
     }
+    free(full_alloc);
     free(buf);
     close(fd);
     return BOOTO_OK;
 
 io_error:
+    EVP_MD_CTX_free(sh);
+    EVP_MD_CTX_free(m5);
     free(buf);
     close(fd);
     out->path[0] = '\0'; /* an empty path lets the scan capture the next flagged file */
