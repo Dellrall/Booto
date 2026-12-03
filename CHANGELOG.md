@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Live desktop: no more blank screen or blinking cursor while the graphical desktop starts. `booto-desktop` shows a centred `BOOTO` / `Starting graphical desktop...` banner on the console while Xorg starts (at boot and after `F10` → `G` in the TUI), then the new `booto-splash` covers XFCE startup with the Booto logo and a loading bar until the `booto-gui` window is up. The splash quits on its own after 12 seconds, or on Escape or a click.
+
 ## [1.13.1] - 2026-12-03
 
 ### Fixed

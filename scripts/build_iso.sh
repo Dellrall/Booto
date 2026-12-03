@@ -91,14 +91,16 @@ done
 in_chroot apt-get clean
 # booto-gui and the desktop launchers; the X session and XFCE settings go in with the data files below.
 install -d -m 755 "${ROOTFS_DIR}/usr/local/share/booto/gui"
-install -m 755 "${REPO_ROOT}/gui/booto_gui.py" "${ROOTFS_DIR}/usr/local/share/booto/gui/"
+install -m 755 "${REPO_ROOT}/gui/booto_gui.py" "${REPO_ROOT}/gui/booto_splash.py" "${ROOTFS_DIR}/usr/local/share/booto/gui/"
 install -m 644 "${REPO_ROOT}/gui/booto_gui_core.py" "${REPO_ROOT}/gui/booto_gui.css" "${ROOTFS_DIR}/usr/local/share/booto/gui/"
 ln -sf /usr/local/share/booto/gui/booto_gui.py "${ROOTFS_DIR}/usr/local/bin/booto-gui"
+ln -sf /usr/local/share/booto/gui/booto_splash.py "${ROOTFS_DIR}/usr/local/bin/booto-splash"
 install -m 644 "${REPO_ROOT}/assets/plymouth/logo.png" "${ROOTFS_DIR}/usr/local/share/booto/logo.png"
 install -m 755 "${REPO_ROOT}/assets/xfce/booto-desktop" "${REPO_ROOT}/assets/xfce/booto-reports" "${ROOTFS_DIR}/usr/local/bin/"
 in_chroot python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' ||
     { echo "[-] Error: GTK 3 for Python does not load in the live system."; exit 1; }
 in_chroot /usr/local/bin/booto-gui --help > /dev/null || { echo "[-] Error: booto-gui does not start."; exit 1; }
+in_chroot /usr/local/bin/booto-splash --help > /dev/null || { echo "[-] Error: booto-splash does not start."; exit 1; }
 # Secure Boot: Debian's shim (signed by Microsoft) loads Debian's signed GRUB, which checks Debian's signed kernel.
 # With Secure Boot off shim runs the same GRUB unchecked, so one chain boots both ways.
 SIGNED_DIR="${WORK_DIR}/signed"
@@ -112,7 +114,7 @@ fi
 # Every program booto runs at scan time (grep execlp/execvp in src/ when adding one).
 # Then everything the desktop session runs (assets/xfce).
 for tool in bash cryptsetup vgchange lvs pvs xz gzip zstd lz4 bzip2 flashrom systemctl man vi nano sgdisk partx wipefs mkfs.ext4 udevadm \
-            booto-gui booto-desktop booto-reports startx Xorg xsetroot xrandr xfconf-query dbus-launch startxfce4 thunar xfce4-terminal; do
+            booto-gui booto-splash booto-desktop booto-reports startx Xorg xsetroot xrandr xfconf-query dbus-launch startxfce4 thunar xfce4-terminal; do
     in_chroot sh -c "command -v ${tool}" > /dev/null || { echo "[-] Error: live system lacks ${tool}."; exit 1; }
 done
 # Unmount before the rootfs is squashed, or the host's /proc, /sys and /dev end up in the image.

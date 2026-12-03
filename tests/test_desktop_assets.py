@@ -1,13 +1,18 @@
 """Live desktop assets: xfconf files parse, nothing mounts drives, and booto-desktop falls back to the TUI."""
 
+import fcntl
 import glob
 import os
+import pty
+import struct
 import subprocess
 import tempfile
 import unittest
+import termios
 import xml.etree.ElementTree as ET
 
-XFCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "xfce")
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+XFCE = os.path.join(ROOT, "assets", "xfce")
 
 
 def prop(channel, path):
@@ -32,13 +37,42 @@ class DesktopAssets(unittest.TestCase):
         for icon in ("show-removable", "show-filesystem", "show-home", "show-trash"):
             self.assertEqual(prop("xfce4-desktop", "desktop-icons/file-icons/" + icon), "false", icon)
 
-    def run_desktop(self, startx_status):
+    def run_desktop(self, startx_status, tty_size=None):
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "startx"), "w") as f:
                 f.write("#!/bin/sh\nexit %d\n" % startx_status)
             os.chmod(os.path.join(d, "startx"), 0o755)
             env = dict(os.environ, PATH=d + ":/usr/bin:/bin", BOOTO_TUI="/bin/echo")
-            return subprocess.run([os.path.join(XFCE, "booto-desktop")], env=env, capture_output=True, text=True)
+            if tty_size is None:
+                return subprocess.run([os.path.join(XFCE, "booto-desktop")], env=env, capture_output=True, text=True)
+            master, slave = pty.openpty()
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", tty_size[0], tty_size[1], 0, 0))
+            p = subprocess.Popen([os.path.join(XFCE, "booto-desktop")], env=env, stdin=slave, stdout=slave,
+                                 stderr=subprocess.DEVNULL)
+            os.close(slave)
+            out = b""
+            while True:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:  # EIO once the child closed the pty
+                    break
+                if not chunk:
+                    break
+                out += chunk
+            os.close(master)
+            return p.wait(10), out.decode()
+
+    def test_transition_banner_on_console(self):
+        for status in (0, 1):
+            rc, out = self.run_desktop(status, (30, 100))
+            self.assertEqual(rc, 0)
+            self.assertTrue(out.startswith("\033[2J\033[H\033[?25l"), repr(out[:20]))
+            self.assertIn("\033[14;48H\033[1;97mBOOTO", out)  # centred on 30x100
+            self.assertIn("Starting graphical desktop...", out)
+            self.assertIn("Falls back to console TUI if graphics fail", out)
+            self.assertIn("\033[?25h", out)  # cursor restored before exit or the TUI
+        rc, out = self.run_desktop(0, (0, 0))  # unknown size: 24x80
+        self.assertIn("\033[11;38H\033[1;97mBOOTO", out)
 
     def test_falls_back_to_tui_when_x_fails(self):
         r = self.run_desktop(1)
@@ -62,6 +96,30 @@ class DesktopAssets(unittest.TestCase):
             self.assertEqual(r.returncode, 0)
             with open(seen) as f:
                 self.assertEqual(f.read(), "/root:root")
+
+
+    def test_xinitrc_starts_splash_before_xfce(self):
+        with open(os.path.join(XFCE, "xinitrc")) as f:
+            text = f.read()
+        order = [text.index(k) for k in ("xsetroot", "rm -f /tmp/booto-gui.ready /tmp/booto-splash.pid",
+                                         "/usr/local/bin/booto-splash --timeout 12", "xfconf-query",
+                                         "exec startxfce4")]
+        self.assertEqual(order, sorted(order))
+
+    def test_iso_installs_splash(self):
+        with open(os.path.join(ROOT, "scripts", "build_iso.sh")) as f:
+            text = f.read()
+        self.assertIn('ln -sf /usr/local/share/booto/gui/booto_splash.py "${ROOTFS_DIR}/usr/local/bin/booto-splash"', text)
+        self.assertIn("in_chroot /usr/local/bin/booto-splash --help", text)
+
+    def test_shell_syntax(self):
+        for path in ("assets/xfce/booto-desktop", "assets/xfce/xinitrc", "assets/xfce/booto-reports",
+                     "scripts/build_iso.sh"):
+            path = os.path.join(ROOT, path)
+            shells = ["bash"] if path.endswith(".sh") else ["bash", "sh"]  # /bin/sh scripts must parse in dash too
+            for sh in shells:
+                r = subprocess.run([sh, "-n", path], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, sh + " " + path + ": " + r.stderr)
 
 
 if __name__ == "__main__":
