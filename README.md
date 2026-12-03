@@ -45,6 +45,7 @@ For full module details, TUI shortcuts, CLI flags, measured synthetic detection 
 - **Full features, modules & shortcuts**: [docs/FEATURES.md](docs/FEATURES.md)
 - **Limits & review FAQ**: [docs/FAQ.md](docs/FAQ.md)
 - **Development milestones**: [docs/MILESTONES.md](docs/MILESTONES.md)
+- **Contributing & security**: [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
 - **Online docs & rule reference**: [dellrall.github.io/Booto/docs.html](https://dellrall.github.io/Booto/docs.html) (or `man -l man/booto.1` and `man -l man/booto-checks.7`)
 
 Verify a downloaded release ISO's GitHub build provenance before flashing:
