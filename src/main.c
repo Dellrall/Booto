@@ -22,6 +22,7 @@
 #include "tui/pane.h"
 
 #include <getopt.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,6 +76,10 @@ static void print_help(const char *prog_name) {
     printf("                             selection works (also BOOTO_NO_MOUSE=1)\n");
     printf("      --expert               TUI: open in the Expert view (engines, log, pane layout)\n");
     printf("      --list-drives          Print the drives as one JSON object on stdout and exit (with -m: mock drives)\n");
+    printf("      --storage-status       Print the report storage (BOOTO_DATA) state as one JSON object and exit\n");
+    printf("      --storage-unlock       As root: mount the report storage at /persistence (an encrypted one reads\n");
+    printf("                             its passphrase as one line on stdin), then print its state as JSON\n");
+    printf("      --storage-lock         As root: unmount /persistence and close its LUKS mapping, print the state\n");
     printf("  -t, --target <dev>         Raw block device to scan (mounted read-only)\n");
     printf("  -s, --scan-dir <path>      Specify local rootfs path to inspect\n");
     printf("  -p, --persistence-dir <dir>Write JSON+Markdown case reports to <dir>\n");
@@ -106,6 +111,62 @@ static void print_help(const char *prog_name) {
     printf("  1  THREATS     at least one finding is HIGH or CRITICAL\n");
     printf("  2  INCOMPLETE  an engine failed or was skipped, nothing ran, or the scan could not start\n");
     printf("  3  SUSPICIOUS  findings, all MEDIUM or lower: check them against what the owner installed\n\n");
+}
+
+#define STORAGE_HELPER "/usr/local/sbin/booto-storage"
+#define PASSPHRASE_MAX 512
+
+/* One line from stdin, never argv, so the passphrase stays out of ps and shell history. False if too long. */
+static bool read_passphrase(char *buf, size_t len) {
+    size_t n = 0;
+    char c = 0;
+    ssize_t r;
+    while ((r = read(STDIN_FILENO, &c, 1)) == 1 && c != '\n') {
+        if (n + 1 >= len) {
+            c = 0;
+            return false;
+        }
+        buf[n++] = c;
+    }
+    c = 0;
+    if (r < 0) return false;
+    if (n && buf[n - 1] == '\r') n--;
+    buf[n] = '\0';
+    return true;
+}
+
+/* --storage-status / --storage-unlock / --storage-lock: stdout carries only the JSON, errors go to stderr. */
+static int run_storage(int action) {
+    persistence_mgr_t p;
+    if (persistence_init(&p, NULL) != BOOTO_OK) return 1;
+    booto_error_t e = BOOTO_OK;
+    if (action == 'U' && p.state == PERSISTENCE_STATE_ABSENT) {
+        fprintf(stderr, "booto: no %s partition on the boot USB (create one with booto-storage)\n", PERSISTENCE_PART_LABEL);
+        return 1;
+    }
+    if (action == 'U' && p.state == PERSISTENCE_STATE_LOCKED) {
+        char pass[PASSPHRASE_MAX + 1] = "";
+        if (p.encrypted && !read_passphrase(pass, sizeof(pass))) {
+            explicit_bzero(pass, sizeof(pass));
+            fprintf(stderr, "booto: cannot read the passphrase from stdin (one line, at most %d bytes)\n", PASSPHRASE_MAX);
+            return 1;
+        }
+        e = persistence_unlock(&p, p.encrypted ? pass : NULL);
+        explicit_bzero(pass, sizeof(pass));
+    } else if (action == 'K') {
+        e = persistence_lock(&p);
+    }
+    if (e != BOOTO_OK) {
+        fprintf(stderr, "booto: cannot %s report storage on %s: %s\n", action == 'U' ? "unlock" : "lock", p.dev_path,
+                e == BOOTO_ERR_PERMISSION_DENIED ? (geteuid() ? "needs root" : "wrong passphrase")
+                                                 : "mount or cryptsetup failed (busy?), see the log above");
+        return 1;
+    }
+    char disk[PATH_MAX];
+    bool can_create = p.state == PERSISTENCE_STATE_ABSENT && access(STORAGE_HELPER, X_OK) == 0 &&
+                      persistence_find_boot_disk("/proc/self/mountinfo", "/sys", disk, sizeof(disk)) == BOOTO_OK;
+    persistence_write_status_json(stdout, &p, can_create);
+    return fflush(stdout) == 0 ? 0 : 1;
 }
 
 static void scan_progress(int step, int total, const char *msg, void *user) {
@@ -420,6 +481,7 @@ int main(int argc, char *argv[]) {
     const char *no_mouse = getenv("BOOTO_NO_MOUSE");
     ctx.no_mouse = no_mouse && strcmp(no_mouse, "1") == 0;
     bool list_drives = false;
+    int storage = 0;
 
     static struct option long_options[] = {
         {"help",            no_argument,       0, 'h'},
@@ -448,6 +510,9 @@ int main(int argc, char *argv[]) {
         {"no-mouse",        no_argument,       0, 'M'},
         {"expert",          no_argument,       0, 'X'},
         {"list-drives",     no_argument,       0, 'J'},
+        {"storage-status",  no_argument,       0, 'S'},
+        {"storage-unlock",  no_argument,       0, 'U'},
+        {"storage-lock",    no_argument,       0, 'K'},
         {0, 0, 0, 0}
     };
 
@@ -545,6 +610,11 @@ int main(int argc, char *argv[]) {
             case 'J':
                 list_drives = true;
                 break;
+            case 'S':
+            case 'U':
+            case 'K':
+                storage = opt;
+                break;
             default:
                 print_help(argv[0]);
                 return 1;
@@ -559,6 +629,8 @@ int main(int argc, char *argv[]) {
         free(res);
         return fflush(stdout) == 0 ? 0 : 2;
     }
+
+    if (storage) return run_storage(storage);
 
     logger_init(ctx.verbose ? LOG_LEVEL_DEBUG : LOG_LEVEL_INFO, NULL);
     // On the report partition when it is mounted (also after a later F4 unlock), else in RAM.

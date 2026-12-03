@@ -99,11 +99,70 @@ static void test_persistence_nonroot(void) {
     TEST_PASS("test_persistence_nonroot");
 }
 
+/* --storage-status in a later process: /persistence mounted from our partition or mapper is unlocked, a decoy is not. */
+static void test_persistence_mounted(void) {
+    TEST_START("test_persistence_mounted");
+    char dir[] = "/tmp/booto_mnt_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL, "mkdtemp");
+    char plain[300], luks[300], decoy[300];
+    snprintf(plain, sizeof(plain), "%s/plain", dir);
+    snprintf(luks, sizeof(luks), "%s/luks", dir);
+    snprintf(decoy, sizeof(decoy), "%s/decoy", dir);
+    put_file(dir, "plain", "22 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw\n"
+                           "40 22 8:18 / /persistence rw,nosuid - ext4 /dev/sdb2 rw\n");
+    put_file(dir, "luks", "40 22 253:0 / /persistence rw shared:5 - ext4 /dev/mapper/booto_persistence rw\n");
+    put_file(dir, "decoy", "40 22 8:3 / /persistence rw - ext4 /dev/nvme0n1p3 rw\n"
+                           "41 22 8:18 / /persistence-old rw - ext4 /dev/sdb2 rw\n");
+    bool p = persistence_mounted(plain, "/dev/sdb2"), l = persistence_mounted(luks, "/dev/sdb2");
+    bool d = persistence_mounted(decoy, "/dev/sdb2"), none = persistence_mounted(plain, "");
+    char cmd[400];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+    if (system(cmd) != 0) perror("rm");
+    ASSERT_TRUE(p, "plain ext4 partition mounted at /persistence");
+    ASSERT_TRUE(l, "LUKS mapper mounted at /persistence (optional fields skipped)");
+    ASSERT_TRUE(!d, "another device at /persistence or our device elsewhere is not ours");
+    ASSERT_TRUE(!none, "no partition -> not mounted");
+    TEST_PASS("test_persistence_mounted");
+}
+
+static const char *status_json(const persistence_mgr_t *m, bool can_create) {
+    static char buf[2048];
+    FILE *fp = fmemopen(buf, sizeof(buf), "w");
+    if (!fp) return "";
+    persistence_write_status_json(fp, m, can_create);
+    fclose(fp);
+    return buf;
+}
+
+static void test_status_json(void) {
+    TEST_START("test_status_json");
+    persistence_mgr_t m;
+    memset(&m, 0, sizeof(m));
+    ASSERT_STR_EQ(status_json(&m, true),
+                  "{\"state\":\"unavailable\",\"dev\":\"\",\"encrypted\":false,\"mount_point\":\"\","
+                  "\"cases_dir\":\"/tmp/booto-cases\",\"can_create\":true}\n",
+                  "no partition: unavailable, reports go to RAM");
+    ASSERT_INT_EQ(persistence_init(&m, "/dev/sdz9\"x"), BOOTO_OK, "init");
+    m.encrypted = true;
+    ASSERT_STR_EQ(status_json(&m, false),
+                  "{\"state\":\"locked\",\"dev\":\"/dev/sdz9\\\"x\",\"encrypted\":true,\"mount_point\":\"\","
+                  "\"cases_dir\":\"/tmp/booto-cases\",\"can_create\":false}\n",
+                  "locked: device escaped, no mount point");
+    m.state = PERSISTENCE_STATE_UNLOCKED;
+    ASSERT_STR_EQ(status_json(&m, false),
+                  "{\"state\":\"unlocked\",\"dev\":\"/dev/sdz9\\\"x\",\"encrypted\":true,\"mount_point\":\"/persistence\","
+                  "\"cases_dir\":\"/persistence/cases\",\"can_create\":false}\n",
+                  "unlocked: reports go to the partition");
+    TEST_PASS("test_status_json");
+}
+
 int main(void) {
     printf("\n--- Running LUKS Persistence Manager Tests ---\n");
     test_persistence_init_rejects_non_dev();
     test_persistence_nonroot();
     test_find_data_partition_on_boot_disk_only();
+    test_persistence_mounted();
+    test_status_json();
     TEST_SUMMARY();
     return 0;
 }

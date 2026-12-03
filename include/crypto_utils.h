@@ -87,6 +87,12 @@ void md5_init(md5_ctx_t *ctx);
 void md5_update(md5_ctx_t *ctx, const uint8_t *data, size_t len);
 void md5_final(md5_ctx_t *ctx, uint8_t hash[16]);
 
+/**
+ * @brief Write s as a quoted RFC 8259 JSON string: '"', '\\' and control bytes escaped, bad UTF-8 as U+FFFD.
+ *        For text that comes from disk bytes (labels, paths, section names).
+ */
+void json_write_string(FILE *fp, const char *s);
+
 #ifdef __cplusplus
 }
 #endif

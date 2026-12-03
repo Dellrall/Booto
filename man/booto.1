@@ -126,6 +126,47 @@ has
 (the TUI's plain\-language drive type).
 Text read from the disk is JSON\-escaped; bytes that are not UTF\-8 become U+FFFD.
 .TP
+.B \-\-storage\-status
+Print the state of the report storage (the
+.B BOOTO_DATA
+partition on the boot USB) as one JSON object on standard output and exit 0. Nothing is mounted.
+The keys are
+.B state
+.RB ( unlocked ", " locked " or " unavailable ),
+.BR dev ", " encrypted ", " mount_point " (" /persistence " when unlocked, else empty),"
+.B cases_dir
+(where reports go:
+.I /persistence/cases
+when unlocked, else
+.IR /tmp/booto\-cases ,
+lost at shutdown) and
+.BR can_create ,
+true when Booto runs from its live USB, that USB has no
+.B BOOTO_DATA
+partition yet, and
+.B booto\-storage
+is installed to make one.
+Storage mounted by an earlier
+.B \-\-storage\-unlock
+or TUI session is reported as unlocked. Logs go to standard error.
+.TP
+.B \-\-storage\-unlock
+As root: mount the report storage at
+.I /persistence
+(no device, no exec, no setuid) and print its state as
+.B \-\-storage\-status
+does. An encrypted partition reads its passphrase as one line on standard input; it is never
+taken from the command line and is wiped from memory after use. Exits 0 when the storage is
+unlocked (also when it already was) and 1, with the reason on standard error, when there is no
+partition, the passphrase is wrong, or the mount fails.
+.TP
+.B \-\-storage\-lock
+As root: unmount
+.IR /persistence ,
+close its LUKS mapping (also one left open without a mount) and print the state as
+.B \-\-storage\-status
+does. Exits 1 with the reason on standard error when the storage is busy and cannot be unmounted.
+.TP
 .BR \-t ", " \-\-target " \fIdev\fR"
 Raw block device to scan, for example
 .IR /dev/sda .
