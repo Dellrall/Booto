@@ -400,6 +400,284 @@ class DismissSplashTests(unittest.TestCase):
             core.dismiss_splash(os.path.join(d, "no", "ready"), os.path.join(d, "missing"))
 
 
+class StorageTests(unittest.TestCase):
+    # Shape of persistence_write_status_json() in src/persistence_mgr.c.
+    UNLOCKED = ('{"state":"unlocked","dev":"/dev/sdb3","encrypted":true,"mount_point":"/persistence",'
+                '"cases_dir":"/persistence/cases","can_create":false}\n')
+
+    def test_parse(self):
+        st = core.parse_storage_status(self.UNLOCKED)
+        self.assertEqual(st, {"state": "unlocked", "dev": "/dev/sdb3", "encrypted": True,
+                              "mount_point": "/persistence", "cases_dir": "/persistence/cases", "can_create": False})
+        self.assertEqual(core.storage_display(st), ("unlocked", "USB Storage",
+                                                    "Saves to USB storage (/persistence/cases)"))
+        ram = core.parse_storage_status('{"state":"unavailable","dev":"","encrypted":false,"mount_point":"",'
+                                        '"cases_dir":"/tmp/booto/cases","can_create":true}')
+        self.assertTrue(ram["can_create"])
+        self.assertEqual(core.storage_display(ram)[:2], ("unavailable", "RAM Only"))
+        self.assertEqual(core.storage_display(None)[0], "unavailable")
+        self.assertEqual(core.storage_display(core.unknown_storage())[0], "unavailable")
+
+    def test_hostile_rejected(self):
+        for bad in ("", "[]", "nope", '{"state":"open"}', '{"state":"unlocked","dev":"/dev/sda;rm"}',
+                    '{"state":"unlocked","mount_point":"relative"}', '{"state":"unlocked","cases_dir":"/a/../etc"}'):
+            with self.assertRaises(core.BootoDataError, msg=bad):
+                core.parse_storage_status(bad)
+        st = core.parse_storage_status('{"state":"locked","encrypted":"yes","can_create":1}')
+        self.assertFalse(st["encrypted"] or st["can_create"])
+
+    def test_auto_unlock_only_plain(self):
+        self.assertTrue(core.should_auto_unlock({"state": "locked", "encrypted": False}))
+        self.assertFalse(core.should_auto_unlock({"state": "locked", "encrypted": True}))
+        self.assertFalse(core.should_auto_unlock({"state": "unlocked", "encrypted": False}))
+        self.assertFalse(core.should_auto_unlock(None))
+
+    def test_args(self):
+        self.assertEqual(core.build_storage_args("/b", "status"), ["/b", "--storage-status"])
+        self.assertEqual(core.build_storage_args("/b", "unlock"), ["/b", "--storage-unlock"])
+        self.assertEqual(core.build_storage_args("/b", "lock"), ["/b", "--storage-lock"])
+        with self.assertRaises(ValueError):
+            core.build_storage_args("/b", "format")
+        args = core.build_create_storage_args({"xfce4-terminal": "/t"}.get)
+        self.assertEqual(args[:3], ["/t", "--maximize", "-e"])
+        self.assertIn("/usr/local/sbin/booto-storage create", args[-1])
+        self.assertIsNone(core.build_create_storage_args(lambda _: None))
+
+    def test_passphrase_stdin_only(self):
+        secret = "correct horse"
+        self.assertNotIn(secret, core.build_storage_args("/b", "unlock"))
+        self.assertEqual(core.storage_passphrase_stdin(secret), secret.encode())
+        for bad in ("", "a\nb", "a\rb", "a\0b", "x" * 513):
+            with self.assertRaises(ValueError):
+                core.storage_passphrase_stdin(bad)
+
+
+def inspect_doc(data=b"MZ\x90\x00This program\x00\x01hello world", **over):
+    import base64
+    doc = {"path": "/EFI/BOOT/bootx64.efi", "format": "PE32+ x86-64", "file_size": 1048576, "hashed_len": 1048576,
+           "sha256": H1.upper(), "md5": "c" * 32, "regions_total": 2,
+           "regions": [{"name": ".text", "offset": 1024, "size": 4096, "exec": True, "entropy": 6.1},
+                       {"name": ".packed", "offset": 5120, "size": 8192, "exec": False, "entropy": 7.9}],
+           "block_size": 4096, "block_entropy": [5.5, 7.95], "sample_len": len(data),
+           "data_b64": base64.b64encode(data).decode()}
+    doc.update(over)
+    return json.dumps(doc)
+
+
+class InspectTests(unittest.TestCase):
+    def test_parse(self):
+        ins = core.parse_inspect(inspect_doc())
+        self.assertEqual(ins["format"], "PE32+ x86-64")
+        self.assertEqual(ins["sha256"], H1)
+        self.assertEqual(ins["md5"], "c" * 32)
+        self.assertEqual(ins["data"][:2], b"MZ")
+        self.assertEqual(ins["sample_len"], len(ins["data"]))
+        self.assertEqual([r["name"] for r in ins["regions"]], [".text", ".packed"])
+        self.assertTrue(ins["regions"][0]["exec"])
+        self.assertEqual(ins["block_entropy"], [5.5, 7.95])
+
+    def test_hostile(self):
+        for bad in ("[]", inspect_doc(data_b64="!!!notbase64"), inspect_doc(data_b64=7),
+                    inspect_doc(data_b64="A" * (core.INSPECT_MAX_B64 + 4))):
+            with self.assertRaises(core.BootoDataError):
+                core.parse_inspect(bad)
+        ins = core.parse_inspect(inspect_doc(sha256="zz", md5=None, block_entropy=[99, -3, True, "x"],
+                                             regions=[{"name": "a", "entropy": 1e308,
+                                                       "exec": "yes"}, "junk"] + [{}] * 100))
+        self.assertEqual(ins["sha256"], "")
+        self.assertEqual(ins["md5"], "")
+        self.assertEqual(ins["block_entropy"], [8.0, 0.0, 0.0, 0.0])
+        self.assertEqual(len(ins["regions"]), core.INSPECT_MAX_REGIONS - 1)
+        self.assertEqual(ins["regions"][0]["entropy"], 8.0)
+        self.assertFalse(ins["regions"][0]["exec"])
+        # The largest sample allowed still decodes, capped at 256 KiB.
+        big = core.parse_inspect(inspect_doc(data=b"\xff" * core.INSPECT_MAX_BYTES))
+        self.assertEqual(big["sample_len"], 256 * 1024)
+
+    def test_load_rejects_traversal(self):
+        with tempfile.TemporaryDirectory() as d:
+            name = "case_C1_inspect.json"
+            with open(os.path.join(d, name), "w") as f:
+                f.write(inspect_doc())
+            self.assertEqual(core.load_inspect(d, name)["data"][:2], b"MZ")
+            for bad in ("../case_C1_inspect.json", "/etc/passwd", "case_C1.json", "case_../x_inspect.json", "", None):
+                with self.assertRaises(core.BootoDataError, msg=bad):
+                    core.load_inspect(d, bad)
+
+    def test_report_fields(self):
+        doc = json.loads(threat_report())
+        doc["inspect_file"] = "../../etc/shadow"
+        self.assertEqual(core.parse_report(json.dumps(doc))["inspect_file"], "")
+        doc["inspect_file"] = "case_T1_inspect.json"
+        self.assertEqual(core.parse_report(json.dumps(doc))["inspect_file"], "case_T1_inspect.json")
+        self.assertEqual(core.parse_report(REAL_REPORT)["inspect_file"], "")
+
+    def test_matches_finding(self):
+        ins = core.parse_inspect(inspect_doc())
+        self.assertTrue(core.inspect_matches({"hash": H1.upper(), "where": "/x"}, ins))
+        self.assertTrue(core.inspect_matches({"hash": "", "where": "/EFI/BOOT/bootx64.efi"}, ins))
+        self.assertTrue(core.inspect_matches({"hash": "", "where": "/BOOT/bootx64.efi"}, ins))
+        self.assertFalse(core.inspect_matches({"hash": H2, "where": "/EFI/x.efi"}, ins))
+        self.assertFalse(core.inspect_matches({"hash": "", "where": ""}, ins))
+        self.assertFalse(core.inspect_matches(None, ins))
+        self.assertFalse(core.inspect_matches({"hash": H1}, None))
+
+    def test_args(self):
+        self.assertEqual(core.build_inspect_file_args("/b", "/tmp/x.efi"), ["/b", "--inspect-file", "/tmp/x.efi"])
+        for bad in ("", "a\0b", None):
+            with self.assertRaises(ValueError):
+                core.build_inspect_file_args("/b", bad)
+
+    def test_hex_matches_inspect_c(self):
+        lines = core.format_hex_lines(b"MZ\x90\x00" + bytes(range(0x41, 0x4d)) + b"tail")
+        self.assertEqual(lines[0], "00000000  4d 5a 90 00 41 42 43 44  45 46 47 48 49 4a 4b 4c  |MZ..ABCDEFGHIJKL|")
+        self.assertEqual(lines[1], "00000010  74 61 69 6c" + " " * 38 + " |tail|")
+        self.assertEqual(lines[0].index("|"), lines[1].index("|"))
+        self.assertEqual(core.format_hex_lines(b""), [])
+        self.assertEqual(len(core.format_hex_lines(b"\0" * 100, max_bytes=32)), 2)
+
+    def test_strings(self):
+        rows = core.extract_strings(b"\x00\x01abc\x00This program\x00\x02KERNEL32.dll\xffhi")
+        self.assertEqual(rows, [(6, "This program"), (20, "KERNEL32.dll")])
+        self.assertEqual(core.extract_strings(b"abc", min_len=3), [(0, "abc")])
+        self.assertEqual(len(core.extract_strings(b"abcd\0" * 50, max_strings=10)), 10)
+        self.assertEqual(core.filter_strings(rows, "kernel"), [(20, "KERNEL32.dll")])
+        self.assertEqual(core.filter_strings(rows, "  "), rows)
+
+    def test_entropy_level(self):
+        self.assertEqual([core.entropy_level(b) for b in (0, 3.9, 4.0, 6.5, 7.2, 7.21, 99, float("nan"))],
+                         ["low", "low", "mid", "high", "high", "packed", "packed", "low"])
+        self.assertEqual(core.human_size(512), "512 bytes")
+        self.assertEqual(core.human_size(1048576), "1.0 MiB")
+
+
+def evidence_report(quarantined=2, zip_path="/persistence/cases/quarantine_T1.zip", before=H1, after=H1):
+    doc = json.loads(threat_report())
+    doc["case_metadata"]["target_first_mib_sha256_before"] = before
+    doc["case_metadata"]["target_first_mib_sha256_after"] = after
+    doc["evidence"] = {
+        "target_dev": "/dev/sda2", "scan_root": "/mnt/booto_target", "mounted": True, "esp_dev": "/dev/sda1",
+        "quarantined": quarantined, "quarantine_zip": zip_path, "measured_note": "TPM event log not present",
+        "engines_read": {"MBR/VBR": {"sectors": 2048, "vbrs": 1, "bootloader_name": "GRUB"},
+                         "UEFI ESP": {"efi_files": 7}, "Kernel LKM": {"modules": 4012},
+                         "Initramfs": {"segments": 2, "compression": "zstd", "files": 900, "scripts": 40},
+                         "Preload/users": {"files": 12},
+                         "Packages": {"packages_checked": 1500, "files_checked": 90000, "files_missing": 3,
+                                      "files_unreadable": 0},
+                         "Windows boot": {"files_checked": 0, "boot_start": 0, "unsigned": 0, "third_party": 0,
+                                          "not_checked": 0}}}
+    return core.parse_report(json.dumps(doc))
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_missing_is_backward_compatible(self):
+        rep = core.parse_report(REAL_REPORT)
+        self.assertIsNone(rep["evidence"])
+        self.assertEqual(core.evidence_rows(rep), [])
+        self.assertIsNone(core.incomplete_report("x")["evidence"])
+        doc = json.loads(REAL_REPORT)
+        doc["evidence"] = None
+        self.assertIsNone(core.parse_report(json.dumps(doc))["evidence"])
+
+    def test_rows(self):
+        rows = {k: (v, t) for k, v, t in core.evidence_rows(evidence_report())}
+        self.assertEqual(rows["Target"][0], "/dev/sda2")
+        self.assertEqual(rows["Scanned at"][0], "/mnt/booto_target (mounted read-only by Booto)")
+        self.assertEqual(rows["First 1 MiB"], ("unchanged by the scan", "ok"))
+        self.assertEqual(rows["SHA-256 before"][0], H1)
+        self.assertEqual(rows["Quarantine"], ("2 files in /persistence/cases/quarantine_T1.zip", "warn"))
+        self.assertEqual(rows["Measured boot"][0], "TPM event log not present")
+        changed = {k: (v, t) for k, v, t in core.evidence_rows(evidence_report(after=H2))}
+        self.assertEqual(changed["First 1 MiB"][1], "bad")
+        failed = {k: (v, t) for k, v, t in core.evidence_rows(evidence_report(quarantined=-1, zip_path=""))}
+        self.assertEqual(failed["Quarantine"][1], "bad")
+        none = {k: (v, t) for k, v, t in core.evidence_rows(evidence_report(quarantined=0, zip_path=""))}
+        self.assertEqual(none["Quarantine"][1], "muted")
+
+    def test_engine_summaries(self):
+        rows = dict(core.format_evidence_engines(evidence_report()["evidence"]["engines_read"]))
+        self.assertEqual(rows["MBR/VBR"], "2048 sectors, 1 VBRs; boot code: GRUB")
+        self.assertEqual(rows["Initramfs"], "2 archives (zstd), 900 files, 40 scripts")
+        self.assertEqual(rows["Packages"], "1500 packages, 90000 files hashed, 3 missing, 0 unreadable")
+        eng = {n: (s, t) for n, s, t in core.evidence_engine_rows(evidence_report())}
+        self.assertEqual(eng["Kernel LKM"], ("OK", "4012 modules"))
+        self.assertEqual(eng["Packages"], ("SKIPPED", "no dpkg or pacman database"))
+
+    def test_hostile(self):
+        doc = json.loads(REAL_REPORT)
+        doc["evidence"] = {"target_dev": 5, "mounted": "yes", "quarantined": True,
+                           "engines_read": {"Kernel LKM": {"modules": -9, "x": [1]}, "Evil": {"a": 1}}}
+        ev = core.parse_report(json.dumps(doc))["evidence"]
+        self.assertEqual(ev["target_dev"], "")
+        self.assertFalse(ev["mounted"])
+        self.assertEqual(ev["quarantined"], 0)
+        self.assertEqual(list(ev["engines_read"]), ["Kernel LKM"])
+        self.assertEqual(ev["engines_read"]["Kernel LKM"]["modules"], 0)
+
+
+class ToolArgTests(unittest.TestCase):
+    def test_scan_extras(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = os.path.join(d, "base.json")
+            with open(base, "w") as f:
+                f.write("{}")
+            args = core.build_scan_args("/b", "/r", "C1", target="/dev/sda2", examiner="  J.  Doe ",
+                                        evidence_number="EV-7", notes="line1\nline2", compare_baseline=base,
+                                        volatility_in=base, bodyfile_out=os.path.join(d, "body.txt"))
+            self.assertEqual(args[args.index("--examiner") + 1], "J. Doe")
+            self.assertEqual(args[args.index("--evidence-number") + 1], "EV-7")
+            self.assertEqual(args[args.index("--notes") + 1], "line1 line2")
+            self.assertEqual(args[args.index("--compare") + 1], base)
+            self.assertEqual(args[args.index("--volatility") + 1], base)
+            self.assertIn("--bodyfile", args)
+            self.assertNotIn("--hashlist", core.build_scan_args("/b", "/r", "C1", target="/dev/sda2", examiner=" "))
+            self.assertEqual(len(core.build_scan_args("/b", "/r", "C1", target="/dev/a", notes="n" * 999)[-1]), 255)
+            with self.assertRaises(ValueError):
+                core.build_scan_args("/b", "/r", "C1", target="/dev/a", examiner="a\0b")
+            with self.assertRaises(ValueError):
+                core.build_scan_args("/b", "/r", "C1", target="/dev/a", compare_baseline=os.path.join(d, "missing"))
+            with self.assertRaises(ValueError):
+                core.build_scan_args("/b", "/r", "C1", scan_dir=d, hashlist_out=os.path.join(d, "h.txt"))
+
+    def test_tools(self):
+        with tempfile.TemporaryDirectory() as d:
+            img, out = os.path.join(d, "disk.img"), os.path.join(d, "out")
+            self.assertEqual(core.build_acquire_args("/b", "/dev/sda", img), ["/b", "-c", "-t", "/dev/sda", "--acquire", img])
+            self.assertEqual(core.build_undelete_args("/b", "/dev/sda2", out),
+                             ["/b", "-c", "-t", "/dev/sda2", "--undelete", out])
+            self.assertEqual(core.build_hashlist_args("/b", out, target="/dev/sda2")[-2:], ["--hashlist", out])
+            self.assertEqual(core.build_bodyfile_args("/b", out, scan_dir="/mnt/x")[1:4], ["-c", "-s", "/mnt/x"])
+            self.assertEqual(core.build_baseline_args("/b", out, target="/dev/sda")[-2], "--baseline")
+            base = os.path.join(d, "b.json")
+            open(base, "w").close()
+            self.assertEqual(core.build_compare_args("/b", base, target="/dev/sda")[-2:], ["--compare", base])
+            for bad_target in ("-x", "/dev/sda;id"):
+                with self.assertRaises(ValueError):
+                    core.build_acquire_args("/b", bad_target, img)
+            with self.assertRaises(ValueError):
+                core.build_hashlist_args("/b", out)
+
+    def test_output_never_on_target(self):
+        for bad in ("", "  ", "a\0b", "/dev", "/dev/sda", "/dev/shm/x", "/x" * 300):
+            with self.assertRaises(ValueError, msg=bad):
+                core.validate_output_path(bad)
+        with self.assertRaises(ValueError):
+            core.build_acquire_args("/b", "/dev/sda", "/dev/sda")
+        with self.assertRaises(ValueError):
+            core.build_undelete_args("/b", "/dev/sda2", "/dev/sdb1")
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                core.validate_output_path(os.path.join(d, "sub", "x"), scan_dir=d)
+            with self.assertRaises(ValueError):
+                core.validate_output_path(d, scan_dir=d)
+            link = os.path.join(d, "link")
+            os.symlink("/dev/null", link)
+            with self.assertRaises(ValueError):
+                core.validate_output_path(link)
+            self.assertEqual(core.validate_output_path(os.path.join(d, "ok.txt"), "/dev/sda", "/mnt/x"),
+                             os.path.join(os.path.realpath(d), "ok.txt"))
+
+
 class SyntaxTests(unittest.TestCase):
     def test_gui_compiles(self):
         with tempfile.TemporaryDirectory() as d:

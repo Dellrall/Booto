@@ -5,13 +5,18 @@ mounts or parses a disk itself: it runs `booto` and reads what booto writes, and
 of that output is treated as untrusted (sizes capped, types checked).
 """
 
+import base64
+import binascii
 import hashlib
+import itertools
 import json
+import math
 import os
 import re
 import shlex
 import shutil
 import signal
+import stat
 import time
 
 MAX_JSON_BYTES = 16 * 1024 * 1024
@@ -40,6 +45,11 @@ PROGRESS_RE = re.compile(r"\[(\d+)/(\d+)\]\s+Running\s+(.+?)\s+engine")
 CASE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,50}")
 DEV_RE = re.compile(r"/dev/[A-Za-z0-9._:+-]+(?:/[A-Za-z0-9._:+-]+)*")
 SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
+MD5_RE = re.compile(r"[0-9a-fA-F]{32}")
+INSPECT_FILE_RE = re.compile(r"case_[A-Za-z0-9_-]{1,50}_inspect\.json")
+
+MAX_PATH_ARG = 511          # char path[512] in booto_context_t
+MAX_META = {"--examiner": 63, "--evidence-number": 63, "--notes": 255}
 
 SPLASH_READY_FILE = "/tmp/booto-gui.ready"
 SPLASH_PID_FILE = "/tmp/booto-splash.pid"
@@ -191,7 +201,12 @@ def parse_report(text):
         "modules": [],
         "findings": [],
         "firmware": None,
+        "evidence": parse_evidence(doc.get("evidence")),
+        "inspect_file": "",
     }
+    inspect_file = _str(doc.get("inspect_file"), 128)
+    if is_safe_inspect_file(inspect_file):
+        rep["inspect_file"] = inspect_file
     status = doc.get("module_status") if isinstance(doc.get("module_status"), dict) else {}
     notes = doc.get("module_notes") if isinstance(doc.get("module_notes"), dict) else {}
     summ_keys = ("mbr_bootkit_threats", "uefi_bootkit_threats", "kernel_lkm_threats", "initramfs_script_threats",
@@ -234,7 +249,8 @@ def load_report(report_dir, case_id):
 def incomplete_report(reason):
     """What the GUI shows when no report could be read: never CLEAN."""
     return {"version": "", "verdict": "INCOMPLETE", "metadata": {}, "total_threats": 0,
-            "highest_severity": "NONE", "modules": [], "findings": [], "firmware": None, "error": reason}
+            "highest_severity": "NONE", "modules": [], "findings": [], "firmware": None, "evidence": None,
+            "inspect_file": "", "error": reason}
 
 
 # ---------- verdict banner ----------
@@ -366,19 +382,71 @@ def build_list_drives_args(booto, mock=False):
     return [booto, "--list-drives"] + (["-m"] if mock else [])
 
 
-def build_scan_args(booto, report_dir, case_id, target=None, scan_dir=None,
-                    quarantine=False, expert_firmware=False, mock=False):
-    if not is_safe_case_id(case_id):
-        raise ValueError("unsafe case ID")
+def _scan_source(target, scan_dir):
+    """['-t', dev] or ['-s', abs folder]; exactly one of the two."""
     if (target is None) == (scan_dir is None):
         raise ValueError("pass exactly one of target or scan_dir")
-    args = [booto, "-c"]
     if target is not None:
         if not is_safe_dev(target):
             raise ValueError("unsafe device path")
-        args += ["-t", target]
-    else:
-        args += ["-s", os.path.abspath(scan_dir)]
+        return ["-t", target]
+    return ["-s", os.path.abspath(scan_dir)]
+
+
+def clean_meta(value, limit=255):
+    """Case metadata for --examiner/--evidence-number/--notes: trimmed, capped; '' if unset. NUL rejected."""
+    if value is None:
+        return ""
+    if not isinstance(value, str) or "\0" in value:
+        raise ValueError("metadata must be text without NUL bytes")
+    return " ".join(value.split())[:limit]
+
+
+def validate_input_path(path):
+    """An existing regular file booto reads (--compare, --volatility, --inspect-file) -> absolute path."""
+    if not isinstance(path, str) or not path.strip() or "\0" in path:
+        raise ValueError("empty file path")
+    p = os.path.abspath(path)
+    if len(p) > MAX_PATH_ARG:
+        raise ValueError("file path too long")
+    if not os.path.isfile(p):
+        raise ValueError("%s is not a readable file" % p)
+    return p
+
+
+def validate_output_path(path, target_dev=None, scan_dir=None):
+    """Where a forensic tool may write -> resolved absolute path.
+
+    Never under /dev, never a block device, never the target device, never inside the folder being
+    scanned: booto's outputs go to report storage or a local folder, not onto the evidence."""
+    if not isinstance(path, str) or not path.strip() or "\0" in path:
+        raise ValueError("empty output path")
+    p = os.path.realpath(os.path.abspath(path))
+    if len(p) > MAX_PATH_ARG:
+        raise ValueError("output path too long")
+    if p == "/dev" or p.startswith("/dev/"):
+        raise ValueError("output must not be under /dev")
+    try:
+        if stat.S_ISBLK(os.stat(p).st_mode):
+            raise ValueError("output must not be a block device")
+    except OSError:
+        pass
+    if target_dev and p == os.path.realpath(target_dev):
+        raise ValueError("output must not be the drive being scanned")
+    if scan_dir:
+        root = os.path.realpath(os.path.abspath(scan_dir))
+        if p == root or p.startswith(root.rstrip("/") + "/"):
+            raise ValueError("output must not be inside the folder being scanned")
+    return p
+
+
+def build_scan_args(booto, report_dir, case_id, target=None, scan_dir=None,
+                    quarantine=False, expert_firmware=False, mock=False,
+                    examiner=None, evidence_number=None, notes=None, baseline_out=None,
+                    compare_baseline=None, bodyfile_out=None, hashlist_out=None, volatility_in=None):
+    if not is_safe_case_id(case_id):
+        raise ValueError("unsafe case ID")
+    args = [booto, "-c"] + _scan_source(target, scan_dir)
     args += ["-p", report_dir, "--case-id", case_id]
     if quarantine:
         args.append("-q")
@@ -386,7 +454,51 @@ def build_scan_args(booto, report_dir, case_id, target=None, scan_dir=None,
         args.append("-x")
     if mock:
         args.append("-m")
+    for flag, value in (("--examiner", examiner), ("--evidence-number", evidence_number), ("--notes", notes)):
+        value = clean_meta(value, MAX_META[flag])
+        if value:
+            args += [flag, value]
+    for flag, path in (("--baseline", baseline_out), ("--bodyfile", bodyfile_out), ("--hashlist", hashlist_out)):
+        if path:
+            args += [flag, validate_output_path(path, target, scan_dir)]
+    for flag, path in (("--compare", compare_baseline), ("--volatility", volatility_in)):
+        if path:
+            args += [flag, validate_input_path(path)]
     return args
+
+
+# ---------- forensic tools (Expert > Case & Tools) ----------
+
+def build_acquire_args(booto, target_dev, image_path):
+    """Raw read-only image of target_dev; the image never lands on the target."""
+    return [booto, "-c"] + _scan_source(target_dev, None) + [
+        "--acquire", validate_output_path(image_path, target_dev)]
+
+
+def build_undelete_args(booto, target_dev, out_dir):
+    """Deleted NTFS files of target_dev copied into out_dir (on Booto storage or a local folder)."""
+    return [booto, "-c"] + _scan_source(target_dev, None) + [
+        "--undelete", validate_output_path(out_dir, target_dev)]
+
+
+def _output_tool(booto, flag, out_path, target, scan_dir):
+    return [booto, "-c"] + _scan_source(target, scan_dir) + [flag, validate_output_path(out_path, target, scan_dir)]
+
+
+def build_hashlist_args(booto, out_path, target=None, scan_dir=None):
+    return _output_tool(booto, "--hashlist", out_path, target, scan_dir)
+
+
+def build_bodyfile_args(booto, out_path, target=None, scan_dir=None):
+    return _output_tool(booto, "--bodyfile", out_path, target, scan_dir)
+
+
+def build_baseline_args(booto, out_path, target=None, scan_dir=None):
+    return _output_tool(booto, "--baseline", out_path, target, scan_dir)
+
+
+def build_compare_args(booto, baseline_path, target=None, scan_dir=None):
+    return [booto, "-c"] + _scan_source(target, scan_dir) + ["--compare", validate_input_path(baseline_path)]
 
 
 def booto_cwd(booto):
@@ -459,6 +571,289 @@ def build_unlock_commands(drive):
 def passphrase_stdin(passphrase):
     """Bytes for cryptsetup --key-file=-: read whole, so no trailing newline."""
     return passphrase.encode("utf-8")
+
+
+# ---------- report storage (BOOTO_DATA) ----------
+
+STORAGE_STATES = ("unlocked", "locked", "unavailable")
+STORAGE_HELPER = "/usr/local/sbin/booto-storage"
+STORAGE_PASSPHRASE_MAX = 512  # PASSPHRASE_MAX in src/main.c
+STORAGE_ACTIONS = {"status": "--storage-status", "unlock": "--storage-unlock", "lock": "--storage-lock"}
+
+
+def _abs_path_field(v):
+    p = _str(v, 512)
+    if p and (not p.startswith("/") or "\0" in p or "/../" in p + "/"):
+        raise BootoDataError("unsafe path in storage status")
+    return p
+
+
+def parse_storage_status(text):
+    """`booto --storage-status|--storage-unlock|--storage-lock` JSON -> dict."""
+    doc = load_json_text(text)
+    if not isinstance(doc, dict) or doc.get("state") not in STORAGE_STATES:
+        raise BootoDataError("not a storage status")
+    dev = _str(doc.get("dev"), 128)
+    if dev and not is_safe_dev(dev):
+        raise BootoDataError("unsafe storage device path")
+    return {"state": doc["state"], "dev": dev, "encrypted": doc.get("encrypted") is True,
+            "mount_point": _abs_path_field(doc.get("mount_point")), "cases_dir": _abs_path_field(doc.get("cases_dir")),
+            "can_create": doc.get("can_create") is True}
+
+
+def unknown_storage():
+    """What the GUI assumes when booto cannot report storage: RAM only."""
+    return {"state": "unavailable", "dev": "", "encrypted": False, "mount_point": "", "cases_dir": "",
+            "can_create": False}
+
+
+def build_storage_args(booto, action):
+    if action not in STORAGE_ACTIONS:
+        raise ValueError("unknown storage action")
+    return [booto, STORAGE_ACTIONS[action]]
+
+
+def should_auto_unlock(storage):
+    """Plain (unencrypted) BOOTO_DATA is mounted without asking, as the TUI does."""
+    return bool(storage) and storage["state"] == "locked" and not storage["encrypted"]
+
+
+def storage_passphrase_stdin(passphrase):
+    """Bytes for `booto --storage-unlock`, which reads one line: no newline, CR or NUL, at most 512 bytes."""
+    data = passphrase_stdin(passphrase)
+    if not data or len(data) > STORAGE_PASSPHRASE_MAX or any(c in data for c in b"\n\r\0"):
+        raise ValueError("passphrase must be one line of 1-%d bytes" % STORAGE_PASSPHRASE_MAX)
+    return data
+
+
+def storage_display(storage):
+    """(css key, header button text, Export card hint)."""
+    state = (storage or {}).get("state")
+    if state == "unlocked":
+        return "unlocked", "USB Storage", "Saves to USB storage (%s)" % storage["cases_dir"]
+    if state == "locked":
+        return "locked", "Unlock Storage", "RAM only \u2014 unlock USB storage or pick a folder"
+    return "unavailable", "RAM Only", "RAM only \u2014 pick a folder to keep the report"
+
+
+def build_create_storage_args(which=shutil.which):
+    """Terminal running booto-storage create (F4 in the TUI), paused so its result stays readable."""
+    script = "%s create; read -rp 'Press Enter to close this window. ' _" % STORAGE_HELPER
+    return build_terminal_args(["bash", "-c", script], which)
+
+
+# ---------- binary inspector (src/inspect.c JSON) ----------
+
+INSPECT_MAX_BYTES = 256 * 1024
+INSPECT_MAX_REGIONS = 32
+INSPECT_BLOCK = 4096
+INSPECT_MAX_B64 = 4 * ((INSPECT_MAX_BYTES + 2) // 3)
+MAX_INSPECT_JSON = 1024 * 1024
+
+
+def _finite(v, lo, hi):
+    """Clamp a JSON number to lo..hi; bools, NaN and infinities become lo."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        return lo
+    return min(max(float(v), lo), hi)
+
+
+def is_safe_inspect_file(name):
+    return isinstance(name, str) and INSPECT_FILE_RE.fullmatch(name) is not None
+
+
+def parse_inspect(text):
+    """case_<id>_inspect.json or `booto --inspect-file` JSON -> dict with the sample as bytes."""
+    doc = load_json_text(text)
+    if not isinstance(doc, dict):
+        raise BootoDataError("inspect data is not a JSON object")
+    b64 = doc.get("data_b64", "")
+    if not isinstance(b64, str) or len(b64) > INSPECT_MAX_B64:
+        raise BootoDataError("inspect sample missing or too large")
+    try:
+        data = base64.b64decode(b64, validate=True)[:INSPECT_MAX_BYTES]
+    except (binascii.Error, ValueError):
+        raise BootoDataError("inspect sample is not valid Base64") from None
+    sha, md5 = _str(doc.get("sha256"), 64), _str(doc.get("md5"), 32)
+    regions = doc.get("regions") if isinstance(doc.get("regions"), list) else []
+    blocks = doc.get("block_entropy") if isinstance(doc.get("block_entropy"), list) else []
+    return {
+        "path": _str(doc.get("path")),
+        "format": _str(doc.get("format"), 64) or "unknown",
+        "file_size": _int(doc.get("file_size")),
+        "hashed_len": _int(doc.get("hashed_len")),
+        "sha256": sha.lower() if SHA256_RE.fullmatch(sha) else "",
+        "md5": md5.lower() if MD5_RE.fullmatch(md5) else "",
+        "regions_total": _int(doc.get("regions_total")),
+        "regions": [{"name": _str(r.get("name"), 64), "offset": _int(r.get("offset")), "size": _int(r.get("size")),
+                     "exec": r.get("exec") is True, "entropy": _finite(r.get("entropy"), 0.0, 8.0)}
+                    for r in regions[:INSPECT_MAX_REGIONS] if isinstance(r, dict)],
+        "block_size": _int(doc.get("block_size")) or INSPECT_BLOCK,
+        "block_entropy": [_finite(b, 0.0, 8.0) for b in blocks[:INSPECT_MAX_BYTES // INSPECT_BLOCK]],
+        "sample_len": len(data),
+        "data": data,
+    }
+
+
+def load_inspect(report_dir, inspect_file):
+    """The inspect JSON a scan wrote beside its report; only a bare case_<id>_inspect.json name is accepted."""
+    if not is_safe_inspect_file(inspect_file):
+        raise BootoDataError("unsafe inspect file name")
+    return parse_inspect(read_capped(os.path.join(report_dir, inspect_file), MAX_INSPECT_JSON))
+
+
+def inspect_matches(finding, inspect):
+    """True when the captured sample is this finding's file: same SHA-256, or its path ends with the location."""
+    if not finding or not inspect:
+        return False
+    if inspect["sha256"] and (finding.get("hash") or "").lower() == inspect["sha256"]:
+        return True
+    where = finding.get("where") or ""
+    return where.startswith("/") and (inspect["path"] == where or inspect["path"].endswith(where))
+
+
+def build_inspect_file_args(booto, path):
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise ValueError("empty file path")
+    return [booto, "--inspect-file", os.path.abspath(path)]
+
+
+def hex_row(data, off):
+    """One row as inspect_hex_row() in src/inspect.c prints it."""
+    chunk = data[off:off + 16]
+    hexs = "".join(("%02x " % chunk[i] if i < len(chunk) else "   ") + (" " if i == 7 else "") for i in range(16))
+    text = "".join(chr(b) if 0x20 <= b < 0x7f else "." for b in chunk)
+    return "%08x  %s |%s|" % (off, hexs, text)
+
+
+def format_hex_lines(data, max_bytes=INSPECT_MAX_BYTES):
+    data = bytes(data[:max_bytes])
+    return [hex_row(data, off) for off in range(0, len(data), 16)]
+
+
+def extract_strings(data, min_len=4, max_strings=2000):
+    """[(offset, text)] of printable ASCII runs of at least min_len bytes."""
+    found = re.finditer(rb"[\x20-\x7e]{%d,}" % max(1, int(min_len)), bytes(data[:INSPECT_MAX_BYTES]))
+    return [(m.start(), m.group().decode("ascii")[:MAX_FIELD]) for m in itertools.islice(found, max_strings)]
+
+
+def filter_strings(rows, query):
+    q = (query or "").strip().lower()
+    return [r for r in rows if q in r[1].lower()] if q else list(rows)
+
+
+def entropy_level(bits):
+    """Heat tag for bits/byte: packed or encrypted data sits above 7.2."""
+    bits = _finite(bits, 0.0, 8.0)
+    if bits > 7.2:
+        return "packed"
+    if bits >= 6.0:
+        return "high"
+    if bits >= 4.0:
+        return "mid"
+    return "low"
+
+
+def human_size(n):
+    for unit in ("bytes", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return "%d %s" % (n, unit) if unit == "bytes" else "%.1f %s" % (n, unit)
+        n /= 1024.0
+
+
+# ---------- evidence (TUI Page 4) ----------
+
+def _signed(v, lo=-1, hi=1 << 31):
+    return min(max(v, lo), hi) if isinstance(v, int) and not isinstance(v, bool) else 0
+
+
+def parse_evidence(ev):
+    """The report's "evidence" object -> dict, or None when the report has none (older booto, or null)."""
+    if not isinstance(ev, dict):
+        return None
+    read = ev.get("engines_read") if isinstance(ev.get("engines_read"), dict) else {}
+    engines = {}
+    for name in ENGINES:
+        d = read.get(name)
+        if isinstance(d, dict):
+            engines[name] = {k: (_str(v, 64) if isinstance(v, str) else _signed(v, 0))
+                             for k, v in list(d.items())[:16] if isinstance(k, str)}
+    return {
+        "target_dev": _str(ev.get("target_dev"), 256),
+        "scan_root": _str(ev.get("scan_root"), 512),
+        "mounted": ev.get("mounted") is True,
+        "esp_dev": _str(ev.get("esp_dev"), 256),
+        "quarantined": _signed(ev.get("quarantined")),  # -1: the archive could not be finished
+        "quarantine_zip": _str(ev.get("quarantine_zip"), 512),
+        "measured_note": _str(ev.get("measured_note"), 512),
+        "engines_read": engines,
+    }
+
+
+def format_evidence_engines(engines_read):
+    """[(engine, what it read)] in src/tui/pane.c Page 4 wording."""
+    rows = []
+    for name in ENGINES:
+        d = (engines_read or {}).get(name)
+        if d is None:
+            continue
+        g = lambda k: d.get(k, 0)  # noqa: E731
+        if name == "MBR/VBR":
+            text = "%d sectors, %d VBRs; boot code: %s" % (g("sectors"), g("vbrs"), d.get("bootloader_name") or "unknown")
+        elif name == "UEFI ESP":
+            text = "%d EFI files" % g("efi_files")
+        elif name == "Kernel LKM":
+            text = "%d modules" % g("modules")
+        elif name == "Initramfs":
+            text = "%d archives (%s), %d files, %d scripts" % (g("segments"), d.get("compression") or "-",
+                                                               g("files"), g("scripts"))
+        elif name == "Preload/users":
+            text = "%d files" % g("files")
+        elif name == "Packages":
+            text = "%d packages, %d files hashed, %d missing, %d unreadable" % (
+                g("packages_checked"), g("files_checked"), g("files_missing"), g("files_unreadable"))
+        else:
+            text = "%d files, %d boot-start drivers, %d unsigned, %d third-party, %d not checked" % (
+                g("files_checked"), g("boot_start"), g("unsigned"), g("third_party"), g("not_checked"))
+        rows.append((name, text))
+    return rows
+
+
+def evidence_rows(report):
+    """Page 4 key/value rows: [(label, value, tone)], tone one of ok/bad/warn/muted/text. [] without evidence."""
+    ev = (report or {}).get("evidence")
+    if not ev:
+        return []
+    meta = report.get("metadata", {})
+    before, after = meta.get("target_first_mib_sha256_before", ""), meta.get("target_first_mib_sha256_after", "")
+    state = fingerprint_status(before, after)[0]
+    first = {"verified": ("unchanged by the scan", "ok"), "mismatch": ("CHANGED during the scan", "bad"),
+             "unavailable": ("not checked (could not read the disk)", "warn")}[state]
+    q = ev["quarantined"]
+    if q < 0:
+        quar = ("archive could not be finished", "bad")
+    elif ev["quarantine_zip"]:
+        quar = ("%d file%s in %s" % (q, "" if q == 1 else "s", ev["quarantine_zip"]), "warn")
+    else:
+        quar = ("nothing exported (off, or nothing flagged)", "muted")
+    return [
+        ("Target", ev["target_dev"] or "-", "text"),
+        ("Scanned at", (ev["scan_root"] or "-") + (" (mounted read-only by Booto)" if ev["mounted"] else ""), "text"),
+        ("EFI partition", ev["esp_dev"] or "none found", "text" if ev["esp_dev"] else "muted"),
+        ("First 1 MiB", first[0], first[1]),
+        ("SHA-256 before", before or "-", "muted"),
+        ("SHA-256 after", after or "-", "muted"),
+        ("Quarantine", quar[0], quar[1]),
+        ("Measured boot", ev["measured_note"] or "not checked", "text"),
+    ]
+
+
+def evidence_engine_rows(report):
+    """[(engine, status, what it read)]: the read summary only for engines that ran OK, else the engine note."""
+    ev = (report or {}).get("evidence")
+    read = dict(format_evidence_engines(ev["engines_read"])) if ev else {}
+    return [(m["name"], m["status"], read.get(m["name"], "") if m["status"] == "OK" else m["note"])
+            for m in (report or {}).get("modules", [])]
 
 
 # ---------- export ----------
