@@ -1,7 +1,13 @@
 #!/bin/sh
 # X session of the Booto live desktop, started by booto-desktop. booto-gui starts from ~/.config/autostart.
 xsetroot -solid '#0f1419'
+# booto-gui creates the ready file once its window is up; clear any left from an earlier session.
+rm -f /tmp/booto-gui.ready /tmp/booto-splash.pid
 eval "$(dbus-launch --sh-syntax --exit-with-x11)"
+# Splash over the slate until booto-gui is up (it quits by itself after 12 s at the latest).
+if [ -x /usr/local/bin/booto-splash ]; then
+    /usr/local/bin/booto-splash --timeout 12 > /dev/null 2>&1 &
+fi
 # xfdesktop keys its backdrop by connector name: paint every connected output solid slate, never a wallpaper.
 for out in $(xrandr 2>/dev/null | awk '$2 == "connected" {print $1}'); do
     p="/backdrop/screen0/monitor${out}/workspace0"

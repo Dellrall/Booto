@@ -13,9 +13,24 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
 fi
 BOOTO_TUI="${BOOTO_TUI:-/usr/local/bin/booto}"
 log=/tmp/booto-desktop.log
+# On the console, cover the gap while Xorg starts with a centred banner instead of a blinking cursor.
+if [ -t 1 ]; then
+    size=$(stty size 2>/dev/null) || size=""
+    rows=${size% *}
+    cols=${size#* }
+    case "$rows$cols" in *[!0-9]*|""|0*) rows=24 cols=80 ;; esac
+    center() { printf '\033[%d;%dH%b' "$1" $(( (cols - ${#3}) / 2 + 1 )) "$2$3\033[0m"; }
+    printf '\033[2J\033[H\033[?25l'
+    mid=$(( rows / 2 ))
+    center $(( mid - 1 )) '\033[1;97m' "BOOTO"
+    center $(( mid + 1 )) '' "Starting graphical desktop..."
+    center $(( mid + 3 )) '\033[2m' "Falls back to console TUI if graphics fail"
+fi
 # -nolisten tcp: the X server takes local clients only.
 if startx /root/.xinitrc -- -nolisten tcp > "$log" 2>&1; then
+    [ -t 1 ] && printf '\033[?25h'
     exit 0
 fi
+[ -t 1 ] && printf '\033[?25h'
 echo "booto-desktop: the graphical desktop failed to start (log: $log); starting the console TUI." >&2
 exec "$BOOTO_TUI"
