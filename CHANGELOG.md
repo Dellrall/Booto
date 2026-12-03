@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-03
+
 ### Added
 - **Windows `.cat` catalog signature verification** (`src/authenticode.c`, `src/windows_boot.c`): parses and verifies Microsoft-signed PKCS#7/CTL security catalogs under `System32/CatRoot/{F750E6C3-...}/*.cat` with strict bounds (64 MiB/catalog, 65,536 catalogs, 2M hashes), indexes SHA-256 Authenticode member hashes in a sorted table (`bsearch`), counts verified catalog-signed drivers separately (`catalog_signed`), and suppresses false unsigned flags on catalog-verified Windows binaries while still flagging tampered files; covered by unit tests and a re-signed mutation fuzzer in `tests/test_fuzz.c`.
 - **Self-contained HTML case reports** (`case_<id>.html` + `.sha256` + `.sig`): generated alongside JSON and Markdown reports across CLI, TUI (`F6`), and `booto-gui` export, with zero external dependencies, strict HTML entity escaping, CSP header, dark UI styling, and print-friendly light `@media print` layout.
