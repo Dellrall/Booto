@@ -265,6 +265,60 @@ static void test_planted_symlink_not_followed(void) {
     TEST_PASS("test_planted_symlink_not_followed");
 }
 
+/* The evidence object mirrors the TUI's Evidence page; the captured file goes to a sealed case_<id>_inspect.json. */
+static void test_evidence_and_inspect_file(void) {
+    TEST_START("test_evidence_and_inspect_file");
+    forensic_scan_report_t *r = calloc(1, sizeof(*r));
+    ASSERT_TRUE(r != NULL, "alloc");
+    snprintf(r->target_dev, sizeof(r->target_dev), "/dev/sda2");
+    snprintf(r->scan_root, sizeof(r->scan_root), "/tmp/booto_scan_target");
+    r->mounted = true;
+    snprintf(r->esp_dev, sizeof(r->esp_dev), "/dev/sda1");
+    r->quarantined = 2;
+    snprintf(r->quarantine_zip, sizeof(r->quarantine_zip), "/persistence/cases/q.zip");
+    r->mbr.sectors_scanned = 63;
+    r->mbr.mbr_info.bootloader_name = "GRUB \"2\"";
+    snprintf(r->initramfs.compression, sizeof(r->initramfs.compression), "zstd");
+    r->winboot.drivers_unsigned = 3;
+    forensic_case_summary_t sum;
+    fill_summary(&sum, "TEST-EVIDENCE");
+    sum.scan = r;
+
+    char path[512], buf[8192], ipath[600];
+    ASSERT_INT_EQ(case_report_generate_json(&sum, g_dir, path, sizeof(path)), BOOTO_OK, "JSON without a capture");
+    slurp(path, buf, sizeof(buf));
+    ASSERT_TRUE(strstr(buf, ",\"evidence\":{\"target_dev\":\"/dev/sda2\",\"scan_root\":\"/tmp/booto_scan_target\","
+                            "\"mounted\":true,\"esp_dev\":\"/dev/sda1\",\"quarantined\":2,"
+                            "\"quarantine_zip\":\"/persistence/cases/q.zip\",\"measured_note\":\"\",") != NULL,
+                "evidence: target, mount, ESP, quarantine");
+    ASSERT_TRUE(strstr(buf, "\"MBR/VBR\":{\"sectors\":63,\"vbrs\":0,\"bootloader_name\":\"GRUB \\\"2\\\"\"}") != NULL,
+                "engines_read: MBR, name escaped");
+    ASSERT_TRUE(strstr(buf, "\"compression\":\"zstd\"") && strstr(buf, "\"unsigned\":3,"), "engines_read: initramfs, Windows");
+    ASSERT_TRUE(strstr(buf, "\"inspect_file\":\"\"}") != NULL, "no capture: no inspect file");
+    ASSERT_TRUE(strstr(buf, "\"verdict\":\"THREATS\"") != NULL, "existing fields kept");
+
+    ASSERT_INT_EQ(inspect_capture(NULL, "/proc/self/exe", 4096, &r->inspect), BOOTO_OK, "capture");
+    fill_summary(&sum, "TEST-INSPECT");
+    sum.scan = r;
+    ASSERT_INT_EQ(case_report_generate_json(&sum, g_dir, path, sizeof(path)), BOOTO_OK, "JSON with a capture");
+    slurp(path, buf, sizeof(buf));
+    ASSERT_TRUE(strstr(buf, "\"inspect_file\":\"case_TEST-INSPECT_inspect.json\"}") != NULL, "report names the inspect file");
+    snprintf(ipath, sizeof(ipath), "%s/case_TEST-INSPECT_inspect.json", g_dir);
+    struct stat st;
+    ASSERT_TRUE(stat(ipath, &st) == 0 && (st.st_mode & 0777) == 0600, "inspect file is private");
+    slurp(ipath, buf, sizeof(buf));
+    ASSERT_TRUE(strncmp(buf, "{\"path\":\"/proc/self/exe\",\"format\":\"ELF64", 40) == 0, "inspect file holds the capture");
+    snprintf(ipath, sizeof(ipath), "%s/case_TEST-INSPECT_inspect.json.sha256", g_dir);
+    ASSERT_TRUE(access(ipath, F_OK) == 0, "inspect file is sealed");
+
+    fill_summary(&sum, "TEST-NOSCAN");
+    ASSERT_INT_EQ(case_report_generate_json(&sum, g_dir, path, sizeof(path)), BOOTO_OK, "JSON without a scan");
+    slurp(path, buf, sizeof(buf));
+    ASSERT_TRUE(strstr(buf, ",\"evidence\":null,\"inspect_file\":\"\"}") != NULL, "no scan: evidence null");
+    free(r);
+    TEST_PASS("test_evidence_and_inspect_file");
+}
+
 int main(void) {
     printf("\n--- Running Forensic Case Reporter Tests ---\n");
     if (!mkdtemp(g_dir)) {
@@ -278,6 +332,7 @@ int main(void) {
     test_findings_and_notes_listed();
     test_report_signature();
     test_json_and_markdown_escaping();
+    test_evidence_and_inspect_file();
     test_host_firmware_section();
     test_unsafe_case_id_rejected();
     test_unwritable_dir_fails();
