@@ -213,6 +213,87 @@ empty) and region entropy is 0; format, regions, arch, entry point, imports and 
 from the file's headers. An offset at or past the end gives an empty sample. A negative or
 malformed offset exits 1.
 .TP
+.BR \-\-disk\-map " \fIdev\fR"
+Read-only surface health scan of a block device or regular file for the block health grid. The
+device is opened
+.B O_RDONLY
+and never written; a FIFO, socket, character device or directory is refused. The device is split
+into
+.B \-\-map\-cells
+equal cells and 64 KiB at the start of each cell is read (or every byte with
+.BR \-\-map\-full ).
+Prints one JSON object on standard output and exits 0, or 1 with the reason on standard error.
+The keys are
+.BR kind " (" disk "), " device ", " mode " (" sampled " or " full "), " size_bytes ", " cells ,
+the counts
+.BR ok ", " slow ", " dead ", " skipped ,
+.BR bad_bytes ", " elapsed_ms
+and
+.B blocks
+(one per cell:
+.BR i ", " offset ", " length ", " status ", " ms ", " bad_bytes ).
+.B ms
+is the slowest single read in the cell. A cell is
+.B dead
+when any read fails or comes back short (unreadable bytes in
+.BR bad_bytes ),
+.B slow
+when a read took 50 ms or more,
+.B skipped
+when it is empty (a device smaller than the cell count), else
+.BR ok .
+Reads go through the page cache, so recently read blocks may answer from RAM.
+.TP
+.B \-\-map\-full
+With
+.BR \-\-disk\-map :
+read every byte of each cell in 1 MiB reads, retrying a failed read as 4 KiB blocks so
+.B bad_bytes
+counts only the unreadable ones. Takes as long as reading the whole device.
+.TP
+.BR \-\-ram\-map " \fIMiB\fR"
+Non-destructive userspace RAM test of
+.I MiB
+(4 to 2048) of free memory, capped at half of
+.B MemAvailable
+in
+.I /proc/meminfo
+so it cannot run the system out of memory. Each tested cell is a private anonymous mapping
+(never
+.IR /dev/mem ),
+filled and checked with 0x00, 0xFF, alternating 0xAA/0x55, alternating 0x55/0xAA and an
+address-dependent xorshift64 pattern, then unmapped. Prints one JSON object on standard output
+and exits 0, or 1 with the reason on standard error. The keys are
+.BR kind " (" ram "), " total_bytes ", " available_bytes ", " tested_bytes ,
+.BR edac_ce " and " edac_ue
+(corrected and uncorrected ECC errors summed over
+.IR /sys/devices/system/edac/mc/mc* ,
+\-1 without an EDAC memory controller),
+.BR cells ", " ok ", " slow ", " dead ", " reserved ", " errors ", " elapsed_ms
+and
+.B blocks
+(one per cell:
+.BR i ", " offset ", " length ", " status ", " ms ", " errors ).
+MemTotal is split into
+.B \-\-map\-cells
+cells; cells in proportion to the tested share are tested (their
+.B length
+is the bytes tested) and the rest are
+.BR reserved :
+memory in use by the running system that a userspace test cannot safely overwrite. A tested
+cell is
+.B dead
+when any byte read back differs,
+.B slow
+when its test took 50 ms or more, else
+.BR ok .
+The test reaches only the pages the kernel hands out, not chosen physical addresses.
+.TP
+.BR \-\-map\-cells " \fIn\fR"
+Number of grid cells for
+.BR \-\-disk\-map " and " \-\-ram\-map
+(16 to 1024, default 256). Any other value exits 1.
+.TP
 .BR \-t ", " \-\-target " \fIdev\fR"
 Raw block device to scan, for example
 .IR /dev/sda .

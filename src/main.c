@@ -17,6 +17,7 @@
 #include "disk_image.h"
 #include "ntfs_undelete.h"
 #include "forensic_scan.h"
+#include "health_map.h"
 #include "inspect.h"
 #include "quarantine.h"
 #include "rules_loader.h"
@@ -88,6 +89,12 @@ static void print_help(const char *prog_name) {
     printf("                             hashes, section map, entropy, first 256 KiB as Base64\n");
     printf("      --inspect-offset <n>   With --inspect-file: the 256 KiB page at byte n (decimal or 0x hex),\n");
     printf("                             without hashes\n");
+    printf("      --disk-map <dev>       Read-only surface scan of a block device or file: one JSON object of\n");
+    printf("                             per-cell read health (ok, slow, dead, skipped) on stdout, then exit\n");
+    printf("      --map-full             With --disk-map: read every byte instead of 64 KiB per cell\n");
+    printf("      --ram-map <MiB>        Pattern-test MiB (4-2048, at most half of MemAvailable) of free RAM\n");
+    printf("                             in userspace, print one JSON object and exit\n");
+    printf("      --map-cells <n>        Grid cells for --disk-map / --ram-map (16-1024, default 256)\n");
     printf("  -t, --target <dev>         Raw block device to scan (mounted read-only)\n");
     printf("  -s, --scan-dir <path>      Specify local rootfs path to inspect\n");
     printf("  -p, --persistence-dir <dir>Write JSON+Markdown case reports to <dir>\n");
@@ -191,6 +198,57 @@ static int run_inspect_file(const char *path, uint64_t offset) {
     inspect_write_json(s, stdout);
     free(s);
     return fflush(stdout) == 0 ? 0 : 1;
+}
+
+/* Decimal in [lo, hi], or 0 when s is not one. */
+static unsigned long parse_range(const char *s, unsigned long lo, unsigned long hi) {
+    char *rest = NULL;
+    errno = 0;
+    unsigned long v = strtoul(s, &rest, 10);
+    if (!isdigit((unsigned char)s[0]) || *rest || errno == ERANGE || v < lo || v > hi) return 0;
+    return v;
+}
+
+/* --disk-map / --ram-map: the block health grid for booto-gui; JSON on stdout, reasons on stderr. */
+static int run_health_map(const char *disk, const char *ram, const char *cells_arg, bool full) {
+    unsigned long cells = HEALTH_MAP_CELLS_DEFAULT;
+    if (disk && ram) {
+        fprintf(stderr, "booto: give --disk-map or --ram-map, not both\n");
+        return 1;
+    }
+    if (full && !disk) {
+        fprintf(stderr, "booto: --map-full needs --disk-map\n");
+        return 1;
+    }
+    if (cells_arg && !(cells = parse_range(cells_arg, HEALTH_MAP_CELLS_MIN, HEALTH_MAP_CELLS_MAX))) {
+        fprintf(stderr, "booto: --map-cells: not a number in 16..1024: %s\n", cells_arg);
+        return 1;
+    }
+    int rc = 1;
+    if (disk) {
+        health_disk_map_t *m = malloc(sizeof(*m));
+        if (m && health_map_disk_scan(disk, (unsigned)cells, full, m) == 0) {
+            health_map_disk_write_json(m, disk, full, stdout);
+            rc = 0;
+        } else {
+            fprintf(stderr, "booto: --disk-map %s: %s\n", disk,
+                    errno == EINVAL ? "not a regular file or block device" : strerror(errno));
+        }
+        free(m);
+    } else {
+        unsigned long mib = parse_range(ram, HEALTH_MAP_RAM_MIB_MIN, HEALTH_MAP_RAM_MIB_MAX);
+        health_ram_map_t *m = mib ? malloc(sizeof(*m)) : NULL;
+        if (!mib) {
+            fprintf(stderr, "booto: --ram-map: not a number of MiB in 4..2048: %s\n", ram);
+        } else if (m && health_map_ram_scan(mib, (unsigned)cells, NULL, NULL, m) == 0) {
+            health_map_ram_write_json(m, stdout);
+            rc = 0;
+        } else {
+            fprintf(stderr, "booto: --ram-map: %s\n", strerror(errno));
+        }
+        free(m);
+    }
+    return rc == 0 && fflush(stdout) == 0 ? 0 : 1;
 }
 
 static void scan_progress(int step, int total, const char *msg, void *user) {
@@ -511,6 +569,10 @@ int main(int argc, char *argv[]) {
     int storage = 0;
     const char *inspect_file = NULL;
     const char *inspect_offset = NULL;
+    const char *disk_map = NULL;
+    const char *ram_map = NULL;
+    const char *map_cells = NULL;
+    bool map_full = false;
 
     static struct option long_options[] = {
         {"help",            no_argument,       0, 'h'},
@@ -544,6 +606,10 @@ int main(int argc, char *argv[]) {
         {"storage-lock",    no_argument,       0, 'K'},
         {"inspect-file",    required_argument, 0, 256},
         {"inspect-offset",  required_argument, 0, 257},
+        {"disk-map",        required_argument, 0, 258},
+        {"ram-map",         required_argument, 0, 259},
+        {"map-cells",       required_argument, 0, 260},
+        {"map-full",        no_argument,       0, 261},
         {0, 0, 0, 0}
     };
 
@@ -652,6 +718,18 @@ int main(int argc, char *argv[]) {
             case 257:
                 inspect_offset = optarg;
                 break;
+            case 258:
+                disk_map = optarg;
+                break;
+            case 259:
+                ram_map = optarg;
+                break;
+            case 260:
+                map_cells = optarg;
+                break;
+            case 261:
+                map_full = true;
+                break;
             default:
                 print_help(argv[0]);
                 return 1;
@@ -667,6 +745,11 @@ int main(int argc, char *argv[]) {
         return fflush(stdout) == 0 ? 0 : 2;
     }
 
+    if (disk_map || ram_map) return run_health_map(disk_map, ram_map, map_cells, map_full);
+    if (map_full || map_cells) {
+        fprintf(stderr, "booto: --map-full and --map-cells need --disk-map or --ram-map\n");
+        return 1;
+    }
     if (storage) return run_storage(storage);
     if (inspect_offset && !inspect_file) {
         fprintf(stderr, "booto: --inspect-offset needs --inspect-file\n");
