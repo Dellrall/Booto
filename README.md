@@ -13,6 +13,16 @@ Built with **C11**, Booto runs from a trusted Debian Live USB environment so the
 
 ---
 
+## Screenshots
+
+### Graphical Desktop (`booto-gui`)
+![Booto GTK 3 Graphical Interface](docs/screenshots/booto-gui.png)
+
+### Console TUI (`booto`)
+![Booto Console TUI](docs/screenshots/booto-tui.png)
+
+---
+
 ## Key Features
 
 - **Amnesic Live OS (Debian 12 Base)**: Runs 100% in RAM (`SquashFS` + `OverlayFS`) with zero host disk tampering. Boots with Secure Boot on (Debian's signed shim, GRUB and kernel) or off, and carries Debian's security updates.
