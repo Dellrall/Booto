@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.2] - 2026-12-03
+
 ### Added
 - Live desktop: no more blank screen or blinking cursor while the graphical desktop starts. `booto-desktop` shows a centred `BOOTO` / `Starting graphical desktop...` banner on the console while Xorg starts (at boot and after `F10` → `G` in the TUI), then the new `booto-splash` covers XFCE startup with the Booto logo and a loading bar until the `booto-gui` window is up. The splash quits on its own after 12 seconds, or on Escape or a click.
 - `--storage-status`, `--storage-unlock` and `--storage-lock` manage the `BOOTO_DATA` report storage from scripts and booto-gui: each prints `{"state","dev","encrypted","mount_point","cases_dir","can_create"}` as JSON on stdout; `--storage-unlock` reads an encrypted partition's passphrase as one line on stdin, never from argv. A `/persistence` mounted by an earlier process now reports as unlocked, and locking also closes a leftover `booto_persistence` mapper.
