@@ -768,7 +768,8 @@ A core boot file signed by someone else is a replacement.
 .BR "has a signature that does not verify" " (HIGH)"
 .TP
 .BR "has no embedded signature" " (HIGH)"
-Core boot files always carry one.
+Neither an embedded signature nor an entry in a Microsoft-signed catalog
+.RI ( System32/CatRoot/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}/*.cat ).
 .TP
 .BR "is not a valid PE image" " (HIGH)"
 A file over 64 MiB (a GPU driver such as
@@ -779,9 +780,13 @@ Every
 .I .sys
 file in
 .I System32/drivers
-is checked the same way. A tampered or invalid driver is a finding; a driver
-without an embedded signature (Windows signs many through catalog files) or
-signed by a third party is only counted in the engine's note.
+is checked the same way. A tampered or invalid driver is a finding. A driver
+without an embedded signature whose SHA-256 Authenticode hash is listed in a
+catalog whose signature verifies and chains to a Microsoft root is counted as
+catalog-signed. A catalog that is tampered, truncated or signed by anyone else
+vouches for nothing, and catalog members hashed only with SHA-1 are not used.
+A driver with neither, or signed by a third party, is only counted in the
+engine's note.
 .PP
 The SYSTEM hive
 .RI ( Windows/System32/config/SYSTEM )

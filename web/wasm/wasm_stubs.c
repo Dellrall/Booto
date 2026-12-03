@@ -70,6 +70,13 @@ bool authenticode_chains_to(const uint8_t *buf, size_t len, const pe_efi_info_t 
     return false;
 }
 
+/* No PKCS#7 in the browser build: no catalog is trusted, so catalog-signed drivers stay counted as unsigned. */
+int authenticode_catalog_hashes(const uint8_t *buf, size_t len, const uint8_t *ca_der, size_t ca_len,
+                                uint8_t (*out)[32], int max) {
+    (void)buf; (void)len; (void)ca_der; (void)ca_len; (void)out; (void)max;
+    return -1;
+}
+
 booto_error_t yara_rules_status(void) { return BOOTO_OK; }
 
 booto_error_t yara_scan_buffer(const uint8_t *buf, size_t len, yara_match_t *out, int max, int *count) {

@@ -11,6 +11,7 @@
 #include <openssl/objects.h>
 #include <openssl/pkcs7.h>
 #include <openssl/x509.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -146,6 +147,90 @@ static inline size_t sign_pe(uint8_t *b, size_t cap) {
     X509_free(cert);
     EVP_PKEY_free(key);
     return len;
+}
+
+/* DER tag-length-value of n content bytes at o (lengths up to 0xFFFF); returns its size. */
+static inline size_t fixture_tlv(uint8_t *o, uint8_t tag, const uint8_t *c, size_t n) {
+    size_t h = 0;
+    o[h++] = tag;
+    if (n < 0x80) o[h++] = (uint8_t)n;
+    else if (n < 0x100) { o[h++] = 0x81; o[h++] = (uint8_t)n; }
+    else { o[h++] = 0x82; o[h++] = (uint8_t)(n >> 8); o[h++] = (uint8_t)n; }
+    memmove(o + h, c, n);
+    return h + n;
+}
+
+/* A CTL (CertificateTrustList DER) the way makecat writes one: one member carrying an SpcIndirectDataContent with
+ * the SHA-256 Authenticode hash. Into u[512]; returns its length. */
+static inline size_t fixture_ctl(uint8_t u[512], const uint8_t hash[32]) {
+    static const uint8_t usage[] = { 0x30, 0x0c, 0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x0c, 0x01, 0x01 };
+    static const uint8_t list_id[] = { 0x04, 0x04, 'b', 'o', 'o', 't' };
+    static const uint8_t updated[] = { 0x17, 0x0d, '2', '6', '1', '2', '0', '3', '0', '0', '0', '0', '0', '0', 'Z' };
+    static const uint8_t member_alg[] = { 0x30, 0x0e, 0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x0c,
+                                          0x01, 0x02, 0x05, 0x00 };
+    static const uint8_t spc_oid[] = { 0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x04 };
+    static const uint8_t spc_pe[] = { 0x30, 0x0c, 0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x0f };
+    static const uint8_t alg256[] = { 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00 };
+    uint8_t t[512];
+    size_t n = 0;
+    memcpy(t, alg256, sizeof(alg256));
+    n = sizeof(alg256) + fixture_tlv(t + sizeof(alg256), 0x04, hash, 32);
+    n = fixture_tlv(u + sizeof(spc_pe), 0x30, t, n);                  // DigestInfo
+    memcpy(u, spc_pe, sizeof(spc_pe));
+    n = fixture_tlv(t, 0x30, u, sizeof(spc_pe) + n);                  // SpcIndirectDataContent
+    n = fixture_tlv(u + sizeof(spc_oid), 0x31, t, n);                 // SET OF value
+    memcpy(u, spc_oid, sizeof(spc_oid));
+    n = fixture_tlv(t, 0x30, u, sizeof(spc_oid) + n);                 // Attribute
+    n = fixture_tlv(u + 6, 0x31, t, n);                               // subjectAttributes
+    memcpy(u, (const uint8_t[]){ 0x04, 0x04, 0xA1, 0xB2, 0xC3, 0xD4 }, 6); // subjectIdentifier
+    n = fixture_tlv(t, 0x30, u, 6 + n);                               // TrustedSubject
+    n = fixture_tlv(u, 0x30, t, n);                                   // trustedSubjects
+    size_t f = 0;
+    memcpy(t + f, usage, sizeof(usage)); f += sizeof(usage);
+    memcpy(t + f, list_id, sizeof(list_id)); f += sizeof(list_id);
+    memcpy(t + f, updated, sizeof(updated)); f += sizeof(updated);
+    memcpy(t + f, member_alg, sizeof(member_alg)); f += sizeof(member_alg);
+    memcpy(t + f, u, n); f += n;
+    return fixture_tlv(u, 0x30, t, f);                                // CertificateTrustList
+}
+
+/* A Windows security catalog: PKCS#7 SignedData by key/cert over the n-byte CTL DER u. Into b; returns its length,
+ * or 0 when u is not one TLV or the result does not fit. */
+static inline size_t fixture_sign_ctl(uint8_t *b, size_t cap, EVP_PKEY *key, X509 *cert, const uint8_t *u, size_t n) {
+    const unsigned char *p = u;
+    long f;
+    int tag, cls;
+    if (n > INT_MAX || (ASN1_get_object(&p, &f, &tag, &cls, (long)n) & 0x80) || (size_t)(p - u) + (size_t)f != n)
+        return 0;
+    size_t hdr = (size_t)(p - u);
+    PKCS7 *p7 = PKCS7_new(), *inner = PKCS7_new();
+    PKCS7_set_type(p7, NID_pkcs7_signed);
+    PKCS7_SIGNER_INFO *si = PKCS7_add_signature(p7, cert, key, EVP_sha256());
+    PKCS7_add_certificate(p7, cert);
+    ASN1_OBJECT *ctl = OBJ_txt2obj("1.3.6.1.4.1.311.10.1", 1);
+    PKCS7_add_attrib_content_type(si, OBJ_dup(ctl));
+    inner->type = ctl;
+    inner->d.other = ASN1_TYPE_new();
+    ASN1_STRING *seq = ASN1_STRING_new();
+    ASN1_STRING_set(seq, u, (int)n);
+    ASN1_TYPE_set(inner->d.other, V_ASN1_SEQUENCE, seq);
+    PKCS7_set_content(p7, inner);
+    BIO *bio = PKCS7_dataInit(p7, NULL);
+    BIO_write(bio, u + hdr, (int)f);           // signed bytes exclude the outer SEQUENCE header
+    PKCS7_dataFinal(p7, bio);
+    BIO_free_all(bio);
+    unsigned char *der = NULL;
+    int der_len = i2d_PKCS7(p7, &der);
+    size_t len = der_len > 0 && (size_t)der_len <= cap ? (size_t)der_len : 0;
+    if (len) memcpy(b, der, len);
+    OPENSSL_free(der);
+    PKCS7_free(p7);
+    return len;
+}
+
+static inline size_t fixture_catalog(uint8_t *b, size_t cap, EVP_PKEY *key, X509 *cert, const uint8_t hash[32]) {
+    uint8_t u[512];
+    return fixture_sign_ctl(b, cap, key, cert, u, fixture_ctl(u, hash));
 }
 
 #endif

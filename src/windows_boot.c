@@ -86,12 +86,12 @@ static FILE *open_regular(const char *path) {
 }
 
 /* Whole file in a malloc'd buffer, or NULL. */
-static uint8_t *read_hive(const char *path, size_t *len) {
+static uint8_t *read_file(const char *path, uint64_t cap, size_t *len) {
     FILE *fp = open_regular(path);
     if (!fp) return NULL;
     uint8_t *buf = NULL;
     struct stat st;
-    if (fstat(fileno(fp), &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size <= HIVE_CAP &&
+    if (fstat(fileno(fp), &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size <= cap &&
         (buf = malloc((size_t)st.st_size)) != NULL) {
         *len = fread(buf, 1, (size_t)st.st_size, fp);
     }
@@ -107,6 +107,78 @@ static bool system32(const char *root, char *out, size_t n) {
 bool winboot_is_windows_root(const char *root) {
     char s32[512], krnl[512];
     return root && system32(root, s32, sizeof(s32)) && ci_child(s32, "ntoskrnl.exe", krnl, sizeof(krnl));
+}
+
+/* Catalog bounds against a hostile CatRoot: real installs hold a few thousand catalogs and a few hundred thousand
+ * member hashes. */
+#define CAT_MAX_FILES 65536
+#define CAT_MAX_SIZE (64u << 20)
+#define CAT_MAX_HASHES ((size_t)1 << 21)
+
+static const uint8_t *g_cat_ca;
+static size_t g_cat_ca_len;
+
+void winboot_set_catalog_ca(const uint8_t *ca_der, size_t ca_len) {
+    g_cat_ca = ca_der;
+    g_cat_ca_len = ca_len;
+}
+
+typedef struct {
+    uint8_t (*h)[32]; // sorted SHA-256 Authenticode hashes from verified catalogs
+    size_t n;
+} cat_index_t;
+
+static int cmp_hash(const void *a, const void *b) { return memcmp(a, b, 32); }
+
+/* Hashes listed in the verified catalogs of <s32>/CatRoot/{F750E6C3-...}; a catalog that does not verify adds none. */
+static void load_catalogs(const char *s32, cat_index_t *ix) {
+    char dir[512], path[1024];
+    if (!ci_dir(s32, "CatRoot/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}", dir, sizeof(dir))) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    size_t cap = 0;
+    int files = 0, rejected = 0;
+    while (files < CAT_MAX_FILES && (de = readdir(d)) != NULL) {
+        size_t nlen = strlen(de->d_name);
+        if (nlen < 5 || strcasecmp(de->d_name + nlen - 4, ".cat") != 0) continue;
+        int w = snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+        size_t len = 0;
+        uint8_t *buf = w > 0 && (size_t)w < sizeof(path) ? read_file(path, CAT_MAX_SIZE, &len) : NULL;
+        if (!buf) continue;
+        files++;
+        for (;;) {
+            int room = (int)(cap - ix->n);
+            int got = authenticode_catalog_hashes(buf, len, g_cat_ca, g_cat_ca_len, ix->h ? ix->h + ix->n : NULL, room);
+            if (got == room && cap < CAT_MAX_HASHES) {  // may have been cut short: grow and parse again
+                size_t ncap = cap ? cap * 2 : 4096;
+                if (ncap > CAT_MAX_HASHES) ncap = CAT_MAX_HASHES;
+                uint8_t (*h)[32] = realloc(ix->h, ncap * 32);
+                if (!h) break;
+                ix->h = h;
+                cap = ncap;
+                continue;
+            }
+            if (got > 0) ix->n += (size_t)got;
+            rejected += got < 0;
+            break;
+        }
+        free(buf);
+    }
+    closedir(d);
+    if (ix->n) qsort(ix->h, ix->n, 32, cmp_hash);
+    LOG_INFO("Windows boot: %d catalog(s), %d rejected, %zu hashes", files, rejected, ix->n);
+}
+
+static bool cat_has(const cat_index_t *ix, const char *hex) {
+    uint8_t key[32];
+    if (!ix->n || strlen(hex) != 64) return false;
+    for (int i = 0; i < 32; i++) {
+        unsigned v;
+        if (sscanf(hex + i * 2, "%2x", &v) != 1) return false;
+        key[i] = (uint8_t)v;
+    }
+    return bsearch(key, ix->h, ix->n, 32, cmp_hash) != NULL;
 }
 
 static void add(winboot_scan_result_t *res, const char *path, const pe_efi_info_t *pe, booto_severity_t sev,
@@ -162,7 +234,7 @@ const char *winboot_suspect_command(const char *cmd) {
     return NULL;
 }
 
-static void check_file(winboot_scan_result_t *res, const char *path, bool core) {
+static void check_file(winboot_scan_result_t *res, const cat_index_t *cat, const char *path, bool core) {
     pe_efi_info_t pe;
     memset(&pe, 0, sizeof(pe));
     booto_error_t e = uefi_parse_pe_file(path, &pe);
@@ -177,7 +249,8 @@ static void check_file(winboot_scan_result_t *res, const char *path, bool core) 
         case AUTHENTICODE_UNSUPPORTED:
             res->not_checked++; res->core_unverified += core; break;
         case AUTHENTICODE_NONE:
-            if (core) add(res, path, &pe, SEVERITY_HIGH, "has no embedded signature");
+            if (cat_has(cat, pe.authenticode_sha256)) res->catalog_signed++;
+            else if (core) add(res, path, &pe, SEVERITY_HIGH, "has no embedded signature");
             else res->drivers_unsigned++;
             break;
         case AUTHENTICODE_VALID:
@@ -216,12 +289,13 @@ static bool image_file(const char *root, const char *win, const char *img, char 
 
 /* Boot-start services (Start = 0) in the SYSTEM hive, except the .sys files in System32\\drivers, which the caller
  * already checked. shortcut: changes still in the hive's .LOG1/.LOG2 transaction logs are not applied. */
-static void check_boot_start(winboot_scan_result_t *res, const char *root, const char *win, const char *drv) {
+static void check_boot_start(winboot_scan_result_t *res, const cat_index_t *cat, const char *root, const char *win,
+                             const char *drv) {
     char path[512], hive[512], cs[16], name[256], img[512];
     if (!ci_path(win, "System32/config/SYSTEM", path, sizeof(path))) return;
     memcpy(hive, path, sizeof(hive));  // path is reused for each driver below
     size_t len = 0;
-    uint8_t *buf = read_hive(path, &len);
+    uint8_t *buf = read_file(path, HIVE_CAP, &len);
     reg_hive_t h;
     uint32_t cur = 0, svcs = 0, top;
     if (buf && reg_hive_open(buf, len, &h) == BOOTO_OK && (top = reg_hive_root(&h)) != 0 &&
@@ -259,7 +333,7 @@ static void check_boot_start(winboot_scan_result_t *res, const char *root, const
         if (slash && (size_t)(slash - path) == dlen && strncmp(path, drv, dlen) == 0 && blen >= 5 &&
             strcasecmp(slash + 1 + blen - 4, ".sys") == 0)
             continue;
-        check_file(res, path, false);
+        check_file(res, cat, path, false);
     }
     free(buf);
 }
@@ -283,7 +357,7 @@ booto_error_t winboot_check_bcd(const char *esp, winboot_scan_result_t *res) {
     char path[512];
     if (!ci_path(esp, "EFI/Microsoft/Boot/BCD", path, sizeof(path))) return BOOTO_ERR_NOT_FOUND;
     size_t len = 0;
-    uint8_t *buf = read_hive(path, &len);
+    uint8_t *buf = read_file(path, HIVE_CAP, &len);
     if (!buf) return BOOTO_ERR_IO;
     reg_hive_t h;
     uint32_t objs = 0;
@@ -402,7 +476,7 @@ static void check_software(winboot_scan_result_t *res, const char *win) {
     char hive[512], v[512], name[256], reason[96];
     if (!ci_path(win, "System32/config/SOFTWARE", hive, sizeof(hive))) return;
     size_t len = 0;
-    uint8_t *buf = read_hive(hive, &len);
+    uint8_t *buf = read_file(hive, HIVE_CAP, &len);
     reg_hive_t h;
     uint32_t top = 0;
     if (buf && reg_hive_open(buf, len, &h) == BOOTO_OK) top = reg_hive_root(&h);
@@ -581,7 +655,7 @@ static void check_users(winboot_scan_result_t *res, const char *root) {
         if (lstat(prof, &st) != 0 || !S_ISDIR(st.st_mode)) continue;  // "All Users" and "Default User" are links
         if (ci_path(prof, "NTUSER.DAT", path, sizeof(path))) {
             size_t len = 0;
-            uint8_t *buf = read_hive(path, &len);
+            uint8_t *buf = read_file(path, HIVE_CAP, &len);
             reg_hive_t h;
             uint32_t top = 0;
             if (buf && reg_hive_open(buf, len, &h) == BOOTO_OK && (top = reg_hive_root(&h)) != 0)
@@ -677,36 +751,42 @@ booto_error_t winboot_scan_rootfs(const char *root, winboot_scan_result_t *res) 
     if (rules_err == BOOTO_OK) rules_err = yara_rules_status();
     if (rules_err != BOOTO_OK) return rules_err;
 
+    cat_index_t cat = { NULL, 0 };
+    load_catalogs(s32, &cat);
     for (size_t i = 0; i < sizeof(CORE) / sizeof(CORE[0]); i++)
-        if (ci_child(s32, CORE[i], path, sizeof(path))) check_file(res, path, true);
+        if (ci_child(s32, CORE[i], path, sizeof(path))) check_file(res, &cat, path, true);
 
     char drv[512] = "";  // without System32/drivers the boot-start, persistence and log checks still run
     if (ci_child(s32, "drivers", drv, sizeof(drv))) {
         DIR *d = opendir(drv);
-        if (!d) return BOOTO_ERR_IO;
+        if (!d) {
+            free(cat.h);
+            return BOOTO_ERR_IO;
+        }
         struct dirent *de;
         while ((de = readdir(d)) != NULL) {
             size_t len = strlen(de->d_name);
             if (len < 5 || strcasecmp(de->d_name + len - 4, ".sys") != 0) continue;
             snprintf(path, sizeof(path), "%.300s/%.200s", drv, de->d_name);
             struct stat st;
-            if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) check_file(res, path, false);
+            if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) check_file(res, &cat, path, false);
         }
         closedir(d);
     }
     char win[512];
     if (ci_child(root, "Windows", win, sizeof(win))) {
-        check_boot_start(res, root, win, drv);
+        check_boot_start(res, &cat, root, win, drv);
         check_software(res, win);
     }
+    free(cat.h);
     check_accessibility(res, s32);
     char dir[512];
     if (ci_dir(root, "ProgramData/Microsoft/Windows/Start Menu/Programs/StartUp", dir, sizeof(dir))) check_startup(res, dir);
     check_users(res, root);
     check_ransom_dir(res, root);
     check_evtx(res, s32);
-    LOG_INFO("Windows boot: %d files, %d finding(s), %d driver(s) without embedded signature", res->files_checked,
-             res->threats_detected, res->drivers_unsigned);
+    LOG_INFO("Windows boot: %d files, %d finding(s), %d catalog-signed, %d driver(s) unsigned", res->files_checked,
+             res->threats_detected, res->catalog_signed, res->drivers_unsigned);
     return BOOTO_OK;
 }
 

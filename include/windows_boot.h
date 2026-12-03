@@ -23,7 +23,8 @@ typedef struct {
 
 typedef struct {
     int files_checked;
-    int drivers_unsigned;         /* no embedded signature: usually catalog-signed, not verified yet */
+    int drivers_unsigned;         /* no embedded signature and no hash in a verified Microsoft catalog */
+    int catalog_signed;           /* no embedded signature, hash listed in a verified Microsoft catalog (CatRoot) */
     int drivers_third_party;      /* intact signature, signer not under a Microsoft root */
     int not_checked;              /* SHA-1/SHA-384 signed, too large to read, or a boot-start file not found */
     int core_unverified;          /* core boot files (winload, ntoskrnl, ...) not read or SHA-1/SHA-384 signed */
@@ -39,6 +40,9 @@ bool winboot_is_windows_root(const char *root);
  * a driver in System32/drivers, or a boot-start driver (SYSTEM hive) elsewhere, is flagged when its embedded
  * signature is broken. */
 booto_error_t winboot_scan_rootfs(const char *root, winboot_scan_result_t *res);
+/* Tests only: trust catalogs whose signer chains to ca_der (DER X.509) instead of Microsoft's roots; NULL restores
+ * them. The bytes are not copied. */
+void winboot_set_catalog_ca(const uint8_t *ca_der, size_t ca_len);
 /* <esp>/EFI/Microsoft/Boot/BCD: flags testsigning, nointegritychecks, the boot and kernel debuggers, and a Windows
  * loader entry whose path is not winload. Findings are appended to res. BOOTO_ERR_NOT_FOUND: no BCD store. */
 booto_error_t winboot_check_bcd(const char *esp, winboot_scan_result_t *res);

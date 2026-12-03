@@ -26,12 +26,13 @@ Yes, for SHA-256 signatures: it checks the PKCS#7 signature, recomputes the PE i
 
 ## Are catalog-signed Windows drivers checked?
 
-No. Many Windows drivers carry no embedded signature and are signed through a `.cat` file in `System32/CatRoot`. Booto does not read catalogs yet, so:
+Yes. Many Windows drivers carry no embedded signature and are signed through a `.cat` file in `System32/CatRoot/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}`. Booto reads those catalogs read-only, keeps only the ones whose PKCS#7 signature verifies and chains to one of the Microsoft roots Booto embeds (inbox catalogs through Windows Production PCA 2011, WHQL and attestation catalogs through Third Party Component CA 2014 under Root CA 2010), and collects their SHA-256 Authenticode member hashes. A file with no embedded signature whose hash is listed is counted as catalog-signed.
 
-- An unsigned or third-party-signed **core** boot file (`winload`, `ntoskrnl.exe`, `hal.dll`, `ci.dll`) is a finding.
-- Other unsigned or third-party-signed drivers are **counted** in the Windows engine note, not reported as findings, because they are usually catalog-signed and legitimate.
+- A **core** boot file (`winload`, `ntoskrnl.exe`, `hal.dll`, `ci.dll`) with neither an embedded Microsoft signature nor a catalog entry is a finding.
+- Other drivers with neither are **counted** as unsigned in the Windows engine note, not reported as findings.
+- A tampered, truncated or non-Microsoft catalog is ignored, and a file changed after cataloging no longer matches.
 
-Catalog verification is planned; until then a malicious driver with no embedded signature that is not a boot-start driver can be missed.
+Limits: catalog members hashed only with SHA-1 (older Windows) are not used, so those drivers stay counted as unsigned. Catalogs over 64 MiB, more than 65536 catalogs, or more than 2 million hashes are not read past the bound. The browser demo has no PKCS#7 and trusts no catalog.
 
 ## Is "Packed EFI Executable" proof of malware?
 
