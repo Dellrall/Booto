@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Windows `.cat` catalog signature verification** (`src/authenticode.c`, `src/windows_boot.c`): parses and verifies Microsoft-signed PKCS#7/CTL security catalogs under `System32/CatRoot/{F750E6C3-...}/*.cat` with strict bounds (64 MiB/catalog, 65,536 catalogs, 2M hashes), indexes SHA-256 Authenticode member hashes in a sorted table (`bsearch`), counts verified catalog-signed drivers separately (`catalog_signed`), and suppresses false unsigned flags on catalog-verified Windows binaries while still flagging tampered files; covered by unit tests and a re-signed mutation fuzzer in `tests/test_fuzz.c`.
+- **Self-contained HTML case reports** (`case_<id>.html` + `.sha256` + `.sig`): generated alongside JSON and Markdown reports across CLI, TUI (`F6`), and `booto-gui` export, with zero external dependencies, strict HTML entity escaping, CSP header, dark UI styling, and print-friendly light `@media print` layout.
+- **`booto-gui` storage auto-refresh & dark `xfce4-terminal` palette**: refreshes `booto --storage-status` (and auto-mounts plain unencrypted `BOOTO_DATA`) before scans and exports so switching between TUI and GUI never leaves storage state stale; ships `assets/xfce/terminalrc` matching Booto's dark palette in the live ISO.
+- **Read-only `mdadm` RAID assembly & live forensic toolkit**: adds v1.1/v1.2 `linux_raid_member` detection, `disk_mdadm_assemble_ro()` (locking every member and resulting `/dev/mdN` with `BLKROSET` before read-only `--no-degraded` assembly), `md*` udev write-blocking, and ships `mdadm`, `gddrescue`, `btrfs-progs`, and `efibootmgr` in the live ISO with all `mdadm` auto-assembly udev rules, initramfs hooks, and monitoring/check systemd units removed or masked.
+
 ## [1.14.2] - 2026-12-03
 
 ### Added
