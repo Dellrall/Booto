@@ -441,6 +441,17 @@ static void target_drives_json(const uint8_t *buf, size_t len) {
     }
 }
 
+/* mdadm --examine output is parsed as text from a hostile superblock: whatever it holds, a UUID is 35 safe bytes. */
+static bool g_mduuid_bad;
+static void target_mdadm_uuid(const uint8_t *buf, size_t len) {
+    char txt[512], uuid[MDADM_UUID_LEN + 1];
+    size_t n = len < sizeof(txt) - 1 ? len : sizeof(txt) - 1;
+    memcpy(txt, buf, n), txt[n] = '\0';
+    if (disk_mdadm_parse_uuid(txt, uuid, sizeof(uuid)) != BOOTO_OK) return;
+    for (size_t i = 0; i < MDADM_UUID_LEN; i++)
+        if (!(uuid[i] == ':' || (uuid[i] >= '0' && uuid[i] <= '9') || (uuid[i] >= 'a' && uuid[i] <= 'f'))) g_mduuid_bad = true;
+}
+
 static void target_yara_version(const uint8_t *buf, size_t len) {
     (void)rules_yara_version((const char *)buf, len);
 }
@@ -718,6 +729,18 @@ static void test_fuzz_drives_json(void) {
     TEST_PASS("test_fuzz_drives_json");
 }
 
+static void test_fuzz_mdadm_uuid(void) {
+    TEST_START("test_fuzz_mdadm_uuid");
+    static const char txt[] = "MD_LEVEL=raid1\nMD_UUID=a1b2c3d4:e5f60718:293a4b5c:6d7e8f90\nMD_DEVICES=2\n";
+    size_t len = sizeof(txt) - 1;
+    memcpy(g_seed_a, txt, len);
+    static const fuzz_region_t hot[] = {{15, 40}};
+    fuzz_seed_t seed = {g_seed_a, len, hot, 1};
+    ASSERT_TRUE(fuzz_run(target_mdadm_uuid, &seed, 1, 0x2545F4914F6CDD1DULL), "mdadm UUID fuzz run");
+    ASSERT_TRUE(!g_mduuid_bad, "A parsed UUID is always 35 bytes of lowercase hex and colons");
+    TEST_PASS("test_fuzz_mdadm_uuid");
+}
+
 static void test_fuzz_ifd(void) {
     TEST_START("test_fuzz_ifd");
     uint8_t *b = g_seed_a;
@@ -935,6 +958,7 @@ int main(void) {
     test_fuzz_ifd();
     test_fuzz_volatility();
     test_fuzz_drives_json();
+    test_fuzz_mdadm_uuid();
     test_fuzz_yara_version();
     test_fuzz_reg_hive();
     test_fuzz_evtx();

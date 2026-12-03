@@ -122,6 +122,30 @@ int disk_lvm_parse_paths(char *out, char paths[][128], int max);
  */
 int disk_lvm_activate_ro(const char *pv_dev, char lv_paths[][128], int max);
 
+#define MDADM_UUID_LEN     35  /* "xxxxxxxx:xxxxxxxx:xxxxxxxx:xxxxxxxx" */
+#define MDADM_MAX_MEMBERS  32
+
+/** @brief True for a Linux md device node: /dev/md0, /dev/md127, /dev/md0p1. */
+bool disk_is_md_device(const char *dev);
+
+/**
+ * @brief Read the array UUID from `mdadm --examine --export` output (the MD_UUID= line).
+ * @return BOOTO_OK, BOOTO_ERR_CORRUPT_DATA if absent or not 4 groups of 8 lowercase hex digits,
+ *         BOOTO_ERR_INVALID_ARG if size < MDADM_UUID_LEN + 1.
+ */
+booto_error_t disk_mdadm_parse_uuid(const char *out, char *uuid, size_t size);
+
+/**
+ * @brief Assemble the Linux software RAID array that member_dev belongs to, read-only. Every member
+ *        of the array is locked with BLKROSET before mdadm runs (`mdadm --assemble --readonly
+ *        --no-degraded`: no superblock writes, no resync); assembly is refused if any cannot be
+ *        locked. The resulting /dev/mdN is locked with BLKROSET too.
+ * @param md_path Receives the md device path; at least 128 bytes.
+ * @return BOOTO_OK, BOOTO_ERR_PERMISSION_DENIED (not root), BOOTO_ERR_NOT_FOUND (no md superblock),
+ *         BOOTO_ERR_IO (a lock or the assembly failed, e.g. a member is missing).
+ */
+booto_error_t disk_mdadm_assemble_ro(const char *member_dev, char *md_path, size_t md_path_size);
+
 /**
  * @brief Run argv[0] via fork+execvp (no shell). If stdin_data != NULL, its exact stdin_len bytes are
  *        written to the child's stdin, then closed. Child stdout/stderr go to /dev/null.

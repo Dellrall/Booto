@@ -6,6 +6,7 @@
 #include "disk_mount.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -487,6 +488,74 @@ static void test_lvm_parse_paths(void) {
     TEST_PASS("test_lvm_parse_paths");
 }
 
+static void test_mdadm_helpers(void) {
+    TEST_START("test_mdadm_helpers");
+    ASSERT_TRUE(disk_is_md_device("/dev/md0"), "md0");
+    ASSERT_TRUE(disk_is_md_device("/dev/md127"), "md127");
+    ASSERT_TRUE(disk_is_md_device("/dev/md0p2"), "md partition");
+    ASSERT_TRUE(!disk_is_md_device("/dev/md"), "No number");
+    ASSERT_TRUE(!disk_is_md_device("/dev/md/booto_x"), "Symlink name is not a node");
+    ASSERT_TRUE(!disk_is_md_device("/dev/mapper/md0"), "LVM/LUKS mapper is not md");
+    ASSERT_TRUE(!disk_is_md_device("/dev/md0p"), "Dangling partition suffix");
+    ASSERT_TRUE(!disk_is_md_device("/dev/md0/../sda"), "Trailing path refused");
+    ASSERT_TRUE(!disk_is_md_device(NULL), "NULL");
+
+    char uuid[MDADM_UUID_LEN + 1];
+    ASSERT_INT_EQ(disk_mdadm_parse_uuid("MD_LEVEL=raid1\nMD_UUID=a1b2c3d4:e5f60718:293a4b5c:6d7e8f90\nMD_DEVICES=2\n", uuid, sizeof(uuid)),
+                  BOOTO_OK, "UUID parsed");
+    ASSERT_STR_EQ(uuid, "a1b2c3d4:e5f60718:293a4b5c:6d7e8f90", "UUID value");
+    ASSERT_INT_EQ(disk_mdadm_parse_uuid("MD_UUID=a1b2c3d4:e5f60718:293a4b5c:6d7e8f90", uuid, sizeof(uuid)), BOOTO_OK, "No trailing newline");
+    ASSERT_INT_EQ(disk_mdadm_parse_uuid("X_MD_UUID=a1b2c3d4:e5f60718:293a4b5c:6d7e8f90\n", uuid, sizeof(uuid)),
+                  BOOTO_ERR_CORRUPT_DATA, "Key must start a line");
+    ASSERT_INT_EQ(disk_mdadm_parse_uuid("MD_UUID=A1B2C3D4:e5f60718:293a4b5c:6d7e8f90\n", uuid, sizeof(uuid)),
+                  BOOTO_ERR_CORRUPT_DATA, "Uppercase refused");
+    ASSERT_INT_EQ(disk_mdadm_parse_uuid("MD_UUID=a1b2c3d4:e5f60718:293a4b5c:6d7e8f9;rm\n", uuid, sizeof(uuid)),
+                  BOOTO_ERR_CORRUPT_DATA, "Shell/argv junk refused");
+    ASSERT_INT_EQ(disk_mdadm_parse_uuid("MD_UUID=a1b2c3d4:e5f60718:293a4b5c:6d7e8f90extra\n", uuid, sizeof(uuid)),
+                  BOOTO_ERR_CORRUPT_DATA, "Overlong refused");
+    ASSERT_INT_EQ(disk_mdadm_parse_uuid("MD_UUID=a1b2\n", uuid, sizeof(uuid)), BOOTO_ERR_CORRUPT_DATA, "Short refused");
+    ASSERT_INT_EQ(disk_mdadm_parse_uuid("", uuid, sizeof(uuid)), BOOTO_ERR_CORRUPT_DATA, "Empty refused");
+    ASSERT_INT_EQ(disk_mdadm_parse_uuid("MD_UUID=a1b2c3d4:e5f60718:293a4b5c:6d7e8f90\n", uuid, 10), BOOTO_ERR_INVALID_ARG, "Small buffer");
+    ASSERT_INT_EQ(disk_mdadm_parse_uuid(NULL, uuid, sizeof(uuid)), BOOTO_ERR_INVALID_ARG, "NULL");
+
+    char md[128];
+    if (geteuid() != 0) {
+        ASSERT_INT_EQ(disk_mdadm_assemble_ro("/dev/sda1", md, sizeof(md)), BOOTO_ERR_PERMISSION_DENIED, "Non-root assembly denied");
+    }
+    ASSERT_INT_EQ(disk_mdadm_assemble_ro(NULL, md, sizeof(md)), BOOTO_ERR_INVALID_ARG, "NULL member");
+    ASSERT_INT_EQ(disk_mdadm_assemble_ro("/dev/sda1", md, 8), BOOTO_ERR_INVALID_ARG, "Small output buffer");
+
+    /* md v1.2 superblock (magic at 4 KiB, set_name at +32) and v1.1 (offset 0) are recognised as RAID members. */
+    char tmp[] = "/tmp/booto_md_XXXXXX";
+    int fd = mkstemp(tmp);
+    ASSERT_TRUE(fd >= 0, "Temp image created");
+    uint8_t img[8192] = {0};
+    memcpy(&img[4096], "\xfc\x4e\x2b\xa9", 4);
+    memcpy(&img[4096 + 32], "host:data0", 10);
+    ASSERT_TRUE(write(fd, img, sizeof(img)) == (ssize_t)sizeof(img), "v1.2 image written");
+    close(fd);
+    char fs_type[32] = "", label[64] = "";
+    ASSERT_INT_EQ(disk_probe_fs_magic(tmp, fs_type, sizeof(fs_type), label, sizeof(label)), BOOTO_OK, "v1.2 probe return");
+    ASSERT_STR_EQ(fs_type, "linux_raid_member", "v1.2 member type");
+    ASSERT_STR_EQ(label, "host:data0", "Array name as label");
+    fd = open(tmp, O_WRONLY | O_TRUNC);
+    memset(img, 0, sizeof(img));
+    memcpy(img, "\xfc\x4e\x2b\xa9", 4);
+    ASSERT_TRUE(write(fd, img, sizeof(img)) == (ssize_t)sizeof(img), "v1.1 image written");
+    close(fd);
+    fs_type[0] = '\0';
+    ASSERT_INT_EQ(disk_probe_fs_magic(tmp, fs_type, sizeof(fs_type), NULL, 0), BOOTO_OK, "v1.1 probe return");
+    ASSERT_STR_EQ(fs_type, "linux_raid_member", "v1.1 member type");
+    fd = open(tmp, O_WRONLY | O_TRUNC);
+    memset(img, 0, sizeof(img));
+    ASSERT_TRUE(write(fd, img, sizeof(img)) == (ssize_t)sizeof(img), "Blank image written");
+    close(fd);
+    ASSERT_INT_EQ(disk_probe_fs_magic(tmp, fs_type, sizeof(fs_type), NULL, 0), BOOTO_OK, "Blank probe return");
+    ASSERT_TRUE(strcmp(fs_type, "linux_raid_member") != 0, "Blank disk is not a RAID member");
+    unlink(tmp);
+    TEST_PASS("test_mdadm_helpers");
+}
+
 int main(void) {
     printf("\n--- Running Storage Discovery & Mount Tests ---\n");
     test_size_formatting();
@@ -502,6 +571,7 @@ int main(void) {
     test_resolve_in_root();
     test_set_block_ro_refuses_non_block();
     test_lvm_parse_paths();
+    test_mdadm_helpers();
     TEST_SUMMARY();
     return 0;
 }
