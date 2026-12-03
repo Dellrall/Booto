@@ -10,11 +10,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 GUI = os.path.join(os.path.dirname(HERE), "gui")
 sys.path.insert(0, GUI)
 
+import booto_gui_core as core  # noqa: E402
 import booto_splash as splash  # noqa: E402
 
 
 class SplashTests(unittest.TestCase):
     def test_defaults_and_options(self):
+        self.assertEqual(splash.SPLASH_READY_FILE, core.SPLASH_READY_FILE)
+        self.assertEqual(splash.SPLASH_PID_FILE, core.SPLASH_PID_FILE)
         o = splash.parse_args([])
         self.assertEqual((o.ready_file, o.pid_file, o.timeout), ("/tmp/booto-gui.ready", "/tmp/booto-splash.pid", 12.0))
         self.assertEqual(o.message, "Starting Booto desktop...")
@@ -59,6 +62,13 @@ class SplashTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 splash.write_pid(p)  # never follows a planted symlink
             self.assertFalse(os.path.exists(os.path.join(d, "target")))
+
+    def test_ready_file_exits_before_gtk(self):
+        with tempfile.TemporaryDirectory() as d:
+            ready = os.path.join(d, "ready")
+            open(ready, "w").close()
+            opts = splash.parse_args(["--ready-file", ready, "--pid-file", os.path.join(d, "pid")])
+            self.assertEqual(splash.run(opts), 0)
 
     def test_no_display_exits_and_cleans_up(self):
         try:

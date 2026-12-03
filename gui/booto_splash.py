@@ -12,15 +12,16 @@ import signal
 import sys
 
 GUI_DIR = os.path.dirname(os.path.realpath(__file__))
-sys.path.insert(0, GUI_DIR)
-from booto_gui_core import SPLASH_PID_FILE, SPLASH_READY_FILE  # noqa: E402
+# Keep in sync with booto_gui_core.SPLASH_* (checked by tests/test_booto_splash.py); avoids importing core at boot.
+SPLASH_READY_FILE = "/tmp/booto-gui.ready"
+SPLASH_PID_FILE = "/tmp/booto-splash.pid"
 
 LOGO_PATHS = ("/usr/local/share/booto/logo.png", "/usr/share/plymouth/themes/booto/logo.png",
               os.path.join(os.path.dirname(GUI_DIR), "assets", "plymouth", "logo.png"))
 BG = "#0f1419"
 ACCENT = (0x58 / 255, 0xa6 / 255, 0xff / 255)  # #58a6ff
 BAR_W, BAR_H = 352, 6  # logo width, as in assets/plymouth/booto.script
-STEPS = 100  # one sweep = STEPS frames of 30 ms
+STEPS = 60  # one sweep = STEPS frames of 50 ms (20 FPS, 3.0 s)
 
 
 def positive_float(text):
@@ -69,6 +70,9 @@ def remove_pid(path, pid=None):
 
 
 def run(opts):
+    if os.path.exists(opts.ready_file):
+        return 0
+
     import gi
 
     gi.require_version("Gtk", "3.0")
@@ -157,8 +161,8 @@ def run(opts):
     win.connect("key-press-event", lambda _w, ev: quit_once() if ev.keyval == Gdk.KEY_Escape else False)
     win.connect("delete-event", quit_once)
 
-    GLib.timeout_add(30, tick)
-    GLib.timeout_add(100, poll_ready)
+    GLib.timeout_add(50, tick)
+    GLib.timeout_add(250, poll_ready)
     GLib.timeout_add(int(opts.timeout * 1000), quit_once)
     win.show_all()
     if not os.path.exists(opts.ready_file):

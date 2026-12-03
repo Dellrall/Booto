@@ -985,6 +985,31 @@ class TimelineTests(unittest.TestCase):
         rows, truncated = core.parse_mactime_csv(line * 4, max_rows=4)
         self.assertEqual((len(rows), truncated), (4, False))
 
+    def test_stream_truncation_and_byte_cap(self):
+        import io
+        line = b"Wed Nov 15 2023 06:13:20,1,m...,-/-rw-r--r--,0,0,1,/f\n"
+        # Row cap stops reading early without draining the rest of the stream.
+        buf = io.BytesIO(line * 20)
+        rows, truncated = core.parse_mactime_stream(buf, max_rows=4, max_bytes=1024 * 1024)
+        self.assertEqual((len(rows), truncated), (4, True))
+        self.assertLess(buf.tell(), len(line) * 10)
+        # Exact fit is not truncated.
+        rows, truncated = core.parse_mactime_stream(io.BytesIO(line * 4), max_rows=4, max_bytes=1024 * 1024)
+        self.assertEqual((len(rows), truncated), (4, False))
+        # Byte cap stops cleanly and marks truncated even with an oversized single line without newline.
+        rows, truncated = core.parse_mactime_stream(io.BytesIO(line * 10), max_rows=100, max_bytes=len(line) * 3 + 5)
+        self.assertEqual((len(rows), truncated), (3, True))
+        rows, truncated = core.parse_mactime_stream(io.BytesIO(b"A" * 5000), max_rows=100, max_bytes=128)
+        self.assertEqual((rows, truncated), ([], True))
+
+    def test_format_hex_lines_parity(self):
+        sample = bytes(range(256))
+        for length in range(34):
+            blob = sample[:length]
+            for base in (0, 0x1000, 0x1_0000_0000):
+                expected = [core.hex_row(blob, off, base) for off in range(0, len(blob), 16)]
+                self.assertEqual(core.format_hex_lines(blob, base_offset=base), expected, (length, base))
+
     def test_hostile(self):
         for text in ("", None, "garbage", "a,b,c\n", '"unterminated,1,2', "\0" * 100, "x" * 200000,
                      '"' + "y" * 200000 + '"\n' + "D,1,m...,m,0,0,1,/ok\n"):

@@ -737,6 +737,7 @@ def build_inspect_file_args(booto, path, offset=0):
 
 
 HEX_ADDR_WIDTH = 8
+_ASCII_TRANS = bytes(b if 0x20 <= b < 0x7f else 0x2e for b in range(256))
 
 
 def hex_row(data, off, base_offset=0):
@@ -748,8 +749,25 @@ def hex_row(data, off, base_offset=0):
 
 
 def format_hex_lines(data, base_offset=0, max_bytes=INSPECT_MAX_BYTES):
-    data = bytes(data[:max_bytes])
-    return [hex_row(data, off, base_offset) for off in range(0, len(data), 16)]
+    raw = bytes(data[:max_bytes])
+    n = len(raw)
+    if not n:
+        return []
+    ascii_all = raw.translate(_ASCII_TRANS).decode("ascii")
+    mv = memoryview(raw)
+    full = n & ~15
+    lines = [
+        "%08x  %s  %s  |%s|" % (
+            base_offset + off,
+            mv[off:off + 8].hex(" "),
+            mv[off + 8:off + 16].hex(" "),
+            ascii_all[off:off + 16],
+        )
+        for off in range(0, full, 16)
+    ]
+    if full < n:
+        lines.append(hex_row(raw, full, base_offset))
+    return lines
 
 
 def hex_addr_width(base_offset, data_len):
@@ -1068,11 +1086,11 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def verify_seal(path):
+def verify_seal(path, file_hash=None):
     """True if <path>.sha256 names the file's current SHA-256."""
     try:
         line = read_capped(path + ".sha256", 4096).decode("ascii", errors="replace")
-        return line.split()[0].lower() == sha256_file(path)
+        return line.split()[0].lower() == (file_hash if file_hash is not None else sha256_file(path))
     except (BootoDataError, OSError, IndexError):
         return False
 
@@ -1081,6 +1099,7 @@ def export_report(src_dir, case_id, dest_dir):
     """Copy the case files to dest_dir without overwriting. -> [(name, status)]."""
     os.makedirs(dest_dir, exist_ok=True)
     out = []
+    dst_hashes = {}
     for name, exists in report_files(src_dir, case_id):
         if not exists:
             if name.endswith(".sig"):
@@ -1090,19 +1109,30 @@ def export_report(src_dir, case_id, dest_dir):
             continue
         src, dst = os.path.join(src_dir, name), os.path.join(dest_dir, name)
         try:
+            src_h = hashlib.sha256()
             with open(src, "rb") as fi, open(dst, "xb") as fo:  # "x": never replace earlier evidence
-                shutil.copyfileobj(fi, fo)
+                while True:
+                    chunk = fi.read(1 << 20)
+                    if not chunk:
+                        break
+                    src_h.update(chunk)
+                    fo.write(chunk)
         except FileExistsError:
-            same = sha256_file(src) == sha256_file(dst)
+            dst_hash = sha256_file(dst)
+            same = sha256_file(src) == dst_hash
+            if same:
+                dst_hashes[name] = dst_hash
             out.append((name, "already there" if same else "NOT copied: a different file has this name"))
             continue
         except OSError as e:
             out.append((name, "copy failed: %s" % e.strerror))
             continue
-        out.append((name, "saved" if sha256_file(src) == sha256_file(dst) else "copy CHANGED: hash differs"))
+        dst_hash = sha256_file(dst)
+        dst_hashes[name] = dst_hash
+        out.append((name, "saved" if src_h.hexdigest() == dst_hash else "copy CHANGED: hash differs"))
     for name, status in list(out):
         if name.endswith((".json", ".md")) and status in ("saved", "already there"):
-            if not verify_seal(os.path.join(dest_dir, name)):
+            if not verify_seal(os.path.join(dest_dir, name), dst_hashes.get(name)):
                 out[out.index((name, status))] = (name, status + ", seal does NOT match")
     return out
 
@@ -1213,12 +1243,7 @@ def build_mactime_args(bodyfile_path, which=shutil.which):
     return [mactime, "-d", "-b", path]
 
 
-def parse_mactime_csv(text, max_rows=MACTIME_MAX_ROWS):
-    """`mactime -d` CSV (Date,Size,Type,Mode,UID,GID,Meta,File Name) -> ([{date,size,macb,mode,file}], truncated).
-    Malformed rows are skipped; file names come from the evidence and stay untrusted text."""
-    if isinstance(text, bytes):
-        text = text.decode("utf-8", errors="replace")
-    reader = csv.reader(io.StringIO(text or "", newline=""))
+def _parse_mactime_reader(reader, max_rows=MACTIME_MAX_ROWS):
     rows = []
     while True:
         try:
@@ -1233,6 +1258,39 @@ def parse_mactime_csv(text, max_rows=MACTIME_MAX_ROWS):
             return rows, True
         rows.append({"date": rec[0][:64], "size": rec[1][:32], "macb": rec[2][:4], "mode": rec[3][:32],
                      "file": ",".join(rec[7:])[:MAX_FIELD]})
+
+
+def parse_mactime_csv(text, max_rows=MACTIME_MAX_ROWS):
+    """`mactime -d` CSV (Date,Size,Type,Mode,UID,GID,Meta,File Name) -> ([{date,size,macb,mode,file}], truncated).
+    Malformed rows are skipped; file names come from the evidence and stay untrusted text."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    return _parse_mactime_reader(csv.reader(io.StringIO(text or "", newline="")), max_rows=max_rows)
+
+
+def parse_mactime_stream(byte_stream, max_rows=MACTIME_MAX_ROWS, max_bytes=MACTIME_MAX_BYTES):
+    """Stream `mactime -d` CSV from a binary stream, stopping once max_rows or max_bytes is reached."""
+    state = {"capped": False}
+
+    def lines():
+        total = 0
+        while True:
+            rem = max_bytes - total
+            if rem <= 0:
+                if byte_stream.read(1):
+                    state["capped"] = True
+                break
+            chunk = byte_stream.readline(rem + 1)
+            if not chunk:
+                break
+            if len(chunk) > rem:
+                state["capped"] = True
+                break
+            total += len(chunk)
+            yield chunk.decode("utf-8", errors="replace")
+
+    rows, truncated = _parse_mactime_reader(csv.reader(lines()), max_rows=max_rows)
+    return rows, truncated or state["capped"]
 
 
 def filter_timeline_rows(rows, query="", macb_filter=""):
