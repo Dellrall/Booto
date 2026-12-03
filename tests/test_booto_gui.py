@@ -1296,6 +1296,106 @@ class SaveArtifactTests(unittest.TestCase):
         self.assertIn("KERNEL32.dll!ExitProcess", im)
 
 
+class HealthMapTests(unittest.TestCase):
+    def test_build_args(self):
+        self.assertEqual(core.build_disk_map_args("booto", "/dev/sda"),
+                         ["booto", "--disk-map", "/dev/sda", "--map-cells", "256"])
+        self.assertEqual(core.build_disk_map_args("booto", "/dev/nvme0n1p2", 512, True),
+                         ["booto", "--disk-map", "/dev/nvme0n1p2", "--map-cells", "512", "--map-full"])
+        self.assertEqual(core.build_ram_map_args("booto", 64, 256),
+                         ["booto", "--ram-map", "64", "--map-cells", "256"])
+        for bad in ("sda", "/dev/../etc/passwd", "/dev/sda; rm", None):
+            with self.assertRaises(ValueError):
+                core.build_disk_map_args("booto", bad)
+        for cells in (15, 1025, "256", True):
+            with self.assertRaises(ValueError):
+                core.build_disk_map_args("booto", "/dev/sda", cells)
+            with self.assertRaises(ValueError):
+                core.build_ram_map_args("booto", 64, cells)
+        for mib in (3, 2049, "64", None):
+            with self.assertRaises(ValueError):
+                core.build_ram_map_args("booto", mib)
+
+    def test_parse_valid(self):
+        d = core.parse_health_map_json(json.dumps(core.mock_disk_health_map("/dev/sda", 256)))
+        self.assertEqual((d["kind"], d["cells"], d["device"], d["mode"]), ("disk", 256, "/dev/sda", "sampled"))
+        r = core.parse_health_map_json(json.dumps(core.mock_ram_health_map(64, 512)).encode())
+        self.assertEqual((r["kind"], r["cells"], r["edac_ce"]), ("ram", 512, 0))
+        raw = ('{"kind":"ram","cells":256,"edac_ce":-1,"edac_ue":-1,"blocks":[{"i":0,"offset":0,'
+               '"length":67108864,"status":"reserved","ms":0.0,"errors":0}]}')
+        self.assertEqual(core.parse_health_map_json(raw)["edac_ce"], -1)
+
+    def test_parse_hostile(self):
+        bad = ['', 'null', '[]', '{"kind":"nvram"}', '{"kind":1}', '{' * 100000, 'not json',
+               "x" * (core.HEALTH_MAP_MAX_BYTES + 1)]
+        for raw in bad:
+            with self.assertRaises(core.BootoDataError, msg=raw[:20]):
+                core.parse_health_map_json(raw)
+        with self.assertRaises(core.BootoDataError):
+            core.parse_health_map_json(None)
+        d = core.parse_health_map_json(json.dumps({
+            "kind": "disk", "device": 5, "mode": "evil", "ok": -5, "dead": 1e30, "slow": True,
+            "blocks": [{"status": "weird", "ms": float("inf"), "offset": -1, "length": "x"}, 7, None]
+            + [{"status": "dead"}] * 5000}))
+        self.assertEqual(len(d["blocks"]), core.MAP_CELLS_MAX)
+        self.assertEqual((d["device"], d["mode"], d["ok"], d["dead"], d["slow"]), ("", "sampled", 0, 0, 0))
+        b = d["blocks"][0]
+        self.assertEqual((b["status"], b["ms"], b["offset"], b["length"]), ("skipped", 0.0, 0, 0))
+        self.assertEqual(d["blocks"][1]["status"], "skipped")
+        r = core.parse_health_map_json('{"kind":"ram","blocks":[{"status":"skipped"},{"status":"ok"}]}')
+        self.assertEqual([b["status"] for b in r["blocks"]], ["reserved", "ok"])
+
+    def test_grid_and_hit_test(self):
+        self.assertEqual(core.health_map_grid_dims(256), (16, 16))
+        self.assertEqual(core.health_map_grid_dims(512), (32, 16))
+        self.assertEqual(core.health_map_grid_dims(0), (1, 1))
+        self.assertEqual(core.health_map_cell_at(0, 0, 160, 160, 16, 16, 256), 0)
+        self.assertEqual(core.health_map_cell_at(159, 159, 160, 160, 16, 16, 256), 255)
+        self.assertEqual(core.health_map_cell_at(25, 35, 160, 160, 16, 16, 256), 3 * 16 + 2)
+        self.assertEqual(core.health_map_cell_at(319, 0, 320, 160, 32, 16, 512), 31)
+        for x, y in ((-1, 5), (5, -1), (160, 5), (5, 160)):
+            self.assertIsNone(core.health_map_cell_at(x, y, 160, 160, 16, 16, 256))
+        self.assertIsNone(core.health_map_cell_at(5, 5, 0, 160, 16, 16, 256))
+        self.assertIsNone(core.health_map_cell_at(159, 159, 160, 160, 16, 16, 200))  # past the last cell
+
+    def test_mocks(self):
+        d = core.mock_disk_health_map("/dev/sda", 512, full=True)
+        self.assertEqual((d["cells"], d["mode"]), (512, "full"))
+        self.assertEqual(sum(b["length"] for b in d["blocks"]), d["size_bytes"])
+        self.assertGreaterEqual(d["dead"], 1)
+        self.assertGreaterEqual(d["slow"], 1)
+        self.assertEqual(d["ok"] + d["slow"] + d["dead"], 512)
+        self.assertEqual(core.mock_disk_health_map("/dev/sda"), core.mock_disk_health_map("/dev/sda"))
+        r = core.mock_ram_health_map(64, 256)
+        self.assertEqual(r["ok"] + r["slow"] + r["dead"] + r["reserved"], 256)
+        self.assertGreaterEqual(r["dead"], 1)
+        self.assertGreaterEqual(r["slow"], 1)
+        with self.assertRaises(ValueError):
+            core.mock_disk_health_map("nope")
+        with self.assertRaises(ValueError):
+            core.mock_ram_health_map(64, 8)
+
+    def test_report_and_inspector(self):
+        d = core.parse_health_map_json(json.dumps(core.mock_disk_health_map("/dev/sda")))
+        rep = core.format_health_map_report(d)
+        self.assertIn("Device: /dev/sda", rep)
+        self.assertIn("Healthy: 252", rep)
+        self.assertEqual(rep.count("| Dead |"), 1)
+        self.assertEqual(rep.count("| Slow |"), 3)
+        self.assertIn("Latency 180.50 ms", rep)
+        self.assertIn("Bad bytes 4096", rep)
+        r = core.parse_health_map_json(json.dumps(core.mock_ram_health_map()))
+        rep = core.format_health_map_report(r)
+        self.assertIn("ECC EDAC: CE 0 / UE 0", rep)
+        self.assertIn("Bit errors 3", rep)
+        self.assertNotIn("Reserved", rep)
+        clean = core.parse_health_map_json('{"kind":"disk","blocks":[{"status":"ok"}]}')
+        self.assertIn("No dead or slow blocks.", core.format_health_map_report(clean))
+        self.assertIn("ECC EDAC: n/a", core.format_health_map_report(
+            core.parse_health_map_json('{"kind":"ram","edac_ce":-1,"edac_ue":-1,"blocks":[]}')))
+        self.assertTrue(core.health_map_block_text(d, 0).startswith("Block #0 | Offset 0x0 - 0x"))
+
+
 class SyntaxTests(unittest.TestCase):
     def test_gui_compiles(self):
         with tempfile.TemporaryDirectory() as d:

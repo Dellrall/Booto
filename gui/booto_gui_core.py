@@ -1538,3 +1538,166 @@ def format_inspect_report(ins):
     for imp in ins["imports"]:
         lines.append("- `%s`" % imp)
     return "\n".join(lines) + "\n"
+
+
+# ---------- hardware health map (storage surface / RAM blocks) ----------
+
+HEALTH_MAP_MAX_BYTES = 2 * 1024 * 1024
+MAP_CELLS_MIN, MAP_CELLS_MAX = 16, 1024
+RAM_MIB_MIN, RAM_MIB_MAX = 4, 2048
+SLOW_MS = 50.0                      # a block read this slow or slower is "slow" (Amber)
+_MAP_STATUSES = {"disk": ("ok", "slow", "dead", "skipped"), "ram": ("ok", "slow", "dead", "reserved")}
+_MAP_FALLBACK = {"disk": "skipped", "ram": "reserved"}
+_MAP_BIG = 1 << 62
+
+
+def _map_cells(cells):
+    if isinstance(cells, bool) or not isinstance(cells, int) or not MAP_CELLS_MIN <= cells <= MAP_CELLS_MAX:
+        raise ValueError("cells must be %d..%d" % (MAP_CELLS_MIN, MAP_CELLS_MAX))
+    return cells
+
+
+def build_disk_map_args(booto, dev, cells=256, full=False):
+    """booto --disk-map <dev> --map-cells N [--map-full]: booto reads the device itself, read-only."""
+    if not is_safe_dev(dev):
+        raise ValueError("unsafe device path")
+    args = [booto, "--disk-map", dev, "--map-cells", str(_map_cells(cells))]
+    return args + ["--map-full"] if full else args
+
+
+def build_ram_map_args(booto, mib=64, cells=256):
+    if isinstance(mib, bool) or not isinstance(mib, int) or not RAM_MIB_MIN <= mib <= RAM_MIB_MAX:
+        raise ValueError("RAM test size must be %d..%d MiB" % (RAM_MIB_MIN, RAM_MIB_MAX))
+    return [booto, "--ram-map", str(mib), "--map-cells", str(_map_cells(cells))]
+
+
+def _map_int(v, lo=0):
+    return min(max(v, lo), _MAP_BIG) if isinstance(v, int) and not isinstance(v, bool) else lo
+
+
+def parse_health_map_json(raw):
+    """booto --disk-map / --ram-map JSON -> clean dict. Hostile-input safe: size-capped, counts clamped,
+    unknown block statuses become skipped (disk) or reserved (ram). Raises BootoDataError."""
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", errors="replace")
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) > HEALTH_MAP_MAX_BYTES:
+        raise BootoDataError("health map output too large or missing")
+    d = load_json_text(bytes(raw))
+    if not isinstance(d, dict) or d.get("kind") not in ("disk", "ram"):
+        raise BootoDataError("not a booto health map")
+    kind = d["kind"]
+    blocks = []
+    for b in (d.get("blocks") if isinstance(d.get("blocks"), list) else [])[:MAP_CELLS_MAX]:
+        if not isinstance(b, dict):
+            b = {}
+        st = b.get("status")
+        blocks.append({"i": len(blocks), "offset": _map_int(b.get("offset")), "length": _map_int(b.get("length")),
+                       "status": st if st in _MAP_STATUSES[kind] else _MAP_FALLBACK[kind],
+                       "ms": _finite(b.get("ms"), 0.0, 1e9),
+                       "bad_bytes": _map_int(b.get("bad_bytes")), "errors": _map_int(b.get("errors"))})
+    out = {"kind": kind, "cells": len(blocks), "blocks": blocks, "elapsed_ms": _map_int(d.get("elapsed_ms")),
+           "dead": _map_int(d.get("dead")), "slow": _map_int(d.get("slow")), "ok": _map_int(d.get("ok"))}
+    keys = ("size_bytes", "bad_bytes", "skipped") if kind == "disk" else \
+        ("total_bytes", "available_bytes", "tested_bytes", "reserved", "errors")
+    for k in keys:
+        out[k] = _map_int(d.get(k))
+    if kind == "disk":
+        out["device"] = _str(d.get("device"), 255)
+        out["mode"] = d.get("mode") if d.get("mode") in ("sampled", "full") else "sampled"
+    else:
+        out["edac_ce"] = _map_int(d.get("edac_ce"), -1)
+        out["edac_ue"] = _map_int(d.get("edac_ue"), -1)
+    return out
+
+
+def health_map_grid_dims(n_cells):
+    """(cols, rows): 256 -> 16x16, 512 -> 32x16, 1024 -> 32x32."""
+    if not isinstance(n_cells, int) or n_cells < 1:
+        return 1, 1
+    cols = 1
+    while cols * cols < n_cells:
+        cols *= 2
+    return cols, -(-n_cells // cols)
+
+
+def health_map_cell_at(x, y, width, height, cols, rows, n_cells):
+    """Pixel -> cell index for hover/click, or None outside the grid or past the last cell."""
+    if width <= 0 or height <= 0 or cols < 1 or rows < 1 or not (0 <= x < width and 0 <= y < height):
+        return None
+    i = int(y * rows / height) * cols + int(x * cols / width)
+    return i if i < n_cells else None
+
+
+def health_map_block_text(data, i):
+    """One-line inspector text for block i."""
+    b = data["blocks"][i]
+    end = b["offset"] + b["length"]
+    extra = "Bit errors %d" % b["errors"] if data["kind"] == "ram" else "Bad bytes %d" % b["bad_bytes"]
+    return "Block #%d | Offset 0x%x - 0x%x | Size %s | %s | Latency %.2f ms | %s" % (
+        i, b["offset"], end, human_size(b["length"]), b["status"].capitalize(), b["ms"], extra)
+
+
+def health_map_summary(data):
+    """[(title, value)] counters shown above the grid."""
+    elapsed = ("Elapsed", "%.2f s" % (data["elapsed_ms"] / 1000.0))
+    if data["kind"] == "disk":
+        return [("Healthy", str(data["ok"])), ("Slow", str(data["slow"])), ("Dead", str(data["dead"])),
+                ("Bad bytes", str(data["bad_bytes"])), elapsed]
+    ecc = "n/a" if data["edac_ce"] < 0 and data["edac_ue"] < 0 else \
+        "CE %d / UE %d" % (max(data["edac_ce"], 0), max(data["edac_ue"], 0))
+    return [("Total RAM", human_size(data["total_bytes"])), ("Available", human_size(data["available_bytes"])),
+            ("Tested", human_size(data["tested_bytes"])), ("Healthy", str(data["ok"])), ("Slow", str(data["slow"])),
+            ("Dead/Errors", "%d / %d" % (data["dead"], data["errors"])), ("ECC EDAC", ecc), elapsed]
+
+
+def format_health_map_report(data):
+    """Plain-text report: summary counters, then every slow or dead block with offsets and counts."""
+    if data["kind"] == "disk":
+        head = ["Booto Storage Block Map (Read-Only)", "Device: %s" % data["device"], "Mode: %s" % data["mode"],
+                "Size: %s (%d bytes)" % (human_size(data["size_bytes"]), data["size_bytes"])]
+    else:
+        head = ["Booto RAM Block Map", "Userspace test of free RAM only; reserved blocks hold the live OS/kernel."]
+    lines = head + ["Cells: %d" % data["cells"]]
+    lines += ["%s: %s" % kv for kv in health_map_summary(data)]
+    bad = [b for b in data["blocks"] if b["status"] in ("dead", "slow")]
+    lines += ["", "Dead or slow blocks: %d" % len(bad) if bad else "No dead or slow blocks."]
+    for b in bad:
+        lines.append(health_map_block_text(data, b["i"]))
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def mock_disk_health_map(dev, cells=256, full=False):
+    """Deterministic demo map for -m mock mode: a few slow blocks and one dead block."""
+    cells = _map_cells(cells)
+    if not is_safe_dev(dev):
+        raise ValueError("unsafe device path")
+    size = 500107862016
+    length = size // cells
+    slow, dead = {cells // 5, cells // 2 + 1, cells - 9}, {cells // 3}
+    blocks = []
+    for i in range(cells):
+        st = "dead" if i in dead else "slow" if i in slow else "ok"
+        blocks.append({"i": i, "offset": i * length, "length": length if i < cells - 1 else size - i * length,
+                       "status": st, "ms": {"dead": 0.0, "slow": 180.5, "ok": 0.1 + (i % 7) / 100.0}[st],
+                       "bad_bytes": 4096 if st == "dead" else 0, "errors": 0})
+    return {"kind": "disk", "device": dev, "mode": "full" if full else "sampled", "size_bytes": size,
+            "cells": cells, "ok": cells - len(slow) - len(dead), "slow": len(slow), "dead": len(dead),
+            "skipped": 0, "bad_bytes": 4096, "elapsed_ms": 1200 if full else 12, "blocks": blocks}
+
+
+def mock_ram_health_map(mib=64, cells=256):
+    cells = _map_cells(cells)
+    total, avail = 16 << 30, 12 << 30
+    length = total // cells
+    free_cells = cells * avail // total
+    slow, dead = {free_cells // 4}, {free_cells // 2}
+    blocks = []
+    for i in range(cells):
+        st = "reserved" if i >= free_cells else "dead" if i in dead else "slow" if i in slow else "ok"
+        blocks.append({"i": i, "offset": i * length, "length": length, "status": st,
+                       "ms": 75.0 if st == "slow" else 0.0 if st == "reserved" else 0.4,
+                       "bad_bytes": 0, "errors": 3 if st == "dead" else 0})
+    return {"kind": "ram", "total_bytes": total, "available_bytes": avail, "tested_bytes": mib << 20,
+            "edac_ce": 0, "edac_ue": 0, "cells": cells, "ok": free_cells - len(slow) - len(dead),
+            "slow": len(slow), "dead": len(dead), "reserved": cells - free_cells, "errors": 3,
+            "elapsed_ms": 45, "blocks": blocks}
