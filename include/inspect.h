@@ -18,6 +18,7 @@ extern "C" {
 #define INSPECT_MAX_BYTES   (256u * 1024)  /* bytes kept for the hex view and the map */
 #define INSPECT_BLOCK       4096u          /* entropy strip granularity */
 #define INSPECT_MAX_REGIONS 32
+#define INSPECT_MAX_IMPORTS 128
 
 typedef struct {
     char name[40];
@@ -37,6 +38,13 @@ typedef struct {
     uint64_t hashed_len;    /* bytes the hashes cover: the whole file up to the capture limit */
     char sha256[65];
     char md5[33];
+    uint64_t sample_offset; /* file offset of data[0]: 0 unless a page was asked for */
+    char arch[16];          /* "x86_64", "i386", "arm64", "arm", "riscv", "mbr16" or "" */
+    int64_t entry_offset;   /* file offset of the entry point, -1 when unknown */
+    char signer[128];       /* first Authenticode signer's subject as written (not verified), or "" */
+    int import_count;
+    int imports_total;      /* imports found; more than import_count when the list was cut */
+    char imports[INSPECT_MAX_IMPORTS][96]; /* PE "DLL!Func" / "DLL!#ordinal"; ELF needed libraries then undefined symbols */
     size_t len;             /* bytes in data */
     uint8_t data[INSPECT_MAX_BYTES];
 } inspect_sample_t;
@@ -47,6 +55,20 @@ typedef struct {
  * root non-NULL: path must resolve inside root (symlinks followed). Only regular files and block devices are read.
  */
 booto_error_t inspect_capture(const char *root, const char *path, uint64_t max_bytes, inspect_sample_t *out);
+
+/**
+ * @brief inspect_capture, but data holds up to INSPECT_MAX_BYTES starting at offset (0 = inspect_capture).
+ * offset > 0: nothing is hashed (hashed_len 0, sha256 and md5 ""), region entropy is 0, and len is 0 at or past
+ * the end; format, regions, arch, entry_offset, imports and signer still come from the file's headers.
+ */
+booto_error_t inspect_capture_at(const char *root, const char *path, uint64_t offset, uint64_t max_bytes,
+                                 inspect_sample_t *out);
+
+/**
+ * @brief Fill out's arch, entry_offset, imports and signer from the PE, ELF or MBR image in buf (len bytes).
+ * Every read is bounds-checked; hostile tables are cut, never trusted. Clears those fields first.
+ */
+void inspect_parse_meta(const uint8_t *buf, size_t len, inspect_sample_t *out);
 
 /** @brief Entropy in bits per byte of sample block i (INSPECT_BLOCK bytes each; the last may be shorter). */
 double inspect_block_entropy(const inspect_sample_t *s, size_t block);
@@ -59,7 +81,8 @@ char inspect_entropy_char(double bits);
 
 /**
  * @brief Write s as one JSON object and a newline, for booto-gui's inspector (--inspect-file, case_<id>_inspect.json):
- * path, format, file_size, hashed_len, sha256, md5, regions_total, regions [{name, offset, size, exec, entropy}],
+ * path, format, file_size, hashed_len, sha256, md5, sample_offset, arch, entry_offset, signer, imports_total,
+ * imports [strings], regions_total, regions [{name, offset, size, exec, entropy}],
  * block_size, block_entropy [one per INSPECT_BLOCK of the sample], sample_len, data_b64 (standard Base64 of the sample).
  */
 void inspect_write_json(const inspect_sample_t *s, FILE *fp);

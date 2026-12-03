@@ -29,6 +29,35 @@ class CliJsonTest(unittest.TestCase):
         self.assertEqual(d["sample_len"], min(len(data), 256 * 1024))
         self.assertEqual(len(d["block_entropy"]), -(-d["sample_len"] // d["block_size"]))
         self.assertTrue(any(r["name"] == ".text" and r["exec"] for r in d["regions"]))
+        self.assertEqual(d["sample_offset"], 0)
+        self.assertNotEqual(d["arch"], "")
+        self.assertTrue(0 < d["entry_offset"] < len(data))
+        self.assertIn("libc.so.6", d["imports"])
+        self.assertGreaterEqual(d["imports_total"], len(d["imports"]))
+
+    def test_inspect_offset_pages(self):
+        with open(BOOTO, "rb") as f:
+            data = f.read()
+        whole = json.loads(self.run_booto("--inspect-file", BOOTO).stdout)
+        pages = (("4096", 4096), ("0x1000", 0x1000), (str(len(data) - 10), len(data) - 10), (str(len(data) + 1), len(data) + 1))
+        for arg, off in pages:
+            out = self.run_booto("--inspect-file", BOOTO, "--inspect-offset", arg)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            d = json.loads(out.stdout)
+            self.assertEqual(d["sample_offset"], off)
+            self.assertEqual(base64.b64decode(d["data_b64"], validate=True), data[off : off + 256 * 1024])
+            self.assertEqual((d["sha256"], d["md5"], d["hashed_len"]), ("", "", 0))
+            for key in ("format", "file_size", "arch", "entry_offset", "imports"):
+                self.assertEqual(d[key], whole[key], key)
+            self.assertEqual([r["name"] for r in d["regions"]], [r["name"] for r in whole["regions"]])
+
+    def test_inspect_offset_rejected(self):
+        for arg in ("-1", "", " 5", "12abc", "0x", "99999999999999999999999"):
+            out = self.run_booto("--inspect-file", BOOTO, "--inspect-offset", arg)
+            self.assertEqual(out.returncode, 1, arg)
+            self.assertEqual(out.stdout, b"", arg)
+        out = self.run_booto("--inspect-offset", "0")
+        self.assertEqual((out.returncode, out.stdout), (1, b""))
 
     def test_inspect_file_refuses_special_files(self):
         with tempfile.TemporaryDirectory() as tmp:

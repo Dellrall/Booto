@@ -20,6 +20,8 @@
 #include "windows_boot.h"
 #include "ntfs_undelete.h"
 #include "preload_scanner.h"
+#include "inspect.h"
+#include "inspect_fixture.h"
 #define build_pe fixture_build_pe // this file has its own build_pe seed
 #include "pe_fixture.h"
 #include "tui/pane.h"
@@ -343,6 +345,19 @@ static void target_pe(const uint8_t *buf, size_t len) {
     if (uefi_parse_pe_buffer(buf, len, &info) != BOOTO_OK) return;
     authenticode_verify(buf, len, &info);
     if (info.vendor_cert_size) authenticode_chains_to(buf, len, &info, buf + info.vendor_cert_ptr, info.vendor_cert_size);
+}
+
+static inspect_sample_t g_meta;
+
+static void target_inspect_meta(const uint8_t *buf, size_t len) {
+    inspect_parse_meta(buf, len, &g_meta);
+    if (g_meta.import_count > INSPECT_MAX_IMPORTS || g_meta.imports_total < g_meta.import_count ||
+        g_meta.entry_offset >= (int64_t)len || memchr(g_meta.arch, 0, sizeof(g_meta.arch)) == NULL ||
+        memchr(g_meta.signer, 0, sizeof(g_meta.signer)) == NULL)
+        abort();
+    for (int i = 0; i < g_meta.import_count; i++)
+        for (const char *c = g_meta.imports[i]; *c; c++)
+            if (*c < 0x20 || *c > 0x7e) abort();
 }
 
 static void target_mbr(const uint8_t *buf, size_t len) {
@@ -843,6 +858,28 @@ static void test_fuzz_preload_conf(void) {
     TEST_PASS("test_fuzz_preload_conf");
 }
 
+static void test_fuzz_inspect_meta(void) {
+    TEST_START("test_fuzz_inspect_meta");
+    static uint8_t pe[FUZZ_MAX_LEN], e64[FUZZ_MAX_LEN], e32[FUZZ_MAX_LEN], sig[FUZZ_MAX_LEN];
+    size_t lpe = ifx_pe_imports(pe, sizeof(pe)), l64 = ifx_elf(e64, sizeof(e64), true), l32 = ifx_elf(e32, sizeof(e32), false);
+    size_t lsig = sign_pe(sig, sizeof(sig));
+    inspect_parse_meta(pe, lpe, &g_meta);
+    ASSERT_TRUE(g_meta.import_count == 2 && g_meta.entry_offset == 0x210, "PE seed reaches imports and entry");
+    inspect_parse_meta(e64, l64, &g_meta);
+    ASSERT_TRUE(g_meta.import_count == 2 && g_meta.entry_offset == 0x100, "ELF64 seed reaches DT_NEEDED and .dynsym");
+    inspect_parse_meta(e32, l32, &g_meta);
+    ASSERT_TRUE(g_meta.import_count == 2 && g_meta.entry_offset == 0x100, "ELF32 seed reaches DT_NEEDED and .dynsym");
+    inspect_parse_meta(sig, lsig, &g_meta);
+    ASSERT_TRUE(lsig > 0 && strcmp(g_meta.signer, "CN=Booto Test") == 0, "Signed seed reaches the signer");
+
+    static const fuzz_region_t hot_pe[] = {{0x80, 0x170}, {0x300, 0x20}, {0x380, 0x10}, {0x400, 0x50}};
+    static const fuzz_region_t hot_elf[] = {{0, 0xb0}, {0x200, 0x60}, {0x300, 0x140}};
+    static const fuzz_region_t hot_sig[] = {{0x80, 0x170}, {0x300, 0x100}};
+    fuzz_seed_t seeds[] = {{pe, lpe, hot_pe, 4}, {e64, l64, hot_elf, 3}, {e32, l32, hot_elf, 3}, {sig, lsig, hot_sig, 2}};
+    ASSERT_TRUE(fuzz_run(target_inspect_meta, seeds, 4, 0x94D049BB133111EBULL), "Inspect metadata fuzz run");
+    TEST_PASS("test_fuzz_inspect_meta");
+}
+
 int main(void) {
     logger_init(LOG_LEVEL_CRITICAL, NULL); // parsers log per call; keep 9k iterations quiet and fast
     printf("\n--- Running Deterministic Parser Mutation Fuzzer (%d iterations/parser) ---\n", FUZZ_ITERATIONS);
@@ -862,6 +899,7 @@ int main(void) {
     test_fuzz_evtx();
     test_fuzz_command();
     test_fuzz_mft();
+    test_fuzz_inspect_meta();
     logger_init((log_level_t)(LOG_LEVEL_CRITICAL + 1), NULL);  // every finding logs at CRITICAL
     test_fuzz_preload_conf();
     TEST_SUMMARY();
