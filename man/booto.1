@@ -167,6 +167,22 @@ close its LUKS mapping (also one left open without a mount) and print the state 
 .B \-\-storage\-status
 does. Exits 1 with the reason on standard error when the storage is busy and cannot be unmounted.
 .TP
+.BR \-\-inspect\-file " \fIpath\fR"
+Print the Binary Inspector view of one regular file or block device as one JSON object on
+standard output and exit 0, or 1 with the reason on standard error. The file is only read; a
+FIFO, directory or other special file is refused. The keys are
+.BR path ", " format ", " file_size ", " hashed_len " (bytes covered by " sha256 " and " md5 ,
+up to 512 MiB),
+.BR regions_total ", " regions " (name, offset, size, exec, entropy),"
+.B block_size
+(4096),
+.B block_entropy
+(bits per byte for each block of the sample),
+.B sample_len
+and
+.B data_b64
+(the first 256 KiB, Base64).
+.TP
 .BR \-t ", " \-\-target " \fIdev\fR"
 Raw block device to scan, for example
 .IR /dev/sda .
@@ -190,6 +206,15 @@ each with a
 seal file and a raw Ed25519
 .I .sig
 signature.
+The JSON report has an
+.B evidence
+object (what each engine read, as on the TUI's Evidence page); when a flagged file was captured,
+.B inspect_file
+names
+.IR case_<id>_inspect.json ,
+sealed and signed the same way, holding its
+.B \-\-inspect\-file
+data.
 The signing key is
 .IR /persistence/keys/report_ed25519.pem ,
 made on first use; its public half is written beside the reports as

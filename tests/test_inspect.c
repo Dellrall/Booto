@@ -6,7 +6,10 @@
 #include "crypto_utils.h"
 #include "inspect.h"
 
+#include <openssl/evp.h>
+
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -146,6 +149,76 @@ static void test_truncated_pe(void) {
     TEST_PASS("test_truncated_pe");
 }
 
+/* Serialize to a heap buffer: a full 256 KiB sample is about 350 KiB of Base64. */
+static char *to_json(const inspect_sample_t *s) {
+    char *buf = NULL;
+    size_t n = 0;
+    FILE *fp = open_memstream(&buf, &n);
+    if (!fp) return NULL;
+    inspect_write_json(s, fp);
+    fclose(fp);
+    return buf;
+}
+
+/* data_b64 decodes back to exactly the sample bytes. */
+static bool b64_round_trips(const char *j, const inspect_sample_t *s) {
+    const char *b = strstr(j, "\"data_b64\":\"");
+    if (!b) return false;
+    b += 12;
+    const char *e = strchr(b, '"');
+    size_t n = e ? (size_t)(e - b) : 0;
+    unsigned char *out = malloc(n / 4 * 3 + 3);
+    int got = out && n % 4 == 0 ? EVP_DecodeBlock(out, (const unsigned char *)b, (int)n) : -1;
+    size_t pad = (size_t)(n >= 2 && b[n - 1] == '=') + (size_t)(n >= 2 && b[n - 2] == '='); /* EVP_DecodeBlock keeps the pad bytes */
+    bool ok = got >= 0 && (size_t)got - pad == s->len && memcmp(out, s->data, s->len) == 0;
+    free(out);
+    return ok;
+}
+
+static void test_json(void) {
+    TEST_START("test_json");
+    static uint8_t b[0x1600];
+    size_t n = make_pe(b, sizeof(b));
+    char path[] = "/tmp/booto_inspect_json_XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT_TRUE(fd >= 0 && write_file(path, b, n), "write PE fixture");
+    close(fd);
+    booto_error_t e = inspect_capture(NULL, path, 1u << 20, &g_s);
+    unlink(path);
+    ASSERT_INT_EQ(e, BOOTO_OK, "capture PE");
+    snprintf(g_s.path, sizeof(g_s.path), "/esp/a\"b\\c\x01\xff.efi");
+    char *j = to_json(&g_s);
+    ASSERT_TRUE(j != NULL, "serialize");
+    ASSERT_TRUE(strncmp(j, "{\"path\":\"/esp/a\\\"b\\\\c\\u0001\\ufffd.efi\",\"format\":\"PE32+ x86-64\",", 63) == 0,
+                "path escaped, bad UTF-8 replaced");
+    ASSERT_TRUE(strstr(j, "\"file_size\":5632,\"hashed_len\":5632,") != NULL, "sizes");
+    ASSERT_TRUE(strstr(j, g_s.sha256) && strstr(j, g_s.md5), "hashes");
+    ASSERT_TRUE(strstr(j, "\"regions_total\":2,\"regions\":[{\"name\":\".text\",\"offset\":1024,\"size\":4096,\"exec\":true,") != NULL,
+                "section map");
+    ASSERT_TRUE(strstr(j, "\"block_size\":4096,\"block_entropy\":[") != NULL && strstr(j, "\"sample_len\":5632,") != NULL,
+                "two entropy blocks for 5632 bytes");
+    ASSERT_TRUE(strcmp(j + strlen(j) - 3, "\"}\n") == 0, "one object, one line");
+    ASSERT_TRUE(b64_round_trips(j, &g_s), "Base64 decodes to the sample");
+    for (const unsigned char *p = (const unsigned char *)j; *p; p++)
+        if (*p < 0x20 && p[1]) ASSERT_TRUE(false, "no raw control byte before the final newline");
+    free(j);
+
+    ASSERT_INT_EQ(inspect_capture(NULL, "/proc/self/exe", 1u << 20, &g_s), BOOTO_OK, "capture ELF");
+    j = to_json(&g_s);
+    ASSERT_TRUE(j && strstr(j, "\"format\":\"ELF64") && strstr(j, "\"name\":\".text\""), "ELF format and sections");
+    ASSERT_TRUE(j && g_s.len == INSPECT_MAX_BYTES && b64_round_trips(j, &g_s), "a full 256 KiB sample round-trips");
+    free(j);
+
+    memset(&g_s, 0, sizeof(g_s));
+    snprintf(g_s.format, sizeof(g_s.format), "MBR boot sector");
+    g_s.len = 1;
+    j = to_json(&g_s);
+    ASSERT_TRUE(j && strstr(j, "\"MBR boot sector\"") && strstr(j, "\"regions\":[],") && strstr(j, "\"data_b64\":\"AA==\""),
+                "empty map and a one-byte sample");
+    free(j);
+    TEST_PASS("test_json");
+}
+
 int main(void) {
     printf("--- Inspect ---\n");
     test_pe_map_and_hashes();
@@ -154,5 +227,6 @@ int main(void) {
     test_symlink_escape_refused();
     test_read_error_leaves_slot_free();
     test_truncated_pe();
+    test_json();
     TEST_SUMMARY();
 }

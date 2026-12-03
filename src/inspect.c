@@ -8,6 +8,7 @@
 #include "quarantine.h"
 
 #include <fcntl.h>
+#include <openssl/evp.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -200,4 +201,32 @@ char inspect_entropy_char(double bits) {
     if (i < 0) i = 0;
     if (i > 9) i = 9;
     return scale[i];
+}
+
+void inspect_write_json(const inspect_sample_t *s, FILE *fp) {
+    size_t len = s->len < INSPECT_MAX_BYTES ? s->len : INSPECT_MAX_BYTES;
+    int nreg = s->region_count < 0 ? 0 : s->region_count > INSPECT_MAX_REGIONS ? INSPECT_MAX_REGIONS : s->region_count;
+    fputs("{\"path\":", fp), json_write_string(fp, s->path);
+    fputs(",\"format\":", fp), json_write_string(fp, s->format);
+    fprintf(fp, ",\"file_size\":%llu,\"hashed_len\":%llu,\"sha256\":", (unsigned long long)s->file_size,
+            (unsigned long long)s->hashed_len);
+    json_write_string(fp, s->sha256);
+    fputs(",\"md5\":", fp), json_write_string(fp, s->md5);
+    fprintf(fp, ",\"regions_total\":%d,\"regions\":[", s->regions_total);
+    for (int i = 0; i < nreg; i++) {
+        const inspect_region_t *r = &s->regions[i];
+        fputs(i ? ",{\"name\":" : "{\"name\":", fp), json_write_string(fp, r->name);
+        fprintf(fp, ",\"offset\":%llu,\"size\":%llu,\"exec\":%s,\"entropy\":%.3f}", (unsigned long long)r->offset,
+                (unsigned long long)r->size, r->exec ? "true" : "false", r->entropy);
+    }
+    fprintf(fp, "],\"block_size\":%u,\"block_entropy\":[", INSPECT_BLOCK);
+    for (size_t b = 0; b * INSPECT_BLOCK < len; b++) fprintf(fp, b ? ",%.3f" : "%.3f", inspect_block_entropy(s, b));
+    fprintf(fp, "],\"sample_len\":%zu,\"data_b64\":\"", len);
+    unsigned char out[4 * 1024 + 1]; /* 3 KiB in -> 4 KiB out; whole 3-byte groups concatenate cleanly */
+    for (size_t off = 0; off < len; off += 3 * 1024) {
+        size_t n = len - off < 3 * 1024 ? len - off : 3 * 1024;
+        int w = EVP_EncodeBlock(out, s->data + off, (int)n);
+        if (w > 0) fwrite(out, 1, (size_t)w, fp);
+    }
+    fputs("\"}\n", fp);
 }

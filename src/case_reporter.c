@@ -11,6 +11,7 @@
 
 #include "case_reporter.h"
 #include "forensic_scan.h"
+#include "inspect.h"
 #include "crypto_utils.h"
 #include "logger.h"
 #include "version.h"
@@ -176,6 +177,55 @@ booto_error_t case_report_sign_and_seal(const char *report_path, char sha256_sea
     return BOOTO_OK;
 }
 
+/* case_<id>_inspect.json beside the report: the first flagged file's bytes for booto-gui's inspector.
+ * Returns its bare name in name, or "" when there is nothing to write or it cannot be written. */
+static void write_inspect_file(const forensic_case_summary_t *summary, const char *output_dir, char name[80]) {
+    name[0] = '\0';
+    const inspect_sample_t *s = summary->scan ? &summary->scan->inspect : NULL;
+    if (!s || !s->path[0]) return;
+    char base[80], filename[512];
+    snprintf(base, sizeof(base), "case_%.50s_inspect.json", summary->case_id);
+    snprintf(filename, sizeof(filename), "%.400s/%s", output_dir, base);
+    // O_EXCL never follows a symlink and never replaces an earlier case's file; 0600: raw bytes of a suspect file.
+    int fd = open(filename, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    FILE *fp = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!fp) {
+        if (fd >= 0) close(fd);
+        LOG_ERROR("Failed to create inspect file '%s': %s", filename, strerror(errno));
+        return;
+    }
+    inspect_write_json(s, fp);
+    char seal[65];
+    if (finish_report(fp, filename) == BOOTO_OK && case_report_sign_and_seal(filename, seal) == BOOTO_OK)
+        snprintf(name, 80, "%s", base);
+}
+
+/* What the scan read, as on the TUI's Evidence page. */
+static void write_evidence(FILE *fp, const struct forensic_scan_report *r) {
+    fputs("\"target_dev\":", fp); json_put_string(fp, r->target_dev);
+    fputs(",\"scan_root\":", fp); json_put_string(fp, r->scan_root);
+    fprintf(fp, ",\"mounted\":%s,\"esp_dev\":", r->mounted ? "true" : "false");
+    json_put_string(fp, r->esp_dev);
+    fprintf(fp, ",\"quarantined\":%d,\"quarantine_zip\":", r->quarantined);
+    json_put_string(fp, r->quarantine_zip);
+    fputs(",\"measured_note\":", fp); json_put_string(fp, r->measured_note);
+    fprintf(fp, ",\"engines_read\":{\"MBR/VBR\":{\"sectors\":%d,\"vbrs\":%d,\"bootloader_name\":",
+            r->mbr.sectors_scanned, r->mbr.vbr_scanned);
+    json_put_string(fp, r->mbr.mbr_info.bootloader_name ? r->mbr.mbr_info.bootloader_name : "");
+    fprintf(fp, "},\"UEFI ESP\":{\"efi_files\":%d},\"Kernel LKM\":{\"modules\":%d}", r->uefi.efi_files_scanned,
+            r->kernel.modules_scanned);
+    fprintf(fp, ",\"Initramfs\":{\"segments\":%d,\"compression\":", r->initramfs.segments_parsed);
+    json_put_string(fp, r->initramfs.compression);
+    fprintf(fp, ",\"files\":%d,\"scripts\":%d},\"Preload/users\":{\"files\":%d}", r->initramfs.files_extracted,
+            r->initramfs.scripts_audited, r->preload.files_scanned);
+    fprintf(fp, ",\"Packages\":{\"packages_checked\":%d,\"files_checked\":%d,\"files_missing\":%d,\"files_unreadable\":%d}",
+            r->pkg.packages_checked, r->pkg.files_checked, r->pkg.files_missing, r->pkg.files_unreadable);
+    fprintf(fp, ",\"Windows boot\":{\"files_checked\":%d,\"boot_start\":%d,\"unsigned\":%d,\"third_party\":%d,"
+                "\"not_checked\":%d}}",
+            r->winboot.files_checked, r->winboot.boot_start, r->winboot.drivers_unsigned, r->winboot.drivers_third_party,
+            r->winboot.not_checked);
+}
+
 booto_error_t case_report_generate_json(const forensic_case_summary_t *summary,
                                         const char *output_dir,
                                         char *saved_path,
@@ -188,6 +238,9 @@ booto_error_t case_report_generate_json(const forensic_case_summary_t *summary,
 
     char filename[512];
     snprintf(filename, sizeof(filename), "%.400s/case_%.50s.json", output_dir, summary->case_id);
+
+    char inspect_name[80];
+    write_inspect_file(summary, output_dir, inspect_name);
 
     // "x": an existing report is evidence and is never replaced.
     FILE *fp = fopen(filename, "wx");
@@ -262,6 +315,15 @@ booto_error_t case_report_generate_json(const forensic_case_summary_t *summary,
         }
         fputs("]}", fp);
     }
+    fputs(",\"evidence\":", fp);
+    if (summary->scan) {
+        fputc('{', fp);
+        write_evidence(fp, summary->scan);
+        fputc('}', fp);
+    } else {
+        fputs("null", fp);
+    }
+    fputs(",\"inspect_file\":", fp); json_put_string(fp, inspect_name);
     fputs("}\n", fp);
 
     booto_error_t err = finish_report(fp, filename);

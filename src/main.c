@@ -17,6 +17,8 @@
 #include "disk_image.h"
 #include "ntfs_undelete.h"
 #include "forensic_scan.h"
+#include "inspect.h"
+#include "quarantine.h"
 #include "rules_loader.h"
 #include "tui/tui_app.h"
 #include "tui/pane.h"
@@ -80,6 +82,8 @@ static void print_help(const char *prog_name) {
     printf("      --storage-unlock       As root: mount the report storage at /persistence (an encrypted one reads\n");
     printf("                             its passphrase as one line on stdin), then print its state as JSON\n");
     printf("      --storage-lock         As root: unmount /persistence and close its LUKS mapping, print the state\n");
+    printf("      --inspect-file <path>  Print one file's (or block device's) Binary Inspector data as JSON and exit:\n");
+    printf("                             hashes, section map, entropy, first 256 KiB as Base64\n");
     printf("  -t, --target <dev>         Raw block device to scan (mounted read-only)\n");
     printf("  -s, --scan-dir <path>      Specify local rootfs path to inspect\n");
     printf("  -p, --persistence-dir <dir>Write JSON+Markdown case reports to <dir>\n");
@@ -166,6 +170,22 @@ static int run_storage(int action) {
     bool can_create = p.state == PERSISTENCE_STATE_ABSENT && access(STORAGE_HELPER, X_OK) == 0 &&
                       persistence_find_boot_disk("/proc/self/mountinfo", "/sys", disk, sizeof(disk)) == BOOTO_OK;
     persistence_write_status_json(stdout, &p, can_create);
+    return fflush(stdout) == 0 ? 0 : 1;
+}
+
+/* --inspect-file: the Binary Inspector view of one file for booto-gui; read-only, JSON on stdout. */
+static int run_inspect_file(const char *path) {
+    inspect_sample_t *s = malloc(sizeof(*s));
+    // Hash as far as a scan does, so sha256 matches the finding's hash; only the first 256 KiB are kept.
+    booto_error_t e = s ? inspect_capture(NULL, path, QUARANTINE_MAX_ITEM, s) : BOOTO_ERR_OUT_OF_MEMORY;
+    if (e != BOOTO_OK) {
+        fprintf(stderr, "booto: cannot inspect %s: %s\n", path,
+                e == BOOTO_ERR_IO ? "not a readable regular file or block device" : "out of memory or bad path");
+        free(s);
+        return 1;
+    }
+    inspect_write_json(s, stdout);
+    free(s);
     return fflush(stdout) == 0 ? 0 : 1;
 }
 
@@ -482,6 +502,7 @@ int main(int argc, char *argv[]) {
     ctx.no_mouse = no_mouse && strcmp(no_mouse, "1") == 0;
     bool list_drives = false;
     int storage = 0;
+    const char *inspect_file = NULL;
 
     static struct option long_options[] = {
         {"help",            no_argument,       0, 'h'},
@@ -513,6 +534,7 @@ int main(int argc, char *argv[]) {
         {"storage-status",  no_argument,       0, 'S'},
         {"storage-unlock",  no_argument,       0, 'U'},
         {"storage-lock",    no_argument,       0, 'K'},
+        {"inspect-file",    required_argument, 0, 256},
         {0, 0, 0, 0}
     };
 
@@ -615,6 +637,9 @@ int main(int argc, char *argv[]) {
             case 'K':
                 storage = opt;
                 break;
+            case 256:
+                inspect_file = optarg;
+                break;
             default:
                 print_help(argv[0]);
                 return 1;
@@ -631,6 +656,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (storage) return run_storage(storage);
+    if (inspect_file) return run_inspect_file(inspect_file);
 
     logger_init(ctx.verbose ? LOG_LEVEL_DEBUG : LOG_LEVEL_INFO, NULL);
     // On the report partition when it is mounted (also after a later F4 unlock), else in RAM.

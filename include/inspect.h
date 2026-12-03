@@ -8,6 +8,7 @@
 #include "booto.h"
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -55,6 +56,13 @@ void inspect_hex_row(const inspect_sample_t *s, size_t off, char *out, size_t ou
 
 /** @brief One character for an entropy value: ' ' (0 bits) through '@' (8 bits, packed or encrypted). */
 char inspect_entropy_char(double bits);
+
+/**
+ * @brief Write s as one JSON object and a newline, for booto-gui's inspector (--inspect-file, case_<id>_inspect.json):
+ * path, format, file_size, hashed_len, sha256, md5, regions_total, regions [{name, offset, size, exec, entropy}],
+ * block_size, block_entropy [one per INSPECT_BLOCK of the sample], sample_len, data_b64 (standard Base64 of the sample).
+ */
+void inspect_write_json(const inspect_sample_t *s, FILE *fp);
 
 #ifdef __cplusplus
 }
