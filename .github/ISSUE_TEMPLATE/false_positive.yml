@@ -1,0 +1,51 @@
+name: False Positive Report
+description: Report a legitimate binary, driver, or system configuration flagged by Booto
+title: "[False Positive]: "
+labels: ["false-positive"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        False-positive reports from real-world clean systems directly improve Booto's detection rules. Please avoid pasting secrets or private personal data.
+
+  - type: input
+    id: version
+    attributes:
+      label: Booto Version
+      placeholder: v1.14.1
+    validations:
+      required: true
+
+  - type: input
+    id: rule_id
+    attributes:
+      label: Finding Rule ID & Severity
+      description: Rule ID shown in the GUI/TUI/report (e.g. UEFI_FIRST_STAGE_NOT_MICROSOFT, LKM_UNSIGNED, WIN_UNSIGNED_DRIVER) and its severity.
+      placeholder: UEFI_AUTHENTICODE_HASH_MISMATCH (MEDIUM)
+    validations:
+      required: true
+
+  - type: textarea
+    id: target_os
+    attributes:
+      label: Target OS, Distro & Hardware
+      description: Exact OS/distro version, vendor/OEM model, and relevant setup (e.g. DKMS NVIDIA driver, Fedora 41, Dell UEFI capsule, BitLocker).
+    validations:
+      required: true
+
+  - type: textarea
+    id: finding_detail
+    attributes:
+      label: Flagged Path, Hash & Finding Detail
+      description: Copy the finding entry from the JSON/Markdown case report (or `booto --inspect-file <path>` output if available).
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Why This Is Expected / Benign
+      description: Package name, vendor link, or how the file got onto the machine.
+    validations:
+      required: true
