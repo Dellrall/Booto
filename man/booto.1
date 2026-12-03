@@ -342,6 +342,11 @@ format; unreadable 4 KiB blocks are written as zeros and listed in
 .IR image .log.
 Write the image to the report partition or another disk, never to the device being imaged.
 A failed copy makes the exit status INCOMPLETE.
+For a failing disk the live ISO also ships
+.BR ddrescue (1);
+run it from the root shell, for example
+.B ddrescue \-r3 \-n /dev/sdX image mapfile
+(\fBmdadm\fR, \fBbtrfs\fR and \fBefibootmgr\fR are installed too; no daemon assembles arrays on its own).
 .TP
 .BI \-\-undelete " dir"
 CLI mode, with

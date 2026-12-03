@@ -80,7 +80,7 @@ static inline const char *pane_drive_kind(const drive_item_t *d) {
     static const struct { const char *fs, *kind; } k[] = {
         {"ext4", "Linux"}, {"xfs", "Linux"}, {"btrfs", "Linux"}, {"ntfs", "Windows"},
         {"crypto_LUKS", "Encrypted Linux"}, {"BitLocker", "Encrypted Windows"}, {"vfat", "Boot files"},
-        {"LVM2_member", "Linux volumes"}, {"swap", "Swap"},
+        {"LVM2_member", "Linux volumes"}, {"linux_raid_member", "RAID member"}, {"swap", "Swap"},
     };
     const char *base = strrchr(d->name, '/');
     if (d->is_boot_media) return strncmp(base ? base + 1 : d->name, "sr", 2) == 0 ? "Booto CD" : "Booto USB";

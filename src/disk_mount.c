@@ -391,6 +391,18 @@ booto_error_t disk_probe_fs_magic(const char *dev_path, char *fs_buf, size_t fs_
         return BOOTO_OK;
     }
 
+    // Linux md RAID member, superblock v1.1 (offset 0) or v1.2 (offset 4 KiB): magic 0xa92b4efc, set_name at 32.
+    // shortcut: v0.90 and v1.0 keep the superblock at the end of the device and are not probed; add them if seen.
+    for (off_t md_off = 0; md_off <= 4096; md_off += 4096) {
+        uint8_t md[64];
+        if (pread(fd, md, sizeof(md), md_off) == (ssize_t)sizeof(md) && memcmp(md, "\xfc\x4e\x2b\xa9", 4) == 0) {
+            snprintf(fs_buf, fs_buf_size, "linux_raid_member");
+            if (label_buf && label_buf_size > 0) snprintf(label_buf, label_buf_size, "%.32s", (const char *)&md[32]);
+            close(fd);
+            return BOOTO_OK;
+        }
+    }
+
     // 1. Probe Sector 0 (512 bytes): LUKS, XFS, NTFS, FAT
     uint8_t sec0[512];
     ssize_t n0 = pread(fd, sec0, sizeof(sec0), 0);
@@ -606,6 +618,8 @@ booto_error_t disk_discover_partitions(disk_discovery_result_t *result, bool inc
                         snprintf(p->label, sizeof(p->label), "Windows (NTFS)");
                     } else if (strcmp(probed_fs, "xfs") == 0 || strcmp(probed_fs, "btrfs") == 0) {
                         snprintf(p->label, sizeof(p->label), "Linux Filesystem");
+                    } else if (strcmp(probed_fs, "linux_raid_member") == 0) {
+                        snprintf(p->label, sizeof(p->label), "Linux RAID member");
                     } else if (strcmp(probed_fs, "unknown") == 0) {
                         p->label[0] = '\0';
                     } else {
@@ -950,6 +964,111 @@ int disk_lvm_activate_ro(const char *pv_dev, char lv_paths[][128], int max) {
     }
     LOG_INFO("Activated volume group %s read-only: %d logical volume(s)", vg, n);
     return n;
+}
+
+bool disk_is_md_device(const char *dev) {
+    if (!dev || strncmp(dev, "/dev/md", 7) != 0) return false;
+    const char *p = dev + 7;
+    size_t d = strspn(p, "0123456789");
+    if (d == 0) return false;
+    p += d;
+    if (*p == 'p') {
+        p++;
+        d = strspn(p, "0123456789");
+        if (d == 0) return false;
+        p += d;
+    }
+    return *p == '\0';
+}
+
+booto_error_t disk_mdadm_parse_uuid(const char *out, char *uuid, size_t size) {
+    if (!out || !uuid || size < MDADM_UUID_LEN + 1) return BOOTO_ERR_INVALID_ARG;
+    const char *v = strstr(out, "MD_UUID=");
+    if (!v || (v != out && v[-1] != '\n')) return BOOTO_ERR_CORRUPT_DATA;
+    v += 8;
+    /* "a1b2c3d4:e5f60718:293a4b5c:6d7e8f90": 4 groups of 8 hex digits, nothing else (it ends up in argv). */
+    for (size_t i = 0; i < MDADM_UUID_LEN; i++) {
+        bool colon = i == 8 || i == 17 || i == 26;
+        if (colon ? v[i] != ':' : !((v[i] >= '0' && v[i] <= '9') || (v[i] >= 'a' && v[i] <= 'f')))
+            return BOOTO_ERR_CORRUPT_DATA;
+    }
+    if (v[MDADM_UUID_LEN] != '\0' && v[MDADM_UUID_LEN] != '\n') return BOOTO_ERR_CORRUPT_DATA;
+    memcpy(uuid, v, MDADM_UUID_LEN);
+    uuid[MDADM_UUID_LEN] = '\0';
+    return BOOTO_OK;
+}
+
+/* Array UUID of an md member via `mdadm --examine` (opens the member O_RDONLY and never writes). */
+static bool mdadm_member_uuid(const char *dev, char uuid[MDADM_UUID_LEN + 1]) {
+    const char *const ex[] = {"mdadm", "--examine", "--export", dev, NULL};
+    char *out = lvm_report(ex);
+    bool ok = out && disk_mdadm_parse_uuid(out, uuid, MDADM_UUID_LEN + 1) == BOOTO_OK;
+    free(out);
+    return ok;
+}
+
+booto_error_t disk_mdadm_assemble_ro(const char *member_dev, char *md_path, size_t md_path_size) {
+    if (!member_dev || !md_path || md_path_size < 128) return BOOTO_ERR_INVALID_ARG;
+    if (!disk_is_running_as_root()) {
+        LOG_ERROR("RAID assembly of %s requires root privileges", member_dev);
+        return BOOTO_ERR_PERMISSION_DENIED;
+    }
+    /* Lock the member before any mdadm process opens it. */
+    if (disk_set_block_ro(member_dev) != BOOTO_OK) {
+        LOG_ERROR("Refusing RAID assembly: %s could not be locked read-only", member_dev);
+        return BOOTO_ERR_IO;
+    }
+    char uuid[MDADM_UUID_LEN + 1];
+    if (!mdadm_member_uuid(member_dev, uuid)) {
+        LOG_ERROR("No RAID superblock found on %s", member_dev);
+        return BOOTO_ERR_NOT_FOUND;
+    }
+
+    /* Every member of this array is locked with BLKROSET first: assembly can otherwise update superblocks. */
+    char members[MDADM_MAX_MEMBERS][128];
+    int nmem = 0;
+    FILE *fp = fopen("/proc/partitions", "r");
+    if (!fp) return BOOTO_ERR_IO;
+    char line[256];
+    bool fail = !fgets(line, sizeof(line), fp);
+    while (!fail && fgets(line, sizeof(line), fp)) {
+        int major, minor;
+        unsigned long long blocks;
+        char name[32], dev[64], fs[32] = "", u[MDADM_UUID_LEN + 1];
+        if (sscanf(line, "%d %d %llu %31s", &major, &minor, &blocks, name) != 4 || strncmp(name, "md", 2) == 0 ||
+            strncmp(name, "loop", 4) == 0 || strncmp(name, "ram", 3) == 0) continue;
+        snprintf(dev, sizeof(dev), "/dev/%s", name);
+        if (disk_probe_fs_magic(dev, fs, sizeof(fs), NULL, 0) != BOOTO_OK || strcmp(fs, "linux_raid_member") != 0 ||
+            !mdadm_member_uuid(dev, u) || strcmp(u, uuid) != 0) continue;
+        if (nmem >= MDADM_MAX_MEMBERS || disk_set_block_ro(dev) != BOOTO_OK) {
+            LOG_ERROR("Refusing RAID assembly: member %s could not be locked read-only", dev);
+            fail = true;
+        } else {
+            snprintf(members[nmem++], 128, "%s", dev);
+        }
+    }
+    fclose(fp);
+    if (fail || nmem == 0) return nmem == 0 && !fail ? BOOTO_ERR_NOT_FOUND : BOOTO_ERR_IO;
+
+    /* --readonly: no writes, resync, recovery or reshape. --no-degraded: a partial array is not started. */
+    char name[40];
+    snprintf(name, sizeof(name), "/dev/md/booto_%.8s", uuid);
+    const char *argv[MDADM_MAX_MEMBERS + 6] = {"mdadm", "--assemble", "--readonly", "--no-degraded", name};
+    for (int i = 0; i < nmem; i++) argv[5 + i] = members[i];
+    argv[5 + nmem] = NULL;
+    if (disk_exec_argv(argv, NULL, 0, NULL) != BOOTO_OK) {
+        LOG_ERROR("Failed to assemble RAID array %s read-only (missing members?)", uuid);
+        return BOOTO_ERR_IO;
+    }
+
+    char real[PATH_MAX];
+    if (!realpath(name, real) || !disk_is_md_device(real) || strlen(real) >= 128 || disk_set_block_ro(real) != BOOTO_OK) {
+        LOG_ERROR("Assembled RAID array %s could not be locked read-only; not using it", name);
+        return BOOTO_ERR_IO;
+    }
+    snprintf(md_path, md_path_size, "%s", real);
+    LOG_INFO("Assembled RAID array %s read-only from %d member(s) as %s", uuid, nmem, real);
+    return BOOTO_OK;
 }
 
 /* ---- ESP discovery (GPT / MBR) ---- */

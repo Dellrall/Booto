@@ -133,13 +133,34 @@ class DesktopAssets(unittest.TestCase):
         with open(os.path.join(ROOT, "scripts", "build_iso.sh")) as f:
             text = f.read()
         pkgs = text.split('DESKTOP_PKGS="', 1)[1].split('"', 1)[0].split()
-        for pkg in ("python3-capstone", "sleuthkit", "smartmontools", "nvme-cli"):
+        for pkg in ("python3-capstone", "sleuthkit", "smartmontools", "nvme-cli", "mdadm", "gddrescue", "btrfs-progs", "efibootmgr"):
             self.assertIn(pkg, pkgs)
         mask = next(line for line in text.splitlines() if "systemctl mask smartmontools.service" in line).split()
         self.assertIn("smartd.service", mask)
         self.assertIn("nvmefc-boot-connections.service", mask)
         self.assertLess(text.index("systemctl disable smartmontools.service"), text.index("systemctl mask smartmontools.service"))
         self.assertIn("in_chroot python3 -c 'import capstone'", text)
+        for bad in ("udisks2", "gvfs", "thunar-volman"):
+            self.assertNotIn(bad, pkgs)
+
+    def test_iso_mdadm_never_assembles_or_checks_arrays(self):
+        with open(os.path.join(ROOT, "scripts", "build_iso.sh")) as f:
+            text = f.read()
+        code = [l for l in text.splitlines() if not l.lstrip().startswith("#")]
+        code = " ".join(l.strip().rstrip("\\") for l in code)
+        mask = code.split("systemctl mask mdmonitor.service", 1)[1].split("chroot", 1)[0].split()
+        for unit in ("mdmonitor-oneshot.service", "mdmonitor-oneshot.timer", "mdcheck_start.timer", "mdcheck_continue.timer"):
+            self.assertIn(unit, mask)
+        # An enabled alias symlink makes masking fail, so mdmonitor is disabled first.
+        self.assertLess(text.index("systemctl disable mdmonitor.service"), text.index("systemctl mask mdmonitor.service"))
+        # udev incremental assembly and the initramfs hook (which copies those rules) are removed before the initrd is rebuilt.
+        self.assertIn('lib/udev/rules.d/*md-raid*.rules', code)
+        self.assertIn('initramfs-tools/hooks/mdadm', code)
+        self.assertIn('initramfs-tools/scripts/*/mdadm', code)
+        self.assertLess(text.index("initramfs-tools/hooks/mdadm"), text.index("update-initramfs -u"))
+        # md devices are write-blocked from the moment they appear.
+        with open(os.path.join(ROOT, "assets", "udev", "90-booto-readonly.rules")) as f:
+            self.assertIn("|md*", f.read())
 
     def test_iso_size_and_boot_hygiene(self):
         with open(os.path.join(ROOT, "scripts", "build_iso.sh")) as f:

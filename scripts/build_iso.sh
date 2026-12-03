@@ -85,8 +85,8 @@ if in_chroot dpkg-query -W -f='${Status}' gcc 2>/dev/null | grep -q "install ok 
     exit 1
 fi
 # Default boot mode: a minimal XFCE desktop running booto-gui, plus the inspector's disassembler and the
-# examiner's disk tools (Sleuth Kit, SMART, NVMe). No recommends: they pull in automounters.
-DESKTOP_PKGS="xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-video-vesa xserver-xorg-input-libinput xinit x11-xserver-utils dbus-x11 xfwm4 xfce4-panel xfce4-session xfce4-settings xfdesktop4 xfce4-terminal thunar mousepad adwaita-icon-theme gnome-themes-extra fonts-dejavu-core python3-gi gir1.2-gtk-3.0 python3-capstone sleuthkit smartmontools nvme-cli"
+# examiner's disk tools (Sleuth Kit, SMART, NVMe, mdadm, ddrescue, btrfs, efibootmgr). No recommends: they pull in automounters.
+DESKTOP_PKGS="xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-video-vesa xserver-xorg-input-libinput xinit x11-xserver-utils dbus-x11 xfwm4 xfce4-panel xfce4-session xfce4-settings xfdesktop4 xfce4-terminal thunar mousepad adwaita-icon-theme gnome-themes-extra fonts-dejavu-core python3-gi gir1.2-gtk-3.0 python3-capstone sleuthkit smartmontools nvme-cli mdadm gddrescue btrfs-progs efibootmgr"
 in_chroot apt-get install -y --no-install-recommends ${DESKTOP_PKGS}
 # Forensic gate: an automounter would mount a suspect partition the moment the desktop sees it.
 for bad in udisks2 gvfs gvfs-daemons gvfs-backends thunar-volman; do
@@ -178,6 +178,16 @@ printf '[Journal]\nStorage=volatile\n' > "${ROOTFS_DIR}/etc/systemd/journald.con
 # suspect disk. Disable first: the enabled smartd.service alias symlink makes masking that name fail.
 chroot "${ROOTFS_DIR}" systemctl disable smartmontools.service
 chroot "${ROOTFS_DIR}" systemctl mask smartmontools.service smartd.service nvmefc-boot-connections.service
+# mdadm must never assemble or check an array by itself: its udev rules incrementally assemble every member that
+# appears, mdmonitor/mdcheck write to arrays, and its initramfs hook copies those rules. Booto assembles read-only on request.
+rm -f "${ROOTFS_DIR}"/lib/udev/rules.d/*md-raid*.rules "${ROOTFS_DIR}"/lib/udev/rules.d/*md-clustered*.rules
+rm -f "${ROOTFS_DIR}"/usr/share/initramfs-tools/hooks/mdadm "${ROOTFS_DIR}"/usr/share/initramfs-tools/scripts/*/mdadm
+# Disable first (mdmonitor/timers are enabled by the package): an enabled alias symlink makes masking fail.
+# mdadm-waitidle.service is already a /dev/null link in Debian 12 and fails `systemctl disable`.
+chroot "${ROOTFS_DIR}" systemctl disable mdmonitor.service mdmonitor-oneshot.timer mdcheck_start.timer mdcheck_continue.timer
+chroot "${ROOTFS_DIR}" systemctl mask mdmonitor.service mdmonitor-oneshot.service mdmonitor-oneshot.timer \
+                                      mdcheck_start.service mdcheck_start.timer mdcheck_continue.service mdcheck_continue.timer \
+                                      mdadm-last-resort@.service mdadm-last-resort@.timer
 # gpm passes the mouse to the text console, which forwards it to the TUI as X10 reports
 chroot "${ROOTFS_DIR}" systemctl enable gpm.service
 # Boot splash between GRUB and the TUI; getty@tty1 waits for plymouth to quit, so Booto starts on a clean screen.
