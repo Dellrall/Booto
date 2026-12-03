@@ -1,0 +1,55 @@
+name: Bug / Hardware Report
+description: Report a crash, boot failure, UI issue, or hardware compatibility problem
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities (especially anything that could write to a target disk), please follow [SECURITY.md](https://github.com/Dellrall/Booto/blob/main/SECURITY.md) instead of opening a public issue.
+
+  - type: input
+    id: version
+    attributes:
+      label: Booto Version
+      description: Release tag or git commit (e.g. v1.14.1)
+      placeholder: v1.14.1
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Boot / Run Mode
+      options:
+        - Live USB — Graphical Desktop (booto-gui)
+        - Live USB — Console TUI Only (booto)
+        - Headless CLI (booto -c)
+        - Local build from source
+        - WebAssembly Demo
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware & Target Environment
+      description: CPU/GPU/motherboard (or VM), Secure Boot state, and target OS / filesystem (e.g. Ubuntu 24.04 ext4+LUKS, Windows 11 BitLocker).
+      placeholder: |
+        Host: ThinkPad T14 (Intel i915), UEFI Secure Boot ON
+        Target: NVMe, Windows 11 NTFS + BitLocker
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: What did you do, what happened, and what did you expect?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Command Output
+      description: Paste any relevant log output, crash report, or chipset probe output (`booto -c -t <disk>`).
+      render: text
