@@ -676,6 +676,116 @@ static void test_evtx(void) {
     TEST_PASS("test_evtx");
 }
 
+static void hex32(const char *hex, uint8_t out[32]) {
+    for (int i = 0; i < 32; i++) {
+        unsigned v = 0;
+        sscanf(hex + i * 2, "%2x", &v);
+        out[i] = (uint8_t)v;
+    }
+}
+
+static size_t find(const uint8_t *hay, size_t n, const uint8_t *needle, size_t k) {
+    for (size_t i = 0; i + k <= n; i++)
+        if (memcmp(hay + i, needle, k) == 0) return i;
+    return n;
+}
+
+#define CATDIR "WINDOWS/system32/catroot/{f750e6c3-38ee-11d1-85e5-00c04fc295ee}"
+
+/* An unsigned file whose Authenticode hash a trusted catalog lists is catalog-signed; a catalog that is tampered,
+ * truncated or signed by someone else vouches for nothing, and a file changed after cataloging is still unsigned. */
+static void test_catalog(void) {
+    TEST_START("test_catalog");
+    uint8_t drv[0x400], core[0x400], hash[32], core_hash[32], got[4][32];
+    static uint8_t cat[4096], bad[4096];
+    size_t dlen = build_pe(drv, sizeof(drv), false);
+    drv[0x250] ^= 0x5A;  // not the same bytes as plain.sys
+    size_t clen_core = build_pe(core, sizeof(core), false);
+    core[0x260] ^= 0x33;
+    pe_efi_info_t pe;
+    ASSERT_INT_EQ(uefi_parse_pe_buffer(drv, dlen, &pe), BOOTO_OK, "Driver parses");
+    hex32(pe.authenticode_sha256, hash);
+    ASSERT_INT_EQ(uefi_parse_pe_buffer(core, clen_core, &pe), BOOTO_OK, "Core file parses");
+    hex32(pe.authenticode_sha256, core_hash);
+
+    EVP_PKEY *key = EVP_RSA_gen(2048), *other = EVP_RSA_gen(2048);
+    X509 *cert = fixture_cert(key), *other_cert = fixture_cert(other);
+    unsigned char *ca = NULL, *other_ca = NULL;
+    int ca_len = i2d_X509(cert, &ca), other_len = i2d_X509(other_cert, &other_ca);
+    size_t clen = fixture_catalog(cat, sizeof(cat), key, cert, hash);
+    ASSERT_TRUE(clen > 0 && ca_len > 0 && other_len > 0, "Catalog built");
+
+    ASSERT_INT_EQ(authenticode_catalog_hashes(cat, clen, ca, (size_t)ca_len, got, 4), 1, "Trusted catalog lists one hash");
+    ASSERT_TRUE(memcmp(got[0], hash, 32) == 0, "It is the driver's hash");
+    ASSERT_INT_EQ(authenticode_catalog_hashes(cat, clen, ca, (size_t)ca_len, got, 0), 0, "max bounds the output");
+    ASSERT_INT_EQ(authenticode_catalog_hashes(cat, clen, NULL, 0, got, 4), -1, "Test-signed catalog is not Microsoft's");
+    ASSERT_INT_EQ(authenticode_catalog_hashes(cat, clen, other_ca, (size_t)other_len, got, 4), -1, "Other CA rejected");
+    bool truncated_ok = true;
+    for (size_t cut = 0; cut < clen; cut += 7)
+        truncated_ok &= authenticode_catalog_hashes(cat, cut, ca, (size_t)ca_len, got, 4) == -1;
+    ASSERT_TRUE(truncated_ok, "Every truncated catalog is rejected");
+    memcpy(bad, cat, clen);
+    size_t at = find(bad, clen, hash, 32);
+    ASSERT_TRUE(at < clen, "Hash found in the catalog");
+    bad[at] ^= 1;  // an attacker swaps in the hash of their driver
+    ASSERT_INT_EQ(authenticode_catalog_hashes(bad, clen, ca, (size_t)ca_len, got, 4), -1, "Changed member list rejected");
+    memcpy(bad, cat, clen);
+    bad[clen - 1] ^= 1;  // last byte of the signature
+    ASSERT_INT_EQ(authenticode_catalog_hashes(bad, clen, ca, (size_t)ca_len, got, 4), -1, "Broken signature rejected");
+
+    put("WINDOWS/system32/Drivers/catdrv.sys", drv, dlen);
+    put("WINDOWS/system32/winload.efi", core, clen_core);
+    winboot_scan_result_t *r = calloc(1, sizeof(*r));
+    ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
+    int unsigned0 = r->drivers_unsigned;
+    ASSERT_INT_EQ(r->catalog_signed, 0, "No catalogs, nothing catalog-signed");
+    ASSERT_TRUE(has_finding(r, "winload.efi", "no embedded signature"), "Uncataloged unsigned core file flagged");
+
+    mk("WINDOWS/system32/catroot");
+    mk(CATDIR);
+    put(CATDIR "/drv.cat", cat, clen);
+    put(CATDIR "/core.cat", cat, fixture_catalog(cat, sizeof(cat), key, cert, core_hash));
+    put(CATDIR "/broken.cat", bad, clen);
+    put(CATDIR "/short.cat", bad, 40);
+    ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
+    ASSERT_INT_EQ(r->catalog_signed, 0, "Microsoft roots reject test-signed catalogs");
+    ASSERT_INT_EQ(r->drivers_unsigned, unsigned0, "Driver still counted unsigned");
+
+    winboot_set_catalog_ca(ca, (size_t)ca_len);
+    ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
+    ASSERT_INT_EQ(r->catalog_signed, 2, "Cataloged driver and core file are catalog-signed");
+    ASSERT_INT_EQ(r->drivers_unsigned, unsigned0 - 1, "Cataloged driver is not counted unsigned");
+    ASSERT_TRUE(!has_finding(r, "winload.efi", ""), "Cataloged core file is not a finding");
+
+    drv[0x251] ^= 1;
+    core[0x261] ^= 1;
+    put("WINDOWS/system32/Drivers/catdrv.sys", drv, dlen);
+    put("WINDOWS/system32/winload.efi", core, clen_core);
+    ASSERT_INT_EQ(winboot_scan_rootfs(g_root, r), BOOTO_OK, "Scan runs");
+    ASSERT_INT_EQ(r->catalog_signed, 0, "Changed files no longer match the catalog");
+    ASSERT_INT_EQ(r->drivers_unsigned, unsigned0, "Changed driver counted unsigned");
+    ASSERT_TRUE(has_finding(r, "winload.efi", "no embedded signature"), "Changed core file flagged");
+
+    winboot_set_catalog_ca(NULL, 0);
+    char p[600];
+    static const char *const rm[] = { "Drivers/catdrv.sys", "winload.efi", "catroot/{f750e6c3-38ee-11d1-85e5-00c04fc295ee}/drv.cat",
+                                      "catroot/{f750e6c3-38ee-11d1-85e5-00c04fc295ee}/core.cat",
+                                      "catroot/{f750e6c3-38ee-11d1-85e5-00c04fc295ee}/broken.cat",
+                                      "catroot/{f750e6c3-38ee-11d1-85e5-00c04fc295ee}/short.cat" };
+    for (size_t i = 0; i < sizeof(rm) / sizeof(rm[0]); i++) {
+        snprintf(p, sizeof(p), "%s/WINDOWS/system32/%s", g_root, rm[i]);
+        unlink(p);
+    }
+    free(r);
+    OPENSSL_free(ca);
+    OPENSSL_free(other_ca);
+    X509_free(cert);
+    X509_free(other_cert);
+    EVP_PKEY_free(key);
+    EVP_PKEY_free(other);
+    TEST_PASS("test_catalog");
+}
+
 int main(void) {
     printf("\n--- Running Windows Boot Engine Tests ---\n");
     if (!mkdtemp(g_root)) {
@@ -698,6 +808,7 @@ int main(void) {
     test_long_run_name();
     test_no_drivers_dir();
     test_ransomware();
+    test_catalog();
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_root);
     if (system(cmd) != 0) fprintf(stderr, "warning: cleanup of %s failed\n", g_root);

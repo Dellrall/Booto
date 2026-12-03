@@ -743,9 +743,11 @@ booto_error_t forensic_scan_run(const char *target_dev, const char *rootfs_dir, 
             if (e == BOOTO_OK) check_bcd(out, q);
             if (e == BOOTO_OK) {
                 char note[96];
-                snprintf(note, sizeof(note), "%d files, %d boot-start; %d drivers unsigned, %d third-party%s",
-                         out->winboot.files_checked, out->winboot.boot_start, out->winboot.drivers_unsigned,
-                         out->winboot.drivers_third_party, out->winboot.core_unverified ? "; core unverified" : "");
+                // core unverified first: the 96-byte note truncates the tail
+                snprintf(note, sizeof(note), "%s%d files, %d boot-start; %d catalog-signed, %d unsigned, %d third-party",
+                         out->winboot.core_unverified ? "core unverified; " : "", out->winboot.files_checked,
+                         out->winboot.boot_start, out->winboot.catalog_signed, out->winboot.drivers_unsigned,
+                         out->winboot.drivers_third_party);
                 set_status(out, SCAN_MOD_WINBOOT, SCAN_STATUS_OK, e, note);
             } else {
                 set_result(out, SCAN_MOD_WINBOOT, e);

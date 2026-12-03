@@ -112,6 +112,15 @@ bool authenticode_chains_to(const uint8_t *buf, size_t len, const pe_efi_info_t 
                             size_t ca_len);
 
 /**
+ * @brief SHA-256 Authenticode image hashes listed in a Windows security catalog (.cat: PKCS#7 SignedData over a
+ *        CTL). The catalog's signature must verify and its signer chain to ca_der (DER X.509), or to a Microsoft
+ *        root when ca_der is NULL; expiry is ignored. Members hashed with SHA-1 are skipped.
+ * @return Number of hashes written to out (at most max), or -1 for an untrusted, tampered or malformed catalog.
+ */
+int authenticode_catalog_hashes(const uint8_t *buf, size_t len, const uint8_t *ca_der, size_t ca_len,
+                                uint8_t (*out)[32], int max);
+
+/**
  * @brief Inspect a single .efi binary for bootkits, DBX revocations, or missing signatures.
  * @param efi_path Filepath to the .efi file.
  * @param result Output structure to record findings.

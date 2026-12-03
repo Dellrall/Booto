@@ -347,6 +347,20 @@ static void target_pe(const uint8_t *buf, size_t len) {
     if (info.vendor_cert_size) authenticode_chains_to(buf, len, &info, buf + info.vendor_cert_ptr, info.vendor_cert_size);
 }
 
+static const uint8_t *g_cat_ca;
+static size_t g_cat_ca_len;
+static EVP_PKEY *g_cat_key;
+static X509 *g_cat_cert;
+
+/* buf is a mutated CTL, re-signed so the mutant passes the signature check and reaches the CTL walk. */
+static void target_catalog(const uint8_t *buf, size_t len) {
+    static uint8_t cat[FUZZ_MAX_LEN + 2048];
+    uint8_t out[4][32];
+    size_t clen = fixture_sign_ctl(cat, sizeof(cat), g_cat_key, g_cat_cert, buf, len);
+    if (clen) authenticode_catalog_hashes(cat, clen, g_cat_ca, g_cat_ca_len, out, 4);
+    authenticode_catalog_hashes(buf, len, NULL, 0, out, 4);
+}
+
 static inspect_sample_t g_meta;
 
 static void target_inspect_meta(const uint8_t *buf, size_t len) {
@@ -559,6 +573,32 @@ static void test_fuzz_uefi_parser(void) {
                            {stub, len64, hot_stub, 1}};
     ASSERT_TRUE(fuzz_run(target_pe, seeds, 4, 0xD1B54A32D192ED03ULL), "PE fuzz run");
     TEST_PASS("test_fuzz_uefi_parser");
+}
+
+/* Windows .cat: mutates the CTL and re-signs it under the test CA, so the hand-written CTL walk sees hostile DER. */
+static void test_fuzz_catalog(void) {
+    TEST_START("test_fuzz_catalog");
+    static uint8_t ctl[512], cat[4096];
+    uint8_t hash[32], out[1][32];
+    memset(hash, 0xAB, sizeof(hash));
+    g_cat_key = EVP_RSA_gen(1024);  // small key: one signature per iteration
+    g_cat_cert = fixture_cert(g_cat_key);
+    unsigned char *ca = NULL;
+    int ca_len = i2d_X509(g_cat_cert, &ca);
+    size_t ctl_len = fixture_ctl(ctl, hash);
+    size_t len = fixture_sign_ctl(cat, sizeof(cat), g_cat_key, g_cat_cert, ctl, ctl_len);
+    ASSERT_TRUE(len > 0 && ca_len > 0, "Catalog seed built");
+    g_cat_ca = ca;
+    g_cat_ca_len = (size_t)ca_len;
+    ASSERT_INT_EQ(authenticode_catalog_hashes(cat, len, ca, (size_t)ca_len, out, 1), 1, "Catalog seed verifies");
+    const fuzz_region_t hot[] = {{0, ctl_len}};
+    fuzz_seed_t seed = {ctl, ctl_len, hot, 1};
+    ASSERT_TRUE(fuzz_run(target_catalog, &seed, 1, 0x2545F4914F6CDD1DULL), "Catalog fuzz run");
+    g_cat_ca = NULL;
+    OPENSSL_free(ca);
+    X509_free(g_cat_cert);
+    EVP_PKEY_free(g_cat_key);
+    TEST_PASS("test_fuzz_catalog");
 }
 
 static void test_fuzz_mbr_auditor(void) {
@@ -885,6 +925,7 @@ int main(void) {
     printf("\n--- Running Deterministic Parser Mutation Fuzzer (%d iterations/parser) ---\n", FUZZ_ITERATIONS);
     test_fuzz_elf_parser();
     test_fuzz_uefi_parser();
+    test_fuzz_catalog();
     test_fuzz_mbr_auditor();
     test_fuzz_vbr_auditor();
     test_fuzz_gap_auditor();

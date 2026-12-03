@@ -19,6 +19,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -27,6 +28,7 @@
 #define AUTHENTICODE_MAX_SIGS 8 // a bound for hostile tables; real images carry one or two
 #define SPC_INDIRECT_DATA_OID "1.3.6.1.4.1.311.2.1.4"
 #define SPC_NESTED_SIGNATURE_OID "1.3.6.1.4.1.311.2.4.1"
+#define CTL_OID "1.3.6.1.4.1.311.10.1" // szOID_CTL: the content of a Windows security catalog
 
 #include "ms_roots.inc"
 
@@ -70,62 +72,72 @@ static bool oid_is(const ASN1_OBJECT *obj, const char *dotted) {
     return obj && OBJ_obj2txt(txt, sizeof(txt), obj, 1) > 0 && strcmp(txt, dotted) == 0;
 }
 
-/* Read one DER header at *p within [*p, end); returns the content length or -1. Advances *p past the header. */
-static long der_header(const unsigned char **p, const unsigned char *end) {
+/* Read one DER header at *p within [*p, end); returns the content length or -1. Advances *p past the header.
+ * *tag gets the universal tag number, or -1 for another class. */
+static long der_tlv(const unsigned char **p, const unsigned char *end, int *tag) {
     long len;
-    int tag, cls;
+    int t, cls;
     if (*p >= end) return -1;
-    if (ASN1_get_object(p, &len, &tag, &cls, end - *p) & 0x80) return -1;
+    if (ASN1_get_object(p, &len, &t, &cls, end - *p) & 0x80) return -1;
+    if (tag) *tag = cls == V_ASN1_UNIVERSAL ? t : -1;
     return len <= end - *p ? len : -1;
 }
 
-/* Find the signed SpcIndirectDataContent body and the DigestInfo inside it. */
-static authenticode_state_t check_p7(PKCS7 *p7, const pe_efi_info_t *info) {
-    if (!PKCS7_type_is_signed(p7) || !p7->d.sign || !p7->d.sign->contents) return AUTHENTICODE_INVALID;
+/* Signature integrity of a SignedData whose content has type oid: true when it verifies, with *body and *body_len the
+ * signed bytes (the content without its outer SEQUENCE header). Trust in the signer is checked separately. */
+static bool verify_content(PKCS7 *p7, const char *oid, const unsigned char **body, long *body_len) {
+    if (!PKCS7_type_is_signed(p7) || !p7->d.sign || !p7->d.sign->contents) return false;
     PKCS7 *inner = p7->d.sign->contents;
-    if (!oid_is(inner->type, SPC_INDIRECT_DATA_OID) || !inner->d.other ||
-        inner->d.other->type != V_ASN1_SEQUENCE) {
-        return AUTHENTICODE_INVALID;
-    }
+    if (!oid_is(inner->type, oid) || !inner->d.other || inner->d.other->type != V_ASN1_SEQUENCE) return false;
     const ASN1_STRING *seq = inner->d.other->value.sequence;
     const unsigned char *p = ASN1_STRING_get0_data(seq), *end = p + ASN1_STRING_length(seq);
-
-    // The signature covers the SpcIndirectDataContent value without its outer SEQUENCE header.
-    long body_len = der_header(&p, end);
-    if (body_len < 0) return AUTHENTICODE_INVALID;
-    const unsigned char *body = p;
-    end = body + body_len;
-
-    long skip = der_header(&p, end);           // SpcAttributeTypeAndOptionalValue
-    if (skip < 0) return AUTHENTICODE_INVALID;
-    p += skip;
-    if (der_header(&p, end) < 0) return AUTHENTICODE_INVALID; // DigestInfo
-    X509_ALGOR *alg = d2i_X509_ALGOR(NULL, &p, end - p);
-    ASN1_OCTET_STRING *digest = alg ? d2i_ASN1_OCTET_STRING(NULL, &p, end - p) : NULL;
-
-    authenticode_state_t state = AUTHENTICODE_INVALID;
-    BIO *mem = digest ? BIO_new_mem_buf(body, (int)body_len) : NULL;
+    *body_len = der_tlv(&p, end, NULL);
+    if (*body_len < 0 || *body_len > INT_MAX) return false;
+    *body = p;
+    BIO *mem = BIO_new_mem_buf(p, (int)*body_len);
     // PKCS7_verify copies a memory BIO into one it leaks when PKCS7_dataInit fails; a filter on top skips that copy.
     BIO *buf_f = mem ? BIO_new(BIO_f_buffer()) : NULL;
     BIO *in = buf_f ? BIO_push(buf_f, mem) : NULL;
     if (!in) BIO_free(mem);
-    // NOVERIFY: integrity of the signature only; trust in the signer is the db audit's job.
-    if (in && PKCS7_verify(p7, NULL, NULL, in, NULL, PKCS7_NOVERIFY | PKCS7_BINARY) == 1) {
+    bool ok = in && PKCS7_verify(p7, NULL, NULL, in, NULL, PKCS7_NOVERIFY | PKCS7_BINARY) == 1;
+    BIO_free_all(in);
+    return ok;
+}
+
+/* SpcIndirectDataContent body in [p, end): 1 with the SHA-256 image digest in out, 0 for another digest, -1 when
+ * malformed. */
+static int spc_digest(const unsigned char *p, const unsigned char *end, unsigned char out[32]) {
+    long skip = der_tlv(&p, end, NULL);        // SpcAttributeTypeAndOptionalValue
+    if (skip < 0) return -1;
+    p += skip;
+    if (der_tlv(&p, end, NULL) < 0) return -1; // DigestInfo
+    X509_ALGOR *alg = d2i_X509_ALGOR(NULL, &p, end - p);
+    ASN1_OCTET_STRING *digest = alg ? d2i_ASN1_OCTET_STRING(NULL, &p, end - p) : NULL;
+    int r = -1;
+    if (digest) {
         const ASN1_OBJECT *alg_oid;
         X509_ALGOR_get0(&alg_oid, NULL, NULL, alg);
-        if (OBJ_obj2nid(alg_oid) != NID_sha256 || ASN1_STRING_length(digest) != 32) {
-            state = AUTHENTICODE_UNSUPPORTED; // shortcut: SHA-1/SHA-384 signed images are not re-hashed; add if seen in the wild
-        } else {
-            char hex[65];
-            const unsigned char *d = ASN1_STRING_get0_data(digest);
-            for (int i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", d[i]);
-            state = strcasecmp(hex, info->authenticode_sha256) == 0 ? AUTHENTICODE_VALID : AUTHENTICODE_HASH_MISMATCH;
-        }
+        r = OBJ_obj2nid(alg_oid) == NID_sha256 && ASN1_STRING_length(digest) == 32;
+        if (r) memcpy(out, ASN1_STRING_get0_data(digest), 32);
     }
-    BIO_free_all(in);
     ASN1_OCTET_STRING_free(digest);
     X509_ALGOR_free(alg);
-    return state;
+    return r;
+}
+
+/* Find the signed SpcIndirectDataContent body and the DigestInfo inside it. */
+static authenticode_state_t check_p7(PKCS7 *p7, const pe_efi_info_t *info) {
+    const unsigned char *body;
+    long body_len;
+    // NOVERIFY: integrity of the signature only; trust in the signer is the db audit's job.
+    if (!verify_content(p7, SPC_INDIRECT_DATA_OID, &body, &body_len)) return AUTHENTICODE_INVALID;
+    unsigned char d[32];
+    int r = spc_digest(body, body + body_len, d);
+    if (r < 0) return AUTHENTICODE_INVALID;
+    if (r == 0) return AUTHENTICODE_UNSUPPORTED; // shortcut: SHA-1/SHA-384 signed images are not re-hashed; add if seen in the wild
+    char hex[65];
+    for (int i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", d[i]);
+    return strcasecmp(hex, info->authenticode_sha256) == 0 ? AUTHENTICODE_VALID : AUTHENTICODE_HASH_MISMATCH;
 }
 
 /* Calls fn on each signature: every PKCS#7 WIN_CERTIFICATE (entries are 8-byte aligned) and the signatures nested
@@ -275,4 +287,64 @@ void authenticode_signer(const uint8_t *table, size_t len, char *out, size_t out
     signer_ctx_t c = { out, out_len };
     each_sig(table, &info, sig_signer, &c);
     ERR_clear_error();
+}
+
+/* One TrustedSubject {subjectIdentifier OCTET STRING, SET OF Attribute} in [p, end): appends the SHA-256 digest of
+ * its SpcIndirectDataContent attribute to out[n] while n < max. Returns the new n. */
+static int subject_hash(const unsigned char *p, const unsigned char *end, uint8_t (*out)[32], int n, int max) {
+    int tag;
+    long l = der_tlv(&p, end, &tag);
+    if (l < 0 || tag != V_ASN1_OCTET_STRING) return n;
+    p += l;
+    l = der_tlv(&p, end, &tag);
+    if (l < 0 || tag != V_ASN1_SET) return n;
+    end = p + l;
+    while (p < end && n < max) {
+        l = der_tlv(&p, end, &tag);                         // Attribute {type, SET OF value}
+        if (l < 0 || tag != V_ASN1_SEQUENCE) return n;
+        const unsigned char *q = p, *aend = p + l;
+        p = aend;
+        ASN1_OBJECT *type = d2i_ASN1_OBJECT(NULL, &q, aend - q);
+        bool spc = oid_is(type, SPC_INDIRECT_DATA_OID);
+        ASN1_OBJECT_free(type);
+        if (!spc || der_tlv(&q, aend, &tag) < 0 || tag != V_ASN1_SET) continue;
+        l = der_tlv(&q, aend, &tag);                        // the SpcIndirectDataContent
+        if (l >= 0 && tag == V_ASN1_SEQUENCE && spc_digest(q, q + l, out[n]) == 1) n++;
+    }
+    return n;
+}
+
+/* CertificateTrustList fields in [p, end). trustedSubjects is the field whose elements are SEQUENCEs; the other
+ * SEQUENCE fields (subjectUsage, subjectAlgorithm) hold OIDs and yield nothing. Two fixed levels: no recursion. */
+static int ctl_hashes(const unsigned char *p, const unsigned char *end, uint8_t (*out)[32], int max) {
+    int n = 0, tag;
+    while (p < end) {
+        long l = der_tlv(&p, end, &tag);
+        if (l < 0) return -1;
+        const unsigned char *fend = p + l;
+        for (const unsigned char *q = p; tag == V_ASN1_SEQUENCE && q < fend && n < max;) {
+            int st;
+            long sl = der_tlv(&q, fend, &st);
+            if (sl < 0) return -1;
+            if (st == V_ASN1_SEQUENCE) n = subject_hash(q, q + sl, out, n, max);
+            q += sl;
+        }
+        p = fend;
+    }
+    return n;
+}
+
+int authenticode_catalog_hashes(const uint8_t *buf, size_t len, const uint8_t *ca_der, size_t ca_len,
+                                uint8_t (*out)[32], int max) {
+    if (!buf || (!out && max) || max < 0 || len > LONG_MAX) return -1;
+    const unsigned char *p = buf, *body;
+    long body_len;
+    PKCS7 *p7 = d2i_PKCS7(NULL, &p, (long)len);
+    int n = -1;
+    if (p7 && verify_content(p7, CTL_OID, &body, &body_len) &&
+        (ca_der ? signer_chains(p7, &ca_der, &ca_len, 1) : signer_is_microsoft(p7)))
+        n = ctl_hashes(body, body + body_len, out, max);
+    PKCS7_free(p7);
+    ERR_clear_error();
+    return n;
 }
