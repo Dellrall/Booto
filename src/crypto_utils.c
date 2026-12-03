@@ -12,7 +12,9 @@
 #include "crypto_utils.h"
 
 #include <fcntl.h>
+#ifndef __EMSCRIPTEN__
 #include <openssl/evp.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -190,6 +192,7 @@ uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
 void sha256_buffer_hex(const uint8_t *data, size_t len, char hex_out[65]) {
     if (!hex_out) return;
     uint8_t hash[32];
+#ifndef __EMSCRIPTEN__
     unsigned int hlen = 0;
     EVP_MD_CTX *md = EVP_MD_CTX_new();
     if (md && EVP_DigestInit_ex(md, EVP_sha256(), NULL) == 1 &&
@@ -200,6 +203,7 @@ void sha256_buffer_hex(const uint8_t *data, size_t len, char hex_out[65]) {
         return;
     }
     EVP_MD_CTX_free(md);
+#endif
 
     sha256_ctx_t ctx;
     sha256_init(&ctx);
@@ -235,6 +239,20 @@ bool sha256_file_hex(const char *file_path, char hex_out[65]) {
     FILE *fp = fopen_regular(file_path);
     if (!fp) return false;
 
+    uint8_t hash[32];
+#ifdef __EMSCRIPTEN__
+    sha256_ctx_t ctx;
+    sha256_init(&ctx);
+    uint8_t buf[65536];
+    size_t bytes_read;
+    while ((bytes_read = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        sha256_update(&ctx, buf, bytes_read);
+    }
+    bool failed = ferror(fp) != 0;
+    fclose(fp);
+    if (failed) return false;
+    sha256_final(&ctx, hash);
+#else
     EVP_MD_CTX *md = EVP_MD_CTX_new();
     if (!md || EVP_DigestInit_ex(md, EVP_sha256(), NULL) != 1) {
         EVP_MD_CTX_free(md);
@@ -251,11 +269,11 @@ bool sha256_file_hex(const char *file_path, char hex_out[65]) {
     bool failed = !ok || ferror(fp) != 0;
     fclose(fp);
 
-    uint8_t hash[32];
     unsigned int hlen = 0;
     if (!failed) failed = EVP_DigestFinal_ex(md, hash, &hlen) != 1 || hlen != 32;
     EVP_MD_CTX_free(md);
     if (failed) return false;  // a read error would hash a truncated file
+#endif
 
     bytes_to_hex(hash, 32, hex_out);
     return true;
@@ -273,6 +291,21 @@ bool sha256_head_hex(const char *path, size_t bytes, char hex_out[65]) {
         return false;
     }
 
+    uint8_t hash[32];
+    size_t done = 0, n;
+#ifdef __EMSCRIPTEN__
+    sha256_ctx_t ctx;
+    sha256_init(&ctx);
+    uint8_t buf[65536];
+    while (done < bytes && (n = fread(buf, 1, bytes - done < sizeof(buf) ? bytes - done : sizeof(buf), fp)) > 0) {
+        sha256_update(&ctx, buf, n);
+        done += n;
+    }
+    bool failed = ferror(fp) != 0;
+    fclose(fp);
+    if (failed) return false;
+    sha256_final(&ctx, hash);
+#else
     EVP_MD_CTX *md = EVP_MD_CTX_new();
     if (!md || EVP_DigestInit_ex(md, EVP_sha256(), NULL) != 1) {
         EVP_MD_CTX_free(md);
@@ -281,7 +314,6 @@ bool sha256_head_hex(const char *path, size_t bytes, char hex_out[65]) {
     }
 
     uint8_t buf[65536];
-    size_t done = 0, n;
     bool ok = true;
     while (ok && done < bytes && (n = fread(buf, 1, bytes - done < sizeof(buf) ? bytes - done : sizeof(buf), fp)) > 0) {
         ok = EVP_DigestUpdate(md, buf, n) == 1;
@@ -290,11 +322,11 @@ bool sha256_head_hex(const char *path, size_t bytes, char hex_out[65]) {
     bool failed = !ok || ferror(fp) != 0;
     fclose(fp);
 
-    uint8_t hash[32];
     unsigned int hlen = 0;
     if (!failed) failed = EVP_DigestFinal_ex(md, hash, &hlen) != 1 || hlen != 32;
     EVP_MD_CTX_free(md);
     if (failed) return false;
+#endif
 
     bytes_to_hex(hash, 32, hex_out);
     return done > 0;
