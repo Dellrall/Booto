@@ -7,7 +7,10 @@ of that output is treated as untrusted (sizes capped, types checked).
 
 import base64
 import binascii
+import collections
+import csv
 import hashlib
+import io
 import itertools
 import json
 import math
@@ -946,3 +949,215 @@ def dismiss_splash(ready_file=SPLASH_READY_FILE, pid_file=SPLASH_PID_FILE):
     except (OSError, ValueError):
         pass
     return False  # one-shot GLib.idle_add callback
+
+
+# ---------- compare reports ----------
+
+def load_report_file(path):
+    """Any case_*.json the user picks (an earlier scan, another machine) -> parsed report."""
+    return parse_report(read_capped(validate_input_path(path)))
+
+
+def _finding_key(f):
+    return (f.get("rule", ""), f.get("where", ""), f.get("hash", "").lower(), f.get("severity", ""))
+
+
+def _findings_minus(a, b):
+    """Findings of a not matched by one of b, in a's order; duplicates count one for one."""
+    left = collections.Counter(_finding_key(f) for f in b)
+    out = []
+    for f in a:
+        k = _finding_key(f)
+        if left[k]:
+            left[k] -= 1
+        else:
+            out.append(f)
+    return out
+
+
+def _sha256_or_empty(v):
+    return v.lower() if isinstance(v, str) and SHA256_RE.fullmatch(v) else ""
+
+
+def diff_reports(old, new):
+    """What changed from an earlier report to a later one: verdict, first-MiB hash, findings, firmware."""
+    om, nm = old.get("metadata", {}), new.get("metadata", {})
+    of, nf = old.get("findings", []), new.get("findings", [])
+    ho = _sha256_or_empty(om.get("target_first_mib_sha256_before"))
+    hn = _sha256_or_empty(nm.get("target_first_mib_sha256_before"))
+    added = _findings_minus(nf, of)
+    oc = {c["name"]: c for c in (old.get("firmware") or {}).get("checks", [])}
+    nc = {c["name"]: c for c in (new.get("firmware") or {}).get("checks", [])}
+    fw = []
+    for name in list(oc) + [n for n in nc if n not in oc]:
+        o, n = oc.get(name, {}), nc.get(name, {})
+        if o.get("result", "") != n.get("result", ""):
+            fw.append({"name": name, "old_status": o.get("result", ""), "new_status": n.get("result", ""),
+                       "old_detail": o.get("detail", ""), "new_detail": n.get("detail", "")})
+    return {
+        "old_verdict": old.get("verdict", "INCOMPLETE"), "new_verdict": new.get("verdict", "INCOMPLETE"),
+        "verdict_changed": old.get("verdict") != new.get("verdict"),
+        "old_case_id": om.get("case_id", ""), "new_case_id": nm.get("case_id", ""),
+        "old_time": om.get("timestamp", ""), "new_time": nm.get("timestamp", ""),
+        "head_before_old": ho, "head_before_new": hn,
+        "disk_changed": (ho != hn) if ho and hn else None,
+        "added_findings": added,
+        "removed_findings": _findings_minus(of, nf),
+        "unchanged_count": len(nf) - len(added),
+        "firmware_changes": fw,
+    }
+
+
+# ---------- filesystem timeline (mactime) ----------
+
+MACTIME_MAX_ROWS = 5000
+MACTIME_MAX_BYTES = 64 * 1024 * 1024
+MACB = "macb"
+
+
+def build_mactime_args(bodyfile_path, which=shutil.which):
+    """mactime -d -b <bodyfile>: reads the bodyfile only, prints CSV."""
+    path = validate_input_path(bodyfile_path)
+    mactime = which("mactime")
+    if not mactime:
+        raise ValueError("mactime is not installed (Sleuth Kit, package sleuthkit), so the timeline cannot be "
+                         "built here. The bodyfile is %s." % path)
+    return [mactime, "-d", "-b", path]
+
+
+def parse_mactime_csv(text, max_rows=MACTIME_MAX_ROWS):
+    """`mactime -d` CSV (Date,Size,Type,Mode,UID,GID,Meta,File Name) -> ([{date,size,macb,mode,file}], truncated).
+    Malformed rows are skipped; file names come from the evidence and stay untrusted text."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    reader = csv.reader(io.StringIO(text or "", newline=""))
+    rows = []
+    while True:
+        try:
+            rec = next(reader)
+        except StopIteration:
+            return rows, False
+        except csv.Error:  # oversized field: skip the row, the reader goes on with the next line
+            continue
+        if len(rec) < 8 or rec[0] == "Date":
+            continue
+        if len(rows) >= max_rows:
+            return rows, True
+        rows.append({"date": rec[0][:64], "size": rec[1][:32], "macb": rec[2][:4], "mode": rec[3][:32],
+                     "file": ",".join(rec[7:])[:MAX_FIELD]})
+
+
+def filter_timeline_rows(rows, query="", macb_filter=""):
+    """Case-insensitive search over file and date; macb_filter one of m/a/c/b keeps rows with that time."""
+    q = (query or "").strip().lower()
+    i = MACB.find(macb_filter) if macb_filter and len(macb_filter) == 1 else -1
+    return [r for r in rows
+            if (i < 0 or r["macb"][i:i + 1] == macb_filter)
+            and (not q or q in r["file"].lower() or q in r["date"].lower())]
+
+
+def timeline_csv_text(rows):
+    out = io.StringIO(newline="")
+    w = csv.writer(out)
+    w.writerow(("Date", "Size", "MACB", "Mode", "File"))
+    for r in rows:
+        w.writerow((r["date"], r["size"], r["macb"], r["mode"], r["file"]))
+    return out.getvalue()
+
+
+# ---------- disk health (read-only SMART) ----------
+
+MAPPER_SMART_ERROR = ("Select the underlying physical disk or partition, not a decrypted mapper, "
+                      "to check SMART health.")
+PARTITION_RES = (re.compile(r"(/dev/(?:nvme\d+n\d+|mmcblk\d+))p\d+"),
+                 re.compile(r"(/dev/(?:sd|vd|hd|xvd)[a-z]+)\d+"))
+SMART_MAX_TEXT = 1024 * 1024
+SMART_FIELDS = ("model", "serial", "temperature", "power_on_hours", "reallocated_sectors", "pending_sectors",
+                "media_errors", "percentage_used")
+SMART_ATTRS = {"5": "reallocated_sectors", "197": "pending_sectors", "9": "power_on_hours",
+               "194": "temperature", "190": "temperature"}
+SMART_KEYS = {"device model": "model", "model number": "model", "product": "model",
+              "serial number": "serial", "temperature": "temperature", "current drive temperature": "temperature",
+              "power on hours": "power_on_hours", "power_on_hours": "power_on_hours",
+              "media and data integrity errors": "media_errors", "media_errors": "media_errors",
+              "percentage used": "percentage_used", "percentage_used": "percentage_used"}
+LEADING_NUM_RE = re.compile(r"-?[\d,]+")
+
+
+def parent_disk(dev):
+    """Partition -> whole disk for SMART: /dev/sda2 -> /dev/sda, /dev/nvme0n1p2 -> /dev/nvme0n1."""
+    if not is_safe_dev(dev):
+        raise ValueError("unsafe device path")
+    if dev.startswith(("/dev/mapper/", "/dev/dm-")):
+        raise ValueError(MAPPER_SMART_ERROR)
+    for r in PARTITION_RES:
+        m = r.fullmatch(dev)
+        if m:
+            return m.group(1)
+    return dev
+
+
+def build_disk_health_args(dev, which=shutil.which):
+    """Read-only health query of dev's disk: smartctl -i -H -A (identify, health, attributes; never a
+    self-test or a setting), or nvme smart-log when only nvme-cli is installed."""
+    disk = parent_disk(dev)
+    smartctl = which("smartctl")
+    if smartctl:
+        return [smartctl, "-i", "-H", "-A", disk]
+    nvme = which("nvme")
+    if nvme and disk.startswith("/dev/nvme"):
+        return [nvme, "smart-log", disk]
+    raise ValueError("smartctl is not installed (package smartmontools), so Booto cannot read the health of %s."
+                     % disk)
+
+
+def _smart_value(field, v):
+    v = v.strip()
+    if field in ("temperature", "power_on_hours", "reallocated_sectors", "pending_sectors", "media_errors"):
+        m = LEADING_NUM_RE.match(v)
+        if not m:
+            return ""
+        return m.group(0) + " C" if field == "temperature" else m.group(0)
+    return " ".join(v.split())[:128]
+
+
+def parse_smart_summary(text):
+    """smartctl -i -H -A or nvme smart-log text -> {health: PASSED/FAILED/UNKNOWN, model, serial, ...}; "" if absent."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    out = {"health": "UNKNOWN"}
+    out.update({k: "" for k in SMART_FIELDS})
+    for line in (text or "")[:SMART_MAX_TEXT].splitlines():
+        tok = line.split()
+        # ATA attribute row: ID NAME FLAG VALUE WORST THRESH TYPE UPDATED WHEN_FAILED RAW_VALUE...
+        if len(tok) >= 10 and tok[2].startswith("0x") and SMART_ATTRS.get(tok[0]):
+            field = SMART_ATTRS[tok[0]]
+            if not out[field]:
+                out[field] = _smart_value(field, tok[9])
+            continue
+        key, sep, value = line.partition(":")
+        if not sep:
+            continue
+        key, value = key.strip().lower(), value.strip()
+        if key.endswith("self-assessment test result"):
+            out["health"] = "PASSED" if value.upper().startswith("PASSED") else "FAILED"
+        elif key == "smart health status":
+            out["health"] = "PASSED" if value.upper() == "OK" else "FAILED"
+        elif key == "critical_warning" and out["health"] == "UNKNOWN":
+            try:
+                out["health"] = "PASSED" if int(value.split()[0], 0) == 0 else "FAILED"
+            except (ValueError, IndexError):
+                pass
+        elif key in SMART_KEYS and not out[SMART_KEYS[key]]:
+            out[SMART_KEYS[key]] = _smart_value(SMART_KEYS[key], value)
+    return out
+
+
+def disk_health_error(argv, rc, summary):
+    """'' when the output is usable, else why not. smartctl's exit code is a bitmask: bits 0-1 mean the command
+    or the device failed; bits 2-7 are SMART warnings that still come with valid output."""
+    has_data = summary["health"] != "UNKNOWN" or any(summary[k] for k in SMART_FIELDS)
+    failed = rc & 3 if os.path.basename(argv[0]) == "smartctl" else rc != 0
+    if failed or not has_data:
+        return "%s could not read SMART data from %s (exit status %d)." % (os.path.basename(argv[0]), argv[-1], rc)
+    return ""
