@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Self-updating **WebAssembly live demo & documentation site** (`web/`, `scripts/build_web_demo.py`, `.github/workflows/web-demo.yml`): compiles Booto's real C11 scan engines (`mbr_auditor`, `uefi_analyzer`, `elf_analyzer`, `kernel_inspector`, `preload_scanner`, `reg_hive`, `windows_boot`, `inspect`) to a 465 KB `.wasm` module with Emscripten on every push to `main` and every release, strips hardware-only features, includes 4 interactive scenarios + local drag-and-drop file inspection + GUI/TUI mode switching, and auto-generates a searchable `docs.html` page from `docs/SETUP.md`, `docs/FAQ.md`, `man/booto.1`, and `man/booto-checks.7`.
+
 ## [1.14.1] - 2026-12-03
 
 ### Changed

@@ -1,6 +1,8 @@
 # Booto
 
 [![CI](https://github.com/Dellrall/Booto/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Dellrall/Booto/actions/workflows/ci.yml)
+[![Web Demo](https://img.shields.io/badge/demo-WebAssembly%20Live-2ea043.svg)](https://dellrall.github.io/Booto/)
+[![Docs](https://img.shields.io/badge/docs-online-58a6ff.svg)](https://dellrall.github.io/Booto/docs.html)
 [![Version](https://img.shields.io/github/v/tag/Dellrall/Booto?label=version&include_prereleases)](CHANGELOG.md)
 [![Standard](https://img.shields.io/badge/C-11-blue.svg)](https://en.wikipedia.org/wiki/C11_(C_standard_revision))
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
@@ -15,11 +17,9 @@ Built with **C11**, Booto runs from a trusted Debian Live USB environment so the
 
 ## Screenshots
 
-### Graphical Desktop (`booto-gui`)
-![Booto GTK 3 Graphical Interface](docs/screenshots/booto-gui.png)
-
-### Console TUI (`booto`)
-![Booto Console TUI](docs/screenshots/booto-tui.png)
+| Graphical Desktop (`booto-gui`) | Console TUI (`booto`) |
+| :---: | :---: |
+| ![Booto GTK 3 Graphical Interface](docs/screenshots/booto-gui.png) | ![Booto Console TUI](docs/screenshots/booto-tui.png) |
 
 ---
 
