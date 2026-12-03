@@ -131,3 +131,27 @@ notebook stack { background-color: #161d26; }
 paned separator { background-color: #253040; min-width: 1px; min-height: 1px; }
 expander title { color: #8b949e; }
 tooltip { background-color: #253040; color: #e6edf3; }
+
+/* USB report storage pill in the header (F4) */
+button.storage { border-radius: 999px; padding: 3px 12px; font-weight: bold; }
+button.storage-unlocked    { background-color: #0f2a1a; color: #2ea043; border-color: #2ea043; }
+button.storage-locked      { background-color: #2b2210; color: #d29922; border-color: #d29922; }
+button.storage-unavailable { background-color: #1b2430; color: #8b949e; border-color: #253040; }
+button.storage-unlocked label { color: #2ea043; }
+button.storage-locked label { color: #d29922; }
+button.storage-unavailable label { color: #8b949e; }
+
+/* Evidence page: value tones */
+.tone-ok { color: #2ea043; }
+.tone-bad { color: #f85149; font-weight: bold; }
+.tone-warn { color: #d29922; }
+.tone-muted { color: #8b949e; }
+
+/* Binary Inspector: 4 KiB entropy strip and legend */
+.inspector stack { background-color: #0f1419; }
+.ent { min-height: 26px; min-width: 4px; border-radius: 2px; }
+.ent-key { min-height: 12px; min-width: 12px; }
+.ent-low    { background-color: #253040; }
+.ent-mid    { background-color: #1f4f8a; }
+.ent-high   { background-color: #d29922; }
+.ent-packed { background-color: #f85149; }
