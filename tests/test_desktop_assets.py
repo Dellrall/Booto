@@ -112,6 +112,18 @@ class DesktopAssets(unittest.TestCase):
         self.assertIn('ln -sf /usr/local/share/booto/gui/booto_splash.py "${ROOTFS_DIR}/usr/local/bin/booto-splash"', text)
         self.assertIn("in_chroot /usr/local/bin/booto-splash --help", text)
 
+    def test_iso_forensic_tools_without_disk_daemons(self):
+        with open(os.path.join(ROOT, "scripts", "build_iso.sh")) as f:
+            text = f.read()
+        pkgs = text.split('DESKTOP_PKGS="', 1)[1].split('"', 1)[0].split()
+        for pkg in ("python3-capstone", "sleuthkit", "smartmontools", "nvme-cli"):
+            self.assertIn(pkg, pkgs)
+        mask = next(line for line in text.splitlines() if "systemctl mask smartmontools.service" in line).split()
+        self.assertIn("smartd.service", mask)
+        self.assertIn("nvmefc-boot-connections.service", mask)
+        self.assertLess(text.index("systemctl disable smartmontools.service"), text.index("systemctl mask smartmontools.service"))
+        self.assertIn("in_chroot python3 -c 'import capstone'", text)
+
     def test_shell_syntax(self):
         for path in ("assets/xfce/booto-desktop", "assets/xfce/xinitrc", "assets/xfce/booto-reports",
                      "scripts/build_iso.sh"):

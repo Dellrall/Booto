@@ -78,8 +78,9 @@ install -m 755 "${ROOTFS_DIR}/tmp/booto-src/bin/booto" "${ROOTFS_DIR}/usr/local/
 rm -rf "${ROOTFS_DIR}/tmp/booto-src"
 in_chroot apt-get -y purge ${BUILD_DEPS}
 in_chroot apt-get -y --purge autoremove
-# Default boot mode: a minimal XFCE desktop running booto-gui. No recommends: they pull in automounters.
-DESKTOP_PKGS="xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-video-vesa xserver-xorg-input-libinput xinit x11-xserver-utils dbus-x11 xfwm4 xfce4-panel xfce4-session xfce4-settings xfdesktop4 xfce4-terminal thunar mousepad adwaita-icon-theme gnome-themes-extra fonts-dejavu-core python3-gi gir1.2-gtk-3.0"
+# Default boot mode: a minimal XFCE desktop running booto-gui, plus the inspector's disassembler and the
+# examiner's disk tools (Sleuth Kit, SMART, NVMe). No recommends: they pull in automounters.
+DESKTOP_PKGS="xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-video-vesa xserver-xorg-input-libinput xinit x11-xserver-utils dbus-x11 xfwm4 xfce4-panel xfce4-session xfce4-settings xfdesktop4 xfce4-terminal thunar mousepad adwaita-icon-theme gnome-themes-extra fonts-dejavu-core python3-gi gir1.2-gtk-3.0 python3-capstone sleuthkit smartmontools nvme-cli"
 in_chroot apt-get install -y --no-install-recommends ${DESKTOP_PKGS}
 # Forensic gate: an automounter would mount a suspect partition the moment the desktop sees it.
 for bad in udisks2 gvfs gvfs-daemons gvfs-backends thunar-volman; do
@@ -99,6 +100,7 @@ install -m 644 "${REPO_ROOT}/assets/plymouth/logo.png" "${ROOTFS_DIR}/usr/local/
 install -m 755 "${REPO_ROOT}/assets/xfce/booto-desktop" "${REPO_ROOT}/assets/xfce/booto-reports" "${ROOTFS_DIR}/usr/local/bin/"
 in_chroot python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' ||
     { echo "[-] Error: GTK 3 for Python does not load in the live system."; exit 1; }
+in_chroot python3 -c 'import capstone' || { echo "[-] Error: capstone for Python does not load in the live system."; exit 1; }
 in_chroot /usr/local/bin/booto-gui --help > /dev/null || { echo "[-] Error: booto-gui does not start."; exit 1; }
 in_chroot /usr/local/bin/booto-splash --help > /dev/null || { echo "[-] Error: booto-splash does not start."; exit 1; }
 # Secure Boot: Debian's shim (signed by Microsoft) loads Debian's signed GRUB, which checks Debian's signed kernel.
@@ -114,7 +116,8 @@ fi
 # Every program booto runs at scan time (grep execlp/execvp in src/ when adding one).
 # Then everything the desktop session runs (assets/xfce).
 for tool in bash cryptsetup vgchange lvs pvs xz gzip zstd lz4 bzip2 flashrom systemctl man vi nano sgdisk partx wipefs mkfs.ext4 udevadm \
-            booto-gui booto-splash booto-desktop booto-reports startx Xorg xsetroot xrandr xfconf-query dbus-launch startxfce4 thunar xfce4-terminal; do
+            booto-gui booto-splash booto-desktop booto-reports startx Xorg xsetroot xrandr xfconf-query dbus-launch startxfce4 thunar xfce4-terminal \
+            mactime smartctl nvme; do
     in_chroot sh -c "command -v ${tool}" > /dev/null || { echo "[-] Error: live system lacks ${tool}."; exit 1; }
 done
 # Unmount before the rootfs is squashed, or the host's /proc, /sys and /dev end up in the image.
@@ -146,6 +149,10 @@ rm -f "${ROOTFS_DIR}"/usr/share/initramfs-tools/hooks/lvm2 "${ROOTFS_DIR}"/usr/s
 chroot "${ROOTFS_DIR}" systemctl mask lvm2-monitor.service lvm2-lvmpolld.socket
 # Timers that write to or snapshot mounted filesystems (e2scrub on LVM, fstrim) or fetch from the net.
 chroot "${ROOTFS_DIR}" systemctl mask e2scrub_all.timer e2scrub_reap.service fstrim.timer apt-daily.timer apt-daily-upgrade.timer man-db.timer
+# smartd polls every disk on boot and nvmefc-boot-connections attaches NVMe-over-FC disks: no daemon touches a
+# suspect disk. Disable first: the enabled smartd.service alias symlink makes masking that name fail.
+chroot "${ROOTFS_DIR}" systemctl disable smartmontools.service
+chroot "${ROOTFS_DIR}" systemctl mask smartmontools.service smartd.service nvmefc-boot-connections.service
 # gpm passes the mouse to the text console, which forwards it to the TUI as X10 reports
 chroot "${ROOTFS_DIR}" systemctl enable gpm.service
 # Boot splash between GRUB and the TUI; getty@tty1 waits for plymouth to quit, so Booto starts on a clean screen.
