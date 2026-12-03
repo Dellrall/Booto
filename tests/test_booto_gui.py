@@ -359,6 +359,41 @@ class ExportTests(unittest.TestCase):
             self.assertIn("seal does NOT match", dict(core.export_report(src, "C1", dst))["case_C1.json"])
             self.assertTrue(core.verify_seal(os.path.join(dst, "case_C1.md")))
 
+    def test_export_includes_inspect_and_blocks_key_mismatch(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            self.make_case(src)
+            ip = os.path.join(src, "case_C1_inspect.json")
+            with open(ip, "w") as f:
+                f.write('{"path":"/tmp/x","format":"ELF64"}')
+            with open(ip + ".sha256", "w") as f:
+                f.write("%s  %s\n" % (core.sha256_file(ip), os.path.basename(ip)))
+            for s in (".json.sig", ".md.sig", "_inspect.json.sig"):
+                with open(os.path.join(src, "case_C1" + s), "wb") as f:
+                    f.write(b"\x11" * 64)
+            with open(os.path.join(src, "booto_report_key.pub"), "w") as f:
+                f.write("KEY-A\n")
+
+            res = dict(core.export_report(src, "C1", dst))
+            self.assertEqual(res["case_C1_inspect.json"], "saved")
+            self.assertEqual(res["case_C1_inspect.json.sha256"], "saved")
+            self.assertEqual(res["case_C1_inspect.json.sig"], "saved")
+            self.assertTrue(os.path.isfile(os.path.join(dst, "case_C1_inspect.json")))
+
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            self.make_case(src)
+            for s in (".json.sig", ".md.sig"):
+                with open(os.path.join(src, "case_C1" + s), "wb") as f:
+                    f.write(b"\x22" * 64)
+            with open(os.path.join(src, "booto_report_key.pub"), "w") as f:
+                f.write("KEY-EPHEMERAL\n")
+            with open(os.path.join(dst, "booto_report_key.pub"), "w") as f:
+                f.write("KEY-USB\n")
+            res = dict(core.export_report(src, "C1", dst))
+            self.assertEqual(res["case_C1.json"], "saved")
+            self.assertIn("different report key", res["case_C1.json.sig"])
+            self.assertIn("different report key", res["case_C1.md.sig"])
+            self.assertFalse(os.path.exists(os.path.join(dst, "case_C1.json.sig")))
+
     def test_default_dir(self):
         self.assertEqual(core.default_export_dir("/r"), "/r")
         with tempfile.TemporaryDirectory() as d:

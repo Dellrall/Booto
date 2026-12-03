@@ -735,8 +735,11 @@ booto_error_t disk_mount_ro(const char *dev_path, const char *mount_point, const
     unsigned long flags = MS_RDONLY | MS_NODEV | MS_NOEXEC | MS_NOSUID;
 
     // If specific filesystem requested
+    bool want_ntfs = false;
     if (fs_type && strlen(fs_type) > 0 && strcmp(fs_type, "unknown") != 0) {
-        if (mount(full_dev, mount_point, fs_type, flags, fs_noreplay_opts(fs_type)) == 0) {
+        want_ntfs = strcmp(fs_type, "ntfs") == 0 || strcmp(fs_type, "ntfs3") == 0 || strcmp(fs_type, "ntfs-3g") == 0;
+        if (strcmp(fs_type, "ntfs-3g") != 0 &&
+            mount(full_dev, mount_point, fs_type, flags, fs_noreplay_opts(fs_type)) == 0) {
             LOG_INFO("Successfully mounted %s at %s (%s) strictly READ-ONLY", full_dev, mount_point, fs_type);
             return BOOTO_OK;
         }
@@ -750,7 +753,8 @@ booto_error_t disk_mount_ro(const char *dev_path, const char *mount_point, const
     // Keep the kernel's error for the filesystem the superblock names: the last candidate's errno says nothing.
     char probed[32] = "";
     if (disk_probe_fs_magic(full_dev, probed, sizeof(probed), NULL, 0) != BOOTO_OK) probed[0] = '\0';
-    if (strcmp(probed, "ntfs") == 0) snprintf(probed, sizeof(probed), "ntfs3");
+    bool probed_ntfs = strcmp(probed, "ntfs") == 0;
+    if (probed_ntfs) snprintf(probed, sizeof(probed), "ntfs3");
     int probed_errno = 0;
     for (size_t i = 0; i < num_fs; i++) {
         if (mount(full_dev, mount_point, candidate_fs[i], flags, fs_noreplay_opts(candidate_fs[i])) == 0) {
@@ -758,6 +762,18 @@ booto_error_t disk_mount_ro(const char *dev_path, const char *mount_point, const
             return BOOTO_OK;
         }
         if (strcmp(candidate_fs[i], probed) == 0) probed_errno = errno;
+    }
+
+    // Debian 12's kernel disables CONFIG_NTFS3_FS (ENODEV): fall back to FUSE ntfs-3g strictly read-only.
+    // BLKROSET is already active on full_dev, and norecover refuses journal replay even on dirty volumes.
+    if (probed_ntfs || want_ntfs) {
+        const char *const argv[] = {"ntfs-3g", "-o", "ro,nodev,noexec,nosuid,norecover", full_dev, mount_point, NULL};
+        int status = -1;
+        if (disk_exec_argv(argv, NULL, 0, &status) == BOOTO_OK && status == 0) {
+            LOG_INFO("Successfully mounted %s at %s (ntfs-3g) strictly READ-ONLY", full_dev, mount_point);
+            return BOOTO_OK;
+        }
+        if (status != 127 && probed_errno == ENODEV) probed_errno = EIO;
     }
 
     // If all fail, the disk is an unformatted or raw partition table (e.g. fresh VM disk)

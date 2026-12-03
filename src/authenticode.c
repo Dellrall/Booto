@@ -154,7 +154,7 @@ static void each_sig(const uint8_t *buf, const pe_efi_info_t *info, bool (*fn)(P
                 X509_ATTRIBUTE *attr = sk_X509_ATTRIBUTE_value(attrs, a);
                 if (!oid_is(X509_ATTRIBUTE_get0_object(attr), SPC_NESTED_SIGNATURE_OID)) continue;
                 for (int v = 0; !stop && v < X509_ATTRIBUTE_count(attr) && sigs < AUTHENTICODE_MAX_SIGS; v++) {
-                    ASN1_TYPE *t = X509_ATTRIBUTE_get0_type(attr, v);
+                    const ASN1_TYPE *t = X509_ATTRIBUTE_get0_type(attr, v);
                     if (!t || t->type != V_ASN1_SEQUENCE) continue;
                     const unsigned char *nd = ASN1_STRING_get0_data(t->value.sequence);
                     PKCS7 *nested = d2i_PKCS7(NULL, &nd, ASN1_STRING_length(t->value.sequence));

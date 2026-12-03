@@ -1068,13 +1068,18 @@ def evidence_engine_rows(report):
 # ---------- export ----------
 
 REPORT_SUFFIXES = (".json", ".json.sha256", ".json.sig", ".md", ".md.sha256", ".md.sig")
+INSPECT_SUFFIXES = ("_inspect.json", "_inspect.json.sha256", "_inspect.json.sig")
 
 
 def report_files(report_dir, case_id):
-    """[(file name, exists)] for every file a sealed case report can have, plus the public key."""
+    """[(file name, exists)] for every file a sealed case report can have, plus optional inspect & public key."""
     if not is_safe_case_id(case_id):
         raise ValueError("unsafe case ID")
-    names = ["case_%s%s" % (case_id, s) for s in REPORT_SUFFIXES] + ["booto_report_key.pub"]
+    names = ["case_%s%s" % (case_id, s) for s in REPORT_SUFFIXES]
+    inspect_names = ["case_%s%s" % (case_id, s) for s in INSPECT_SUFFIXES]
+    if any(os.path.isfile(os.path.join(report_dir, n)) for n in inspect_names):
+        names += inspect_names
+    names.append("booto_report_key.pub")
     return [(n, os.path.isfile(os.path.join(report_dir, n))) for n in names]
 
 
@@ -1100,12 +1105,18 @@ def export_report(src_dir, case_id, dest_dir):
     os.makedirs(dest_dir, exist_ok=True)
     out = []
     dst_hashes = {}
+    src_pub = os.path.join(src_dir, "booto_report_key.pub")
+    dst_pub = os.path.join(dest_dir, "booto_report_key.pub")
+    key_mismatch = os.path.isfile(src_pub) and os.path.isfile(dst_pub) and sha256_file(src_pub) != sha256_file(dst_pub)
     for name, exists in report_files(src_dir, case_id):
         if not exists:
             if name.endswith(".sig"):
                 out.append((name, "not signed (no report key)"))
             elif not name.endswith(".pub"):
                 out.append((name, "missing"))
+            continue
+        if key_mismatch and name.endswith(".sig"):
+            out.append((name, "NOT copied: signed by a different report key"))
             continue
         src, dst = os.path.join(src_dir, name), os.path.join(dest_dir, name)
         try:

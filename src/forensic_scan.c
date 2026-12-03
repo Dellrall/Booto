@@ -572,6 +572,35 @@ static void check_bcd(forensic_scan_report_t *out, quarantine_t *q) {
     }
 }
 
+/* True when <base>/<child> is a real directory (not a symlink). */
+static bool is_real_dir(const char *base, const char *child) {
+    char p[512];
+    struct stat st;
+    int n = snprintf(p, sizeof(p), "%s/%s", base, child);
+    return n > 0 && (size_t)n < sizeof(p) && lstat(p, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* Fedora (root/), Ubuntu/Arch (@/), and Debian (@rootfs/) place the Linux root in a Btrfs subvolume.
+ * When a mounted top-level lacks etc/usr/Windows but contains one of those real subdirectories with
+ * etc/ or usr/ inside, descend into it so LKM, Preload, and Package engines see the real OS root. */
+static bool resolve_btrfs_subvol_root(const char *base, char *out, size_t out_size) {
+    if (is_real_dir(base, "etc") || is_real_dir(base, "usr") ||
+        is_real_dir(base, "Windows") || is_real_dir(base, "WINDOWS") || is_real_dir(base, "windows"))
+        return false;
+    static const char *const subvols[] = {"root", "@", "@rootfs"};
+    for (size_t i = 0; i < sizeof(subvols) / sizeof(subvols[0]); i++) {
+        if (!is_real_dir(base, subvols[i])) continue;
+        char cand[256];
+        int n = snprintf(cand, sizeof(cand), "%s/%s", base, subvols[i]);
+        if (n <= 0 || (size_t)n >= sizeof(cand)) continue;
+        if (!is_real_dir(cand, "etc") && !is_real_dir(cand, "usr")) continue;
+        snprintf(out, out_size, "%s", cand);
+        LOG_INFO("Detected Btrfs root subvolume '%s' -> %s", subvols[i], out);
+        return true;
+    }
+    return false;
+}
+
 booto_error_t forensic_scan_run(const char *target_dev, const char *rootfs_dir, const bool *enabled,
                                 const char *quarantine_dir, forensic_scan_progress_cb cb, void *user,
                                 forensic_scan_report_t *out) {
@@ -601,11 +630,18 @@ booto_error_t forensic_scan_run(const char *target_dev, const char *rootfs_dir, 
         snprintf(rootfs_note, sizeof(rootfs_note), "rootfs not mounted: %s", err_name(out->mount_err));
     if (!out->mounted && strcmp(fs, "BitLocker") == 0)
         snprintf(rootfs_note, sizeof(rootfs_note), "BitLocker volume: locked, not scanned (F3 unlocks)");
+    else if (!out->mounted && strcmp(fs, "ntfs") == 0 && mount_errno == ENODEV)
+        snprintf(rootfs_note, sizeof(rootfs_note), "NTFS not mounted (no ntfs3 kernel driver or ntfs-3g installed)");
     else if (!out->mounted && strcmp(fs, "ntfs") == 0 && mount_errno)
         // ntfs3 refuses a volume left dirty by Fast Startup or hibernation, even read-only.
         snprintf(rootfs_note, sizeof(rootfs_note), "NTFS not mounted (%.24s): turn off Windows Fast Startup, shut down fully",
                  strerror(mount_errno));
     bool have_root = (out->mount_err == BOOTO_OK);
+    if (have_root && (strcmp(fs, "btrfs") == 0 || rootfs_dir)) {
+        char subroot[sizeof(out->scan_root)];
+        if (resolve_btrfs_subvol_root(out->scan_root, subroot, sizeof(subroot)))
+            snprintf(out->scan_root, sizeof(out->scan_root), "%s", subroot);
+    }
     bool windows = have_root && winboot_is_windows_root(out->scan_root);
     static const char WIN_NOTE[] = "Windows install: Linux engine does not apply";
     const char *root = out->scan_root;
@@ -679,7 +715,7 @@ booto_error_t forensic_scan_run(const char *target_dev, const char *rootfs_dir, 
         } else {
             booto_error_t e = pkg_integrity_scan_rootfs(root, &out->pkg);
             if (e == BOOTO_ERR_NOT_FOUND) {
-                set_status(out, SCAN_MOD_PKG, SCAN_STATUS_SKIPPED, BOOTO_OK, "no dpkg or pacman database");
+                set_status(out, SCAN_MOD_PKG, SCAN_STATUS_SKIPPED, BOOTO_OK, "no dpkg, pacman or rpm database");
             } else if (e == BOOTO_OK) {
                 for (int i = 0; i < out->pkg.threats_detected && i < MAX_PKG_THREATS; i++) {
                     snprintf(path, sizeof(path), "%.256s%.255s", root, out->pkg.findings[i].file_path);
@@ -829,9 +865,17 @@ void forensic_scan_fill_case_summary(const forensic_scan_report_t *r, const char
     snprintf(sum->target_fs, sizeof(sum->target_fs), "%s", r->target_fs[0] ? r->target_fs : "unknown");
     sum->scan = r;
     if (r->target_dev[0]) {
-        disk_attr(r->target_dev, "model", 0, sum->target_model, sizeof(sum->target_model));
-        disk_attr(r->target_dev, "serial", 0, sum->target_serial, sizeof(sum->target_serial));  // NVMe
-        if (!sum->target_serial[0]) disk_attr(r->target_dev, "vpd_pg80", 4, sum->target_serial, sizeof(sum->target_serial));
+        const char *phys = r->target_dev;
+        char parent[128];
+        disk_attr(phys, "model", 0, sum->target_model, sizeof(sum->target_model));
+        disk_attr(phys, "serial", 0, sum->target_serial, sizeof(sum->target_serial));  // NVMe
+        if (!sum->target_serial[0]) disk_attr(phys, "vpd_pg80", 4, sum->target_serial, sizeof(sum->target_serial));
+        if (!sum->target_model[0] && !sum->target_serial[0] &&
+            disk_partition_parent(r->target_dev, parent, sizeof(parent)) == BOOTO_OK) {
+            disk_attr(parent, "model", 0, sum->target_model, sizeof(sum->target_model));
+            disk_attr(parent, "serial", 0, sum->target_serial, sizeof(sum->target_serial));
+            if (!sum->target_serial[0]) disk_attr(parent, "vpd_pg80", 4, sum->target_serial, sizeof(sum->target_serial));
+        }
     }
 
     if (have_time) strftime(sum->timestamp, sizeof(sum->timestamp), "%Y-%m-%d %H:%M:%S UTC", &tm_utc);

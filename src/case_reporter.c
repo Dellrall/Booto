@@ -83,13 +83,40 @@ static booto_error_t finish_report(FILE *fp, const char *filename) {
 }
 
 static char g_key_dir[256] = DEFAULT_PERSISTENCE_MOUNT "/keys";
+static char g_mountinfo_path[256] = "/proc/self/mountinfo";
+static char g_key_mountpoint[256] = DEFAULT_PERSISTENCE_MOUNT;
 
 void case_report_set_key_dir(const char *dir) {
     snprintf(g_key_dir, sizeof(g_key_dir), "%s", dir ? dir : DEFAULT_PERSISTENCE_MOUNT "/keys");
+    snprintf(g_key_mountpoint, sizeof(g_key_mountpoint), "%s", dir ? "" : DEFAULT_PERSISTENCE_MOUNT);
+}
+
+void case_report_set_mount_check(const char *mountinfo_path, const char *mountpoint) {
+    snprintf(g_mountinfo_path, sizeof(g_mountinfo_path), "%s",
+             mountinfo_path ? mountinfo_path : "/proc/self/mountinfo");
+    snprintf(g_key_mountpoint, sizeof(g_key_mountpoint), "%s",
+             mountpoint ? mountpoint : DEFAULT_PERSISTENCE_MOUNT);
+}
+
+static bool mountpoint_is_mounted(const char *mountinfo_path, const char *want) {
+    if (!want || !want[0]) return true;
+    FILE *f = fopen(mountinfo_path, "re");
+    if (!f) return false;
+    char line[1024], mnt[512];
+    bool found = false;
+    while (!found && fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%*u %*u %*u:%*u %*s %511s", mnt) == 1 && strcmp(mnt, want) == 0)
+            found = true;
+    }
+    fclose(f);
+    return found;
 }
 
 // The USB's Ed25519 report key, made on first use. Kept outside the cases folder so sharing reports never leaks it.
 static EVP_PKEY *report_key(void) {
+    // On the live ISO, /persistence exists as an empty directory in RAM even when BOOTO_DATA is unmounted:
+    // never generate an ephemeral RAM key that will fail verification against the USB's booto_report_key.pub.
+    if (g_key_mountpoint[0] && !mountpoint_is_mounted(g_mountinfo_path, g_key_mountpoint)) return NULL;
     char path[300];
     snprintf(path, sizeof(path), "%.255s/report_ed25519.pem", g_key_dir);
     FILE *fp = fopen(path, "r");
