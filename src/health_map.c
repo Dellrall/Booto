@@ -270,7 +270,10 @@ int health_map_ram_scan(uint64_t mib, unsigned ncells, const char *meminfo, cons
             munmap(p, (size_t)c->length);
             c->ms = now_ms() - t0;
         }
-        c->status = c->bad ? HM_DEAD : c->ms >= HEALTH_MAP_SLOW_MS ? HM_SLOW : HM_OK;
+        /* Scale slow threshold with tested slice size (~25 ms/MiB across 5 pattern passes, min 50 ms). */
+        double slow_ms = (double)c->length / (1024.0 * 1024.0) * 25.0;
+        if (slow_ms < HEALTH_MAP_SLOW_MS) slow_ms = HEALTH_MAP_SLOW_MS;
+        c->status = c->bad ? HM_DEAD : c->ms >= slow_ms ? HM_SLOW : HM_OK;
         m->count[c->status]++;
         m->errors += c->bad;
     }
