@@ -9,6 +9,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -17,6 +18,7 @@ extern "C" {
 #define DEFAULT_PERSISTENCE_MOUNT "/persistence"
 #define PERSISTENCE_MAPPER_NAME   "booto_persistence"
 #define PERSISTENCE_PART_LABEL    "BOOTO_DATA"
+#define PERSISTENCE_RAM_CASES_DIR "/tmp/booto-cases" /* reported to booto-gui while storage is locked */
 
 typedef enum {
     PERSISTENCE_STATE_ABSENT = 0,    /**< No persistence partition detected */
@@ -82,6 +84,20 @@ booto_error_t persistence_unlock(persistence_mgr_t *mgr, const char *passphrase)
  *         BOOTO_ERR_IO if unmount/close fails (state stays UNLOCKED).
  */
 booto_error_t persistence_lock(persistence_mgr_t *mgr);
+
+/**
+ * @brief True when DEFAULT_PERSISTENCE_MOUNT is mounted from dev_path or the booto_persistence LUKS mapper,
+ *        e.g. by an earlier `booto --storage-unlock` in another process.
+ * @param mountinfo_path Normally "/proc/self/mountinfo".
+ */
+bool persistence_mounted(const char *mountinfo_path, const char *dev_path);
+
+/**
+ * @brief Write the storage state as one JSON object and a newline, for --storage-status and booto-gui:
+ *        {"state":"unlocked"|"locked"|"unavailable","dev","encrypted","mount_point","cases_dir","can_create"}.
+ * @param can_create The caller's check that booto-storage can make a BOOTO_DATA partition here.
+ */
+void persistence_write_status_json(FILE *fp, const persistence_mgr_t *mgr, bool can_create);
 
 /**
  * @brief Check if persistence is currently unlocked and ready for writes.

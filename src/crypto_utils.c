@@ -315,3 +315,30 @@ double entropy_bits(const size_t hist[256], size_t n) {
     }
     return log2_nolibm((double)n) - weighted / (double)n;
 }
+
+/* Length of the well-formed UTF-8 sequence at p (2-4), or 0. */
+static int utf8_len(const unsigned char *p) {
+    unsigned char c = p[0], lo = 0x80, hi = 0xBF;
+    int n = (c >= 0xC2 && c <= 0xDF) ? 2 : (c >= 0xE0 && c <= 0xEF) ? 3 : (c >= 0xF0 && c <= 0xF4) ? 4 : 0;
+    if (c == 0xE0) lo = 0xA0;      /* no overlong forms */
+    else if (c == 0xED) hi = 0x9F; /* no surrogates */
+    else if (c == 0xF0) lo = 0x90;
+    else if (c == 0xF4) hi = 0x8F; /* nothing past U+10FFFF */
+    if (n == 0 || p[1] < lo || p[1] > hi) return 0;
+    for (int i = 2; i < n; i++)
+        if (p[i] < 0x80 || p[i] > 0xBF) return 0;
+    return n;
+}
+
+void json_write_string(FILE *fp, const char *s) {
+    fputc('"', fp);
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        int n;
+        if (*p == '"' || *p == '\\') fprintf(fp, "\\%c", *p);
+        else if (*p < 0x20 || *p == 0x7F) fprintf(fp, "\\u%04x", *p);
+        else if (*p < 0x80) fputc(*p, fp);
+        else if ((n = utf8_len(p)) > 0) p += fwrite(p, 1, (size_t)n, fp) - 1;
+        else fputs("\\ufffd", fp);
+    }
+    fputc('"', fp);
+}

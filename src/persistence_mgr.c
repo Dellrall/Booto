@@ -12,6 +12,7 @@
 #include "persistence_mgr.h"
 #include "disk_mount.h"
 #include "logger.h"
+#include "crypto_utils.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -58,22 +59,40 @@ static bool uevent_value(const char *path, const char *key, char *out, size_t ou
     return found;
 }
 
+/* Finds mount point want in mountinfo: its major:minor into devnum and its mount source into src (may be NULL).
+ * Returns BOOTO_OK, BOOTO_ERR_NOT_FOUND, or BOOTO_ERR_IO when mountinfo is unreadable. */
+static booto_error_t mountinfo_find(const char *mountinfo_path, const char *want, char devnum[32], char src[256]) {
+    FILE *f = fopen(mountinfo_path, "re");
+    if (!f) return BOOTO_ERR_IO;
+    char line[1024], mnt[512];
+    unsigned maj, min;
+    booto_error_t ret = BOOTO_ERR_NOT_FOUND;
+    while (ret != BOOTO_OK && fgets(line, sizeof(line), f)) {
+        /* mountinfo: id parent major:minor root mountpoint options [optional...] - fstype source superopts */
+        if (sscanf(line, "%*u %*u %u:%u %*s %511s", &maj, &min, mnt) != 3 || strcmp(mnt, want) != 0) continue;
+        snprintf(devnum, 32, "%u:%u", maj, min);
+        const char *sep = strstr(line, " - ");
+        if (src && (!sep || sscanf(sep, " - %*s %255s", src) != 1)) src[0] = '\0';
+        ret = BOOTO_OK;
+    }
+    fclose(f);
+    return ret;
+}
+
+bool persistence_mounted(const char *mountinfo_path, const char *dev_path) {
+    char devnum[32], src[256];
+    if (!mountinfo_path || !dev_path || !dev_path[0] ||
+        mountinfo_find(mountinfo_path, DEFAULT_PERSISTENCE_MOUNT, devnum, src) != BOOTO_OK)
+        return false;
+    return strcmp(src, dev_path) == 0 || strcmp(src, "/dev/mapper/" PERSISTENCE_MAPPER_NAME) == 0;
+}
+
 booto_error_t persistence_find_boot_disk(const char *mountinfo_path, const char *sysfs_root, char *disk, size_t len) {
     if (!mountinfo_path || !sysfs_root || !disk || len < PATH_MAX) return BOOTO_ERR_INVALID_ARG;
 
-    FILE *f = fopen(mountinfo_path, "re");
-    if (!f) return BOOTO_ERR_IO;
-    char line[1024], mnt[512], devnum[32] = "";
-    unsigned maj, min;
-    while (fgets(line, sizeof(line), f)) {
-        /* mountinfo: id parent major:minor root mountpoint ... */
-        if (sscanf(line, "%*u %*u %u:%u %*s %511s", &maj, &min, mnt) == 3 && strcmp(mnt, LIVE_MEDIUM_MOUNT) == 0) {
-            snprintf(devnum, sizeof(devnum), "%u:%u", maj, min);
-            break;
-        }
-    }
-    fclose(f);
-    if (!devnum[0]) return BOOTO_ERR_NOT_FOUND;
+    char devnum[32];
+    booto_error_t found = mountinfo_find(mountinfo_path, LIVE_MEDIUM_MOUNT, devnum, NULL);
+    if (found != BOOTO_OK) return found;
 
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/dev/block/%s", sysfs_root, devnum);
@@ -127,6 +146,14 @@ static bool has_luks_header(const char *dev) {
     return n != (ssize_t)sizeof(magic) || memcmp(magic, "LUKS\xba\xbe", sizeof(magic)) == 0;
 }
 
+static void fill_usage(persistence_mgr_t *mgr) {
+    struct statvfs vfs;
+    if (statvfs(DEFAULT_PERSISTENCE_MOUNT, &vfs) == 0) {
+        mgr->total_bytes = (uint64_t)vfs.f_blocks * (uint64_t)vfs.f_frsize;
+        mgr->free_bytes = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
+    }
+}
+
 booto_error_t persistence_init(persistence_mgr_t *mgr, const char *preferred_dev) {
     if (!mgr) return BOOTO_ERR_INVALID_ARG;
     memset(mgr, 0, sizeof(*mgr));
@@ -151,6 +178,11 @@ booto_error_t persistence_init(persistence_mgr_t *mgr, const char *preferred_dev
     mgr->state = PERSISTENCE_STATE_LOCKED;
     mgr->encrypted = has_luks_header(mgr->dev_path);
     LOG_INFO("Report storage found on %s (%s)", mgr->dev_path, mgr->encrypted ? "encrypted" : "no passphrase");
+    /* Unlocked earlier by another process (booto --storage-unlock, a previous TUI run): report it as such. */
+    if (persistence_mounted("/proc/self/mountinfo", mgr->dev_path)) {
+        mgr->state = PERSISTENCE_STATE_UNLOCKED;
+        fill_usage(mgr);
+    }
     return BOOTO_OK;
 }
 
@@ -208,12 +240,7 @@ booto_error_t persistence_unlock(persistence_mgr_t *mgr, const char *passphrase)
         LOG_WARN("Persistence subdirectories missing or unsafe under %s", DEFAULT_PERSISTENCE_MOUNT);
     }
 
-    struct statvfs vfs;
-    if (statvfs(DEFAULT_PERSISTENCE_MOUNT, &vfs) == 0) {
-        mgr->total_bytes = (uint64_t)vfs.f_blocks * (uint64_t)vfs.f_frsize;
-        mgr->free_bytes = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
-    }
-
+    fill_usage(mgr);
     mgr->state = PERSISTENCE_STATE_UNLOCKED;
     LOG_INFO("Persistence volume mounted at %s", DEFAULT_PERSISTENCE_MOUNT);
     return BOOTO_OK;
@@ -221,7 +248,11 @@ booto_error_t persistence_unlock(persistence_mgr_t *mgr, const char *passphrase)
 
 booto_error_t persistence_lock(persistence_mgr_t *mgr) {
     if (!mgr) return BOOTO_ERR_INVALID_ARG;
-    if (mgr->state != PERSISTENCE_STATE_UNLOCKED) return BOOTO_OK;
+    if (mgr->state != PERSISTENCE_STATE_UNLOCKED) {
+        /* A mapper left open without its mount (an unlock killed midway) still exposes the decrypted volume. */
+        if (access("/dev/mapper/" PERSISTENCE_MAPPER_NAME, F_OK) == 0) close_mapper();
+        return BOOTO_OK;
+    }
 
     LOG_INFO("Locking persistence volume...");
 
@@ -248,4 +279,16 @@ booto_error_t persistence_lock(persistence_mgr_t *mgr) {
     mgr->state = PERSISTENCE_STATE_LOCKED;
     LOG_INFO("Persistence volume cleanly detached and locked (Amnesic Mode restored)");
     return BOOTO_OK;
+}
+
+void persistence_write_status_json(FILE *fp, const persistence_mgr_t *mgr, bool can_create) {
+    bool open = persistence_is_unlocked(mgr);
+    const char *state = open ? "unlocked" : mgr->state == PERSISTENCE_STATE_LOCKED ? "locked" : "unavailable";
+    fprintf(fp, "{\"state\":\"%s\",\"dev\":", state);
+    json_write_string(fp, mgr->dev_path);
+    fprintf(fp, ",\"encrypted\":%s,\"mount_point\":", mgr->state != PERSISTENCE_STATE_ABSENT && mgr->encrypted ? "true" : "false");
+    json_write_string(fp, open ? mgr->mount_path : "");
+    fputs(",\"cases_dir\":", fp);
+    json_write_string(fp, open ? mgr->cases_dir : PERSISTENCE_RAM_CASES_DIR);
+    fprintf(fp, ",\"can_create\":%s}\n", can_create ? "true" : "false");
 }
