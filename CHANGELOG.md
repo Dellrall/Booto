@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.1] - 2026-12-03
+
 ### Changed
 - Live ISO size & boot speed: switched SquashFS to zstd (`-Xcompression-level 19`, default 128 KiB blocks for USB 2.0 scattered reads), raised initrd `COMPRESSLEVEL=19`, purged leaked GCC/toolchain build dependencies with a hard build gate, removed duplicate `/boot` kernel/initrd copies and apt lists/caches, trimmed non-English locales, third-party docs/man pages and oversized Adwaita icons, precompiled GUI bytecode, masked unused boot services (`console-setup`, `systemd-pstore`, `dpkg-db-backup.timer`, `systemd-journal-flush`) with volatile journald, lowered GRUB timeout to 3 s, shrank the EFI boot image to 8 MiB, set `NO_AT_BRIDGE=1` in X, and capped LUKS persistence Argon2id PBKDF memory to 256 MiB for faster unlock on low-RAM hosts.
 - C scan engine performance & binary size: backed SHA-256/MD5 hashing in `crypto_utils`, `pkg_integrity`, `disk_image`, and `inspect` with hardware-accelerated OpenSSL EVP + 64 KiB read buffers, replaced bit-by-bit CRC32 with a 256-entry table, unified ELF/PE inspection and uncompressed `.ko` inspection into single bounded reads (closing a symlink-following `fopen` in `inspect`), skipped redundant YARA scans on Microsoft-signed PEs (still enforcing rule load status), added an exact-case `lstat()` fast path for Windows NTFS lookups, replaced O(N²) loops in `baseline_compare()` and TUI finding counts, and enabled dead-section GC (`-ffunction-sections -fdata-sections -Wl,--gc-sections,--as-needed`).

@@ -229,6 +229,7 @@ Live network traffic and GPU telemetry are not on that list: with the suspect sy
 | **Stage 22.1** | `v1.13.1` | Real-Hardware Desktop & UEFI Polish: Dark XFCE Panel (`Adwaita-dark`), `booto-gui` Window Controls & 768p Sizing, Clearer Non-EFI Capsule Finding Title | **Completed** |
 | **Stage 22.2** | `v1.13.2` | Full TUI↔GUI Parity & Transition Splash: Persistent USB Storage (`BOOTO_DATA`), Binary Inspector (Map/Hex/Strings), Evidence & Forensic Tools in `booto-gui`, and Console + GTK 3 Transition Splash | **Completed** |
 | **Stage 23** | `v1.14.0` | Forensic Hex Viewer (Paging, Search & Live Data Inspector), Capstone Disassembly, PE/ELF Imports & Signer, Compare Reports, `mactime` Timeline Viewer, Read-Only SMART Disk Health & Full USB Storage Integration | **Completed** |
+| **Stage 23.1** | `v1.14.1` | Performance & Size Optimization: Shrunken zstd Live ISO & Faster Boot, OpenSSL EVP Hashing & LUT CRC32, Single-Read ELF/PE/LKM Inspection, Fast UEFI/Windows Paths, Vectorized Hex Viewer, Lazy Inspector Tabs, Streaming `mactime` & Leaner Splash | **Completed** |
 
 Releases tagged `-beta` are pre-releases: Booto has not yet been validated against real bootkits on real hardware.
 
