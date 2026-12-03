@@ -155,6 +155,18 @@ button.storage-unavailable label { color: #8b949e; }
 .ent-mid    { background-color: #1f4f8a; }
 .ent-high   { background-color: #d29922; }
 .ent-packed { background-color: #f85149; }
+.data-inspector {
+    background-color: #161d26;
+    border-top: 1px solid #253040;
+    padding: 6px 12px;
+}
+.disasm-banner {
+    background-color: #2b2210;
+    color: #d29922;
+    border: 1px solid #d29922;
+    border-radius: 8px;
+    padding: 8px 12px;
+}
 
 /* Compare Reports summary strip */
 .diff-strip { padding: 4px 0 8px 0; }

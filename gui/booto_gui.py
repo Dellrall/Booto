@@ -61,8 +61,14 @@ HELP_PAGES = (
               "click to enter its passphrase. <i>RAM Only</i>: reports are lost at shutdown unless you export "
               "them; click to create USB storage when the stick has room.\n\n"
               "<b>Inspect Captured Binary.</b> When a scan flags a file, Booto keeps its first 256 KiB. The button "
-              "under the finding opens it in the Binary Inspector: hashes, sections, an entropy map, hex and "
-              "strings."),
+              "under the finding opens it in the Binary Inspector: hashes, signer, sections, an entropy map, imports, "
+              "hex, disassembly and strings. The search button in the header (or <tt>booto-gui --inspect FILE</tt>) "
+              "opens any local file or disk image the same way.\n\n"
+              "<b>Hex viewer.</b> <i>Go to offset</i> takes decimal or <tt>0x</tt> hex and pages a large file 256 KiB "
+              "at a time through <tt>booto --inspect-file --inspect-offset</tt>. <i>Find</i> searches hex bytes "
+              "(<tt>55 aa</tt>) or ASCII text. The bar below the hex shows the byte under the cursor as u8, i8, "
+              "u16/u32/u64 little-endian and ASCII. Double-click a section or a string to jump to it in Hex. "
+              "<b>Disasm</b> decodes the captured bytes in memory with Capstone; nothing is run."),
     ("Verdicts", "<b><span foreground='#2ea043'>CLEAN</span></b>: every check that applies ran and found nothing.\n\n"
                  "<b><span foreground='#d29922'>SUSPICIOUS</span></b>: only MEDIUM or lower findings. Legitimate "
                  "setups (DKMS drivers, custom boot loaders) also cause these; check them with the owner.\n\n"
@@ -210,6 +216,8 @@ class BootoWindow(Gtk.ApplicationWindow):
         self.build_accels()
         self.show_all()
         GLib.idle_add(core.dismiss_splash)
+        if opts.inspect:
+            GLib.idle_add(self.on_inspect_local, opts.inspect)
         self.expert_btn.set_active(opts.expert)
         self.on_mode_toggled(None)
         self.refresh_report_view()
@@ -246,6 +254,9 @@ class BootoWindow(Gtk.ApplicationWindow):
         helpb = icon_button("help-browser-symbolic", "Help (F1)")
         helpb.connect("clicked", lambda *_: self.on_help())
         hb.pack_end(helpb)
+        insp = icon_button("system-search-symbolic", "Inspect local file or disk image (Hex / Map / Disasm)")
+        insp.connect("clicked", lambda *_: self.on_inspect_local())
+        hb.pack_end(insp)
         tui = Gtk.Button(label="Switch to TUI")
         tui.set_tooltip_text("Open the keyboard-driven text interface in a terminal")
         tui.connect("clicked", lambda *_: self.on_tui())
@@ -1055,7 +1066,7 @@ class BootoWindow(Gtk.ApplicationWindow):
                 b.connect("clicked", lambda *_: self.on_view_timeline())
                 btns.append(b)
         b = Gtk.Button(label="Inspect Local File...")
-        b.set_tooltip_text("Open any file in the Binary Inspector, read-only (--inspect-file)")
+        b.set_tooltip_text("Open any file or disk image in the Binary Inspector, read-only (--inspect-file)")
         b.connect("clicked", lambda *_: self.on_inspect_local())
         btns.append(b)
         b = Gtk.Button(label="Compare Reports...")
@@ -1136,8 +1147,9 @@ class BootoWindow(Gtk.ApplicationWindow):
         return path
 
     # ---------- binary inspector ----------
-    def on_inspect_local(self):
-        path = self.pick_path("Choose a file to inspect")
+    def on_inspect_local(self, path=None):
+        """--inspect, the header button and Case & Tools: booto reads the file the user named, read-only."""
+        path = path or self.pick_path("Choose a file or disk image to inspect")
         if not path:
             return
         try:
@@ -1146,122 +1158,15 @@ class BootoWindow(Gtk.ApplicationWindow):
             self.message("Cannot inspect file", str(e))
             return
 
-        def work():
-            r = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=120,
-                               cwd=core.booto_cwd(self.booto))
-            if r.returncode != 0:
-                err = r.stderr.decode(errors="replace").strip()[-600:]
-                raise core.BootoDataError(err or "booto exited with status %d" % r.returncode)
-            return core.parse_inspect(r.stdout)
-
         def done(res):
             if isinstance(res, Exception):
                 self.message("Cannot inspect file", str(res))
             else:
-                self.show_inspector(res)
-        in_thread(work, done)
+                self.show_inspector(res, os.path.abspath(path))
+        in_thread(lambda: run_inspect(self.booto, args), done)
 
-    def show_inspector(self, ins):
-        dlg = Gtk.Dialog(title="Binary Inspector: %s" % (os.path.basename(ins["path"]) or "sample"),
-                         transient_for=self, modal=True)
-        dlg.add_buttons("Close", Gtk.ResponseType.CLOSE)
-        dlg.set_default_size(960, 640)
-        nb = Gtk.Notebook()
-        nb.get_style_context().add_class("inspector")
-        nb.append_page(self.inspector_map(ins), Gtk.Label(label="Map"))
-        nb.append_page(self.inspector_hex(ins), Gtk.Label(label="Hex"))
-        nb.append_page(self.inspector_strings(ins), Gtk.Label(label="Strings"))
-        dlg.get_content_area().pack_start(nb, True, True, 0)
-        dlg.show_all()
-        dlg.run()
-        dlg.destroy()
-
-    def inspector_map(self, ins):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=12)
-        grid = Gtk.Grid(column_spacing=12, row_spacing=4)
-        size = "%s (%s hashed)" % (core.human_size(ins["file_size"]), core.human_size(ins["hashed_len"]))
-        for r, (key, value) in enumerate((("Path", ins["path"] or "-"), ("Format", ins["format"]), ("Size", size),
-                                          ("SHA-256", ins["sha256"] or "-"), ("MD5", ins["md5"] or "-"))):
-            grid.attach(label(key, css="muted"), 0, r, 1, 1)
-            v = label(value, css="mono", wrap=True, selectable=True)
-            v.set_hexpand(True)
-            grid.attach(v, 1, r, 1, 1)
-            if key in ("SHA-256", "MD5") and value != "-":
-                b = Gtk.Button(label="Copy")
-                b.connect("clicked", lambda _b, v=value: self.copy(v))
-                grid.attach(b, 2, r, 1, 1)
-        box.pack_start(grid, False, False, 0)
-
-        box.pack_start(label("Entropy of the first %s, one block per %s" % (
-            core.human_size(ins["sample_len"]), core.human_size(ins["block_size"])), css="heading"), False, False, 0)
-        if ins["block_entropy"]:
-            strip = Gtk.Box(spacing=1, homogeneous=True)
-            for i, bits in enumerate(ins["block_entropy"]):
-                level = core.entropy_level(bits)
-                cell = Gtk.Label()
-                cell.get_style_context().add_class("ent")
-                cell.get_style_context().add_class("ent-" + level)
-                cell.set_tooltip_text("0x%06x: %.2f bits/byte (%s)" % (i * ins["block_size"], bits, level))
-                strip.pack_start(cell, True, True, 0)
-            box.pack_start(strip, False, False, 0)
-            legend = Gtk.Box(spacing=6)
-            for level, text in (("low", "low (< 4)"), ("mid", "mixed (4-6)"), ("high", "code or compressed (6-7.2)"),
-                                ("packed", "packed or encrypted (> 7.2)")):
-                legend.pack_start(label(css="ent ent-key ent-" + level), False, False, 0)
-                legend.pack_start(label(text, css="muted"), False, False, 6)
-            box.pack_start(legend, False, False, 0)
-        else:
-            box.pack_start(label("No bytes captured.", css="muted"), False, False, 0)
-
-        box.pack_start(label("Sections and regions (%d of %d)" % (len(ins["regions"]), ins["regions_total"]),
-                             css="heading"), False, False, 0)
-        store = Gtk.ListStore(str, str, str, str, str, str, str)  # name, offset, size, exec, colour, entropy, colour
-        for reg in ins["regions"]:
-            store.append([reg["name"] or "-", "0x%08x" % reg["offset"], core.human_size(reg["size"]),
-                          "exec" if reg["exec"] else "", "#58a6ff", "%.2f" % reg["entropy"],
-                          ENTROPY_COLOURS[core.entropy_level(reg["entropy"])]])
-        box.pack_start(self.table(store, (("Name", 0, None), ("Offset", 1, None), ("Size", 2, None),
-                                          ("Exec", 3, 4), ("Entropy", 5, 6)), 160), True, True, 0)
-        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
-        sw.add(box)
-        return sw
-
-    def inspector_hex(self, ins):
-        tv = Gtk.TextView(editable=False, monospace=True, cursor_visible=False, left_margin=12, top_margin=8)
-        tv.get_style_context().add_class("log")
-        tv.get_buffer().set_text("\n".join(core.format_hex_lines(ins["data"])) or "No bytes captured.")
-        sw = Gtk.ScrolledWindow(vexpand=True)
-        sw.add(tv)
-        return sw
-
-    def inspector_strings(self, ins):
-        rows = core.extract_strings(ins["data"])
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
-        top = Gtk.Box(spacing=8)
-        search = Gtk.SearchEntry(placeholder_text="Filter strings")
-        top.pack_start(search, True, True, 0)
-        count = label(css="muted")
-        top.pack_end(count, False, False, 0)
-        box.pack_start(top, False, False, 0)
-        store = Gtk.ListStore(str, str)
-        tv = Gtk.TreeView(model=store)
-        for title, col in (("Offset", 0), ("String", 1)):
-            column = Gtk.TreeViewColumn(title, Gtk.CellRendererText(family="monospace"), text=col)
-            column.set_resizable(True)
-            tv.append_column(column)
-
-        def fill(*_):
-            shown = core.filter_strings(rows, search.get_text())
-            store.clear()
-            for off, text in shown:
-                store.append(["0x%08x" % off, text])
-            count.set_text("%d of %d strings (4+ printable characters)" % (len(shown), len(rows)))
-        search.connect("search-changed", fill)
-        fill()
-        sw = Gtk.ScrolledWindow(vexpand=True)
-        sw.add(tv)
-        box.pack_start(sw, True, True, 0)
-        return box
+    def show_inspector(self, ins, local_path=None):
+        Inspector(self, ins, local_path).run()
 
     # ---------- compare reports ----------
     def on_compare_reports(self):
@@ -1722,6 +1627,414 @@ class BootoWindow(Gtk.ApplicationWindow):
         return ok
 
 
+def run_inspect(booto, args):
+    """Run booto --inspect-file (off the GTK thread) and parse its JSON."""
+    r = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=120, cwd=core.booto_cwd(booto))
+    if r.returncode != 0:
+        err = r.stderr.decode(errors="replace").strip()[-600:]
+        raise core.BootoDataError(err or "booto exited with status %d" % r.returncode)
+    return core.parse_inspect(r.stdout)
+
+
+class Inspector:
+    """Binary Inspector: Map | Hex | Disasm | Strings over one 256 KiB sample, all decoded in memory.
+
+    local_path is a file the user picked (--inspect, Inspect Local File). Only then do other pages load, through
+    `booto --inspect-file <local_path> --inspect-offset <n>`; it is never taken from ins["path"], so a sample a
+    scan captured never makes anything read the suspect disk again.
+    """
+    MAP, HEX, DISASM, STRINGS = range(4)
+
+    def __init__(self, win, ins, local_path=None):
+        self.win, self.first, self.ins, self.local_path = win, ins, ins, local_path
+        self.matches, self.match_i, self.match_key = [], -1, None
+        self.dlg = Gtk.Dialog(title="Binary Inspector: %s" % (os.path.basename(ins["path"]) or "sample"),
+                              transient_for=win, modal=False)
+        self.dlg.add_buttons("Close", Gtk.ResponseType.CLOSE)
+        self.dlg.connect("response", lambda d, _r: d.destroy())
+        self.dlg.set_default_size(1020, 680)
+        self.nb = Gtk.Notebook()
+        self.nb.get_style_context().add_class("inspector")
+        for build, title in ((self.build_map, "Map"), (self.build_hex, "Hex"), (self.build_disasm, "Disasm"),
+                             (self.build_strings, "Strings")):
+            self.nb.append_page(build(), Gtk.Label(label=title))
+        self.dlg.get_content_area().pack_start(self.nb, True, True, 0)
+        self.show_page()
+
+    def run(self):
+        self.dlg.show_all()
+        self.disasm_banner.set_visible(bool(self.disasm_banner.get_text()))
+
+    # ----- paging -----
+    def pageable(self):
+        return bool(self.local_path) and self.first["file_size"] > core.INSPECT_MAX_BYTES
+
+    def in_page(self, abs_off):
+        return 0 <= abs_off - self.ins["sample_offset"] < len(self.ins["data"])
+
+    def load_page(self, offset, then=None):
+        """Fetch the 256 KiB page at offset from booto; then() runs once it is shown."""
+        try:
+            args = core.build_inspect_file_args(self.win.booto, self.local_path, offset)
+        except ValueError as e:
+            self.win.message("Cannot load page", str(e))
+            return
+        self.page_lab.set_text("Loading 0x%08x..." % offset)
+
+        def done(res):
+            if isinstance(res, Exception):
+                self.win.message("Cannot load page", str(res))
+                self.show_page()
+                return
+            self.ins = res
+            self.show_page()
+            if then:
+                then()
+        in_thread(lambda: run_inspect(self.win.booto, args), done)
+
+    def reach(self, abs_off, then):
+        """then() once abs_off is in the shown page, loading its page first when it can."""
+        if self.in_page(abs_off):
+            then()
+        elif self.local_path and 0 <= abs_off < self.first["file_size"]:
+            self.load_page(core.page_offset_for(abs_off), then)
+        else:
+            self.win.message("Offset not captured", "0x%x is outside the %s Booto captured%s." % (
+                abs_off, core.human_size(len(self.ins["data"])),
+                "" if self.local_path else "; open the file with Inspect Local File to page through all of it"))
+
+    def show_page(self):
+        """Refill everything that depends on the current page."""
+        ins = self.ins
+        so, n = ins["sample_offset"], len(ins["data"])
+        self.addr_w = core.hex_addr_width(so, n)
+        self.page_lab.set_text("0x%08x – 0x%08x of %d bytes" % (so, so + max(0, n - 1), self.first["file_size"]))
+        self.range_lab.set_text(self.page_lab.get_text())
+        for b in (self.prev_btn, self.next_btn, self.page_lab):
+            b.set_visible(self.pageable())
+            b.set_no_show_all(not self.pageable())
+        self.prev_btn.set_sensitive(so > 0)
+        self.next_btn.set_sensitive(so + core.INSPECT_MAX_BYTES < self.first["file_size"])
+        self.buf.set_text("\n".join(core.format_hex_lines(ins["data"], base_offset=so)) or "No bytes captured.")
+        self.matches, self.match_i, self.match_key = [], -1, None
+        self.match_lab.set_text("")
+        self.fill_strip()
+        self.fill_strings()
+        entry = self.first["entry_offset"]
+        start = entry if entry >= 0 and self.in_page(entry) else so
+        self.dis_entry.set_text("0x%x" % start)
+        self.disassemble(start)
+        self.goto_rel(0)
+
+    # ----- Map -----
+    def build_map(self):
+        ins = self.first
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=12)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=4)
+        size = "%s, %d bytes (%s hashed)" % (core.human_size(ins["file_size"]), ins["file_size"],
+                                             core.human_size(ins["hashed_len"]))
+        entry = "0x%x" % ins["entry_offset"] if ins["entry_offset"] >= 0 else "unknown"
+        rows = [("Path", ins["path"] or "-"), ("Format", ins["format"]), ("Arch", ins["arch"] or "unknown"),
+                ("Entry offset", entry), ("File size", size), ("Page", ""), ("SHA-256", ins["sha256"] or "-"),
+                ("MD5", ins["md5"] or "-")]
+        if ins["signer"]:
+            rows.append(("Signer", ins["signer"] + "  (as written, not verified)"))
+        for r, (key, value) in enumerate(rows):
+            grid.attach(label(key, css="muted"), 0, r, 1, 1)
+            v = label(value, css="mono", wrap=True, selectable=True)
+            v.set_hexpand(True)
+            grid.attach(v, 1, r, 1, 1)
+            if key == "Page":
+                self.range_lab = v
+            if key in ("SHA-256", "MD5") and value != "-":
+                b = Gtk.Button(label="Copy")
+                b.connect("clicked", lambda _b, v=value: self.win.copy(v))
+                grid.attach(b, 2, r, 1, 1)
+            if key == "Entry offset" and ins["entry_offset"] >= 0:
+                b = Gtk.Button(label="Disassemble Entry")
+                b.connect("clicked", lambda *_: self.on_entry())
+                grid.attach(b, 2, r, 1, 1)
+        box.pack_start(grid, False, False, 0)
+
+        self.ent_head = label(css="heading")
+        box.pack_start(self.ent_head, False, False, 0)
+        self.strip = Gtk.Box(spacing=1, homogeneous=True)
+        box.pack_start(self.strip, False, False, 0)
+        legend = Gtk.Box(spacing=6)
+        for level, text in (("low", "low (< 4)"), ("mid", "mixed (4-6)"), ("high", "code or compressed (6-7.2)"),
+                            ("packed", "packed or encrypted (> 7.2)")):
+            legend.pack_start(label(css="ent ent-key ent-" + level), False, False, 0)
+            legend.pack_start(label(text, css="muted"), False, False, 6)
+        box.pack_start(legend, False, False, 0)
+
+        box.pack_start(label("Sections and regions (%d of %d): double-click or Enter opens one in Hex" % (
+            len(ins["regions"]), ins["regions_total"]), css="heading"), False, False, 0)
+        store = Gtk.ListStore(str, str, str, str, str, str, str)  # name, offset, size, exec, colour, entropy, colour
+        for reg in ins["regions"]:
+            store.append([reg["name"] or "-", "0x%08x" % reg["offset"], core.human_size(reg["size"]),
+                          "exec" if reg["exec"] else "", "#58a6ff", "%.2f" % reg["entropy"],
+                          ENTROPY_COLOURS[core.entropy_level(reg["entropy"])]])
+        table = self.win.table(store, (("Name", 0, None), ("Offset", 1, None), ("Size", 2, None),
+                                       ("Exec", 3, 4), ("Entropy", 5, 6)), 160)
+        table.get_child().connect("row-activated", lambda _tv, path, _c: self.jump_hex(
+            ins["regions"][path.get_indices()[0]]["offset"]))
+        box.pack_start(table, True, True, 0)
+
+        if ins["imports"]:
+            box.pack_start(label("Imports and symbols", css="heading"), False, False, 0)
+            top = Gtk.Box(spacing=8)
+            search = Gtk.SearchEntry(placeholder_text="Filter imports")
+            top.pack_start(search, True, True, 0)
+            count = label(css="muted")
+            top.pack_end(count, False, False, 0)
+            box.pack_start(top, False, False, 0)
+            imp_store = Gtk.ListStore(str)
+            imp = self.win.table(imp_store, (("DLL!Function / library / symbol", 0, None),), 160)
+
+            def fill(*_):
+                shown = [i for i in ins["imports"] if search.get_text().strip().lower() in i.lower()]
+                imp_store.clear()
+                for i in shown:
+                    imp_store.append([i])
+                count.set_text("%d of %d imports" % (len(shown), max(ins["imports_total"], len(ins["imports"]))))
+            search.connect("search-changed", fill)
+            fill()
+            box.pack_start(imp, True, True, 0)
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        sw.add(box)
+        return sw
+
+    def fill_strip(self):
+        ins = self.ins
+        so = ins["sample_offset"]
+        self.ent_head.set_text("Entropy of 0x%08x – 0x%08x, one block per %s" % (
+            so, so + max(0, len(ins["data"]) - 1), core.human_size(ins["block_size"])))
+        for c in self.strip.get_children():
+            c.destroy()
+        for i, bits in enumerate(ins["block_entropy"]):
+            level = core.entropy_level(bits)
+            cell = label(css="ent ent-" + level)
+            cell.set_tooltip_text("0x%08x: %.2f bits/byte (%s)" % (so + i * ins["block_size"], bits, level))
+            self.strip.pack_start(cell, True, True, 0)
+        if not ins["block_entropy"]:
+            self.strip.pack_start(label("No bytes captured.", css="muted"), False, False, 0)
+        self.strip.show_all()
+
+    # ----- Hex -----
+    def build_hex(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+        nav = Gtk.Box(spacing=8)
+        nav.pack_start(label("Go to offset:", css="muted"), False, False, 0)
+        self.goto_entry = Gtk.Entry(placeholder_text="0x7c00 or 512", width_chars=14)
+        self.goto_entry.connect("activate", lambda *_: self.on_goto())
+        nav.pack_start(self.goto_entry, False, False, 0)
+        go = Gtk.Button(label="Go")
+        go.connect("clicked", lambda *_: self.on_goto())
+        nav.pack_start(go, False, False, 0)
+        self.next_btn = icon_button("go-next-symbolic", "Next 256 KiB page")
+        self.next_btn.connect("clicked", lambda *_: self.load_page(self.ins["sample_offset"] + core.INSPECT_MAX_BYTES))
+        nav.pack_end(self.next_btn, False, False, 0)
+        self.page_lab = label(css="mono muted")
+        nav.pack_end(self.page_lab, False, False, 0)
+        self.prev_btn = icon_button("go-previous-symbolic", "Previous 256 KiB page")
+        self.prev_btn.connect("clicked", lambda *_: self.load_page(
+            max(0, self.ins["sample_offset"] - core.INSPECT_MAX_BYTES)))
+        nav.pack_end(self.prev_btn, False, False, 0)
+        box.pack_start(nav, False, False, 0)
+
+        find = Gtk.Box(spacing=8)
+        find.pack_start(label("Find:", css="muted"), False, False, 0)
+        self.find_entry = Gtk.Entry(placeholder_text="55 aa  or  text", width_chars=24)
+        self.find_entry.connect("activate", lambda *_: self.on_find(1))
+        find.pack_start(self.find_entry, False, False, 0)
+        modes = Gtk.Box()
+        modes.get_style_context().add_class("linked")
+        self.hex_mode = Gtk.RadioButton(label="Hex", draw_indicator=False)
+        ascii_mode = Gtk.RadioButton(label="ASCII", group=self.hex_mode, draw_indicator=False)
+        self.hex_mode.set_tooltip_text("Byte pattern, like 4d 5a or 0x55,0xaa")
+        ascii_mode.set_tooltip_text("Text, case-insensitive")
+        modes.pack_start(self.hex_mode, False, False, 0)
+        modes.pack_start(ascii_mode, False, False, 0)
+        find.pack_start(modes, False, False, 0)
+        for icon, tip, step in (("go-up-symbolic", "Previous match", -1), ("go-down-symbolic", "Next match", 1)):
+            b = icon_button(icon, tip)
+            b.connect("clicked", lambda _b, s=step: self.on_find(s))
+            find.pack_start(b, False, False, 0)
+        self.match_lab = label(css="muted")
+        find.pack_start(self.match_lab, False, False, 0)
+        box.pack_start(find, False, False, 0)
+
+        self.hex_tv = Gtk.TextView(editable=False, monospace=True, cursor_visible=True, left_margin=12, top_margin=8)
+        self.hex_tv.get_style_context().add_class("log")
+        self.buf = self.hex_tv.get_buffer()
+        self.buf.create_tag("active", background="#d29922", foreground="#0f1419")
+        self.buf.connect("notify::cursor-position", lambda *_: self.on_cursor())
+        sw = Gtk.ScrolledWindow(vexpand=True)
+        sw.add(self.hex_tv)
+        box.pack_start(sw, True, True, 0)
+        bar = Gtk.Box(spacing=8)
+        bar.get_style_context().add_class("data-inspector")
+        self.decode_lab = label(css="mono", wrap=True, selectable=True)
+        bar.pack_start(self.decode_lab, True, True, 0)
+        box.pack_start(bar, False, False, 0)
+        return box
+
+    def rel_iter(self, rel, ascii_col=False):
+        line, hcol, acol = core.rel_offset_to_hex_cursor(rel, self.addr_w)
+        it = self.buf.get_iter_at_line(line)
+        it.set_line_offset(min(acol if ascii_col else hcol, max(0, it.get_chars_in_line() - 1)))
+        return it
+
+    def goto_rel(self, rel):
+        if not self.ins["data"]:
+            self.on_cursor()
+            return
+        it = self.rel_iter(rel)
+        self.buf.place_cursor(it)
+        self.hex_tv.scroll_to_iter(it, 0.1, True, 0.0, 0.3)
+
+    def jump_hex(self, abs_off):
+        """Show abs_off in the Hex tab, paging to it when it lies outside this page."""
+        self.nb.set_current_page(self.HEX)
+        self.reach(abs_off, lambda: self.goto_rel(abs_off - self.ins["sample_offset"]))
+
+    def on_goto(self):
+        try:
+            off = core.parse_offset(self.goto_entry.get_text())
+        except ValueError as e:
+            self.win.message("Cannot go to offset", str(e))
+            return
+        self.jump_hex(off)
+
+    def on_cursor(self):
+        data = self.ins["data"]
+        if not data:
+            self.decode_lab.set_text("No bytes captured.")
+            return
+        it = self.buf.get_iter_at_mark(self.buf.get_insert())
+        rel = core.hex_cursor_to_rel_offset(it.get_line(), it.get_line_offset(), len(data), self.addr_w)
+        d = core.decode_at_offset(data, rel, self.ins["sample_offset"], self.first["regions"])
+        self.decode_lab.set_text("Offset: 0x%08x   Section: %s   u8: %s   i8: %s   ASCII: %s\n"
+                                 "u16 LE: %s   u32 LE: %s   u64 LE: %s" % (
+                                     d["offset"], d["section"] or "-", d["uint8"], d["int8"], d["ascii"],
+                                     d["uint16_le"], d["uint32_le"], d["uint64_le"]))
+
+    def on_find(self, step):
+        """Search this page; a new query starts at the first match, the same one moves by step."""
+        key = (self.find_entry.get_text(), self.hex_mode.get_active())
+        if key != self.match_key:
+            try:
+                self.matches, truncated = core.find_bytes(self.ins["data"], key[0], hex_mode=key[1],
+                                                          base_offset=self.ins["sample_offset"])
+            except ValueError as e:
+                self.matches, self.match_i, self.match_key = [], -1, None
+                self.match_lab.set_text(str(e))
+                return
+            self.match_key, self.match_i, self.truncated = key, -1 if step > 0 else 0, truncated
+        self.buf.remove_tag_by_name("active", self.buf.get_start_iter(), self.buf.get_end_iter())
+        if not self.matches:
+            self.match_lab.set_text("0 matches in this page")
+            return
+        self.match_i = (self.match_i + step) % len(self.matches)
+        off, length = self.matches[self.match_i]
+        rel = off - self.ins["sample_offset"]
+        for k in range(rel, rel + length):
+            for ascii_col in (False, True):
+                a = self.rel_iter(k, ascii_col)
+                b = a.copy()
+                b.forward_chars(1 if ascii_col else 2)
+                self.buf.apply_tag_by_name("active", a, b)
+        self.match_lab.set_text("%d/%d%s in this page" % (self.match_i + 1, len(self.matches),
+                                                          "+" if self.truncated else ""))
+        self.goto_rel(rel)
+
+    # ----- Disasm -----
+    def build_disasm(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+        top = Gtk.Box(spacing=8)
+        top.pack_start(label("Arch: %s" % (self.first["arch"] or "unknown"), css="mono"), False, False, 0)
+        top.pack_start(label("Offset:", css="muted"), False, False, 12)
+        self.dis_entry = Gtk.Entry(width_chars=14)
+        self.dis_entry.connect("activate", lambda *_: self.on_disassemble())
+        top.pack_start(self.dis_entry, False, False, 0)
+        b = Gtk.Button(label="Disassemble")
+        b.connect("clicked", lambda *_: self.on_disassemble())
+        top.pack_start(b, False, False, 0)
+        entry = Gtk.Button(label="Entry Point")
+        entry.set_sensitive(self.first["entry_offset"] >= 0)
+        entry.connect("clicked", lambda *_: self.on_entry())
+        top.pack_start(entry, False, False, 0)
+        top.pack_end(label("Read-only, from the captured bytes", css="muted"), False, False, 0)
+        box.pack_start(top, False, False, 0)
+        self.disasm_banner = label(css="disasm-banner", wrap=True)
+        self.disasm_banner.set_no_show_all(True)
+        box.pack_start(self.disasm_banner, False, False, 0)
+        self.dis_store = Gtk.ListStore(str, str, str, str)
+        tv = Gtk.TreeView(model=self.dis_store)
+        for title, col in (("Address", 0), ("Bytes", 1), ("Mnemonic", 2), ("Operands", 3)):
+            column = Gtk.TreeViewColumn(title, Gtk.CellRendererText(family="monospace"), text=col)
+            column.set_resizable(True)
+            tv.append_column(column)
+        sw = Gtk.ScrolledWindow(vexpand=True)
+        sw.add(tv)
+        box.pack_start(sw, True, True, 0)
+        return box
+
+    def disassemble(self, abs_off):
+        res = core.disassemble_sample(self.ins["data"], self.ins["arch"] or self.first["arch"],
+                                      self.ins["sample_offset"], abs_off)
+        self.dis_store.clear()
+        for r in res["rows"]:
+            self.dis_store.append([r["addr"], r["bytes"], r["mnemonic"], r["op_str"]])
+        self.disasm_banner.set_text(res["error"])
+        self.disasm_banner.set_visible(bool(res["error"]))
+
+    def on_disassemble(self):
+        try:
+            off = core.parse_offset(self.dis_entry.get_text())
+        except ValueError as e:
+            self.disasm_banner.set_text(str(e))
+            self.disasm_banner.set_visible(True)
+            return
+        self.reach(off, lambda: (self.dis_entry.set_text("0x%x" % off), self.disassemble(off)))
+
+    def on_entry(self):
+        self.nb.set_current_page(self.DISASM)
+        self.dis_entry.set_text("0x%x" % self.first["entry_offset"])
+        self.on_disassemble()
+
+    # ----- Strings -----
+    def build_strings(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+        top = Gtk.Box(spacing=8)
+        self.str_search = Gtk.SearchEntry(placeholder_text="Filter strings")
+        self.str_search.connect("search-changed", lambda *_: self.fill_strings())
+        top.pack_start(self.str_search, True, True, 0)
+        self.str_count = label(css="muted")
+        top.pack_end(self.str_count, False, False, 0)
+        box.pack_start(top, False, False, 0)
+        self.str_store = Gtk.ListStore(str, str)
+        tv = Gtk.TreeView(model=self.str_store)
+        tv.set_tooltip_text("Double-click a string to open it in Hex")
+        for title, col in (("Offset", 0), ("String", 1)):
+            column = Gtk.TreeViewColumn(title, Gtk.CellRendererText(family="monospace"), text=col)
+            column.set_resizable(True)
+            tv.append_column(column)
+        tv.connect("row-activated", lambda _tv, path, _c: self.jump_hex(int(self.str_store[path][0], 16)))
+        sw = Gtk.ScrolledWindow(vexpand=True)
+        sw.add(tv)
+        box.pack_start(sw, True, True, 0)
+        return box
+
+    def fill_strings(self):
+        rows = core.extract_strings(self.ins["data"], base_offset=self.ins["sample_offset"])
+        shown = core.filter_strings(rows, self.str_search.get_text())
+        self.str_store.clear()
+        for off, text in shown:
+            self.str_store.append(["0x%08x" % off, text])
+        self.str_count.set_text("%d of %d strings (4+ printable characters)" % (len(shown), len(rows)))
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(prog="booto-gui", description="GTK desktop front end for the booto scanner.")
     p.add_argument("--booto-bin", default=core.default_booto_bin(GUI_DIR), help="booto binary to run")
@@ -1729,6 +2042,7 @@ def parse_args(argv):
     p.add_argument("--scan-dir", help="preselect a local folder to scan (booto -s)")
     p.add_argument("--expert", action="store_true", help="start in the Expert view")
     p.add_argument("--report-dir", help="where Export saves reports (default /persistence/cases or ask)")
+    p.add_argument("--inspect", metavar="FILE", help="open FILE (or a disk image) in the Binary Inspector at start")
     return p.parse_args(argv)
 
 
@@ -1736,6 +2050,8 @@ def main(argv=None):
     opts = parse_args(sys.argv[1:] if argv is None else argv)
     if opts.scan_dir:
         opts.scan_dir = os.path.abspath(opts.scan_dir)
+    if opts.inspect:
+        opts.inspect = os.path.abspath(opts.inspect)
     css = Gtk.CssProvider()
     css.load_from_path(os.path.join(GUI_DIR, "booto_gui.css"))
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css,
