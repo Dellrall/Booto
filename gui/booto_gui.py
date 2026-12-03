@@ -55,7 +55,7 @@ HELP_PAGES = (
               "chain. Nothing on the drive is changed; the fingerprint pill proves the first 1 MiB is unchanged.\n\n"
               "<b>3. Findings.</b> Filter by severity or search. Select a finding to see what it means and "
               "what to do next.\n\n"
-              "<b>4. Save report.</b> Export the sealed JSON and Markdown report to USB storage "
+              "<b>4. Save report.</b> Export the sealed JSON, Markdown and HTML report to USB storage "
               "or a folder you choose.\n\n"
               "<b>USB storage (F4).</b> The pill at the top shows where reports are kept. <i>USB Storage</i>: "
               "on the Booto stick's BOOTO_DATA partition. <i>Unlock Storage</i>: that partition is encrypted; "
@@ -522,6 +522,16 @@ class BootoWindow(Gtk.ApplicationWindow):
         self.storage_btn.set_tooltip_text("Where reports are kept (F4)")
         self.export_hint.set_text("Saves to " + self.opts.report_dir if self.opts.report_dir else hint)
 
+    def refresh_storage(self):
+        """Re-read the USB storage state (TUI or a terminal may have locked or unlocked it since the last look)."""
+        if self.mock:
+            return
+        st = core.fetch_storage_status(self.booto, self._booto_cwd)
+        if st is not None and core.should_auto_unlock(st):  # plain BOOTO_DATA mounts without asking, as at start-up
+            st = core.fetch_storage_status(self.booto, self._booto_cwd, action="unlock") or st
+        if st is not None:
+            self.set_storage(st)
+
     def storage_unlocked(self):
         return not self.mock and self.storage["state"] == "unlocked"
 
@@ -623,6 +633,7 @@ class BootoWindow(Gtk.ApplicationWindow):
         if not core.is_safe_case_id(case_id):
             self.message("Cannot start the scan", "A case ID may only use letters, digits, _ and - (up to 50).")
             return
+        self.refresh_storage()
         work_dir = tempfile.mkdtemp(prefix="booto-gui-")
         try:
             args = core.build_scan_args(self.booto, work_dir, case_id,
@@ -902,6 +913,7 @@ class BootoWindow(Gtk.ApplicationWindow):
     def on_export(self):
         if not self.has_report_files():
             return
+        self.refresh_storage()
         dest = core.default_export_dir(self.opts.report_dir, self.storage["cases_dir"]) \
             if self.storage_unlocked() else core.default_export_dir(self.opts.report_dir)
         if dest is None:

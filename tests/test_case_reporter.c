@@ -1,10 +1,11 @@
 /**
  * @file test_case_reporter.c
- * @brief Unit tests for forensic case report generation (JSON & Markdown).
+ * @brief Unit tests for forensic case report generation (JSON, Markdown & HTML).
  */
 #include "test_framework.h"
 #include "case_reporter.h"
 #include "forensic_scan.h"
+#include "crypto_utils.h"
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <sys/stat.h>
@@ -160,6 +161,66 @@ static void test_json_and_markdown_escaping(void) {
     ASSERT_TRUE(strstr(buf, "**Evidence number:** `EX-07`") != NULL && strstr(buf, "serial `S4EVNX0N`") != NULL,
                 "Markdown carries evidence number and serial");
     TEST_PASS("test_json_and_markdown_escaping");
+}
+
+static void test_html_report(void) {
+    TEST_START("test_html_report");
+    forensic_scan_report_t *r = calloc(1, sizeof(*r));
+    char *buf = malloc(65536);
+    ASSERT_TRUE(r && buf, "alloc");
+    r->mbr.threats_detected = 1;
+    snprintf(r->mbr.findings[0].threat_name, sizeof(r->mbr.findings[0].threat_name), "<script>alert(1)</script>");
+    snprintf(r->mbr.findings[0].target_device, sizeof(r->mbr.findings[0].target_device), "/dev/sda\"onload=\"x");
+    snprintf(r->mbr.findings[0].rule_id, sizeof(r->mbr.findings[0].rule_id), "MBR_ROVNIX");
+    r->mbr.findings[0].severity = SEVERITY_HIGH;
+    forensic_case_summary_t sum;
+    fill_summary(&sum, "HTML-1");
+    sum.scan = r;
+    sum.firmware_ran = true;
+    for (int i = 0; i < FW_CHECK_COUNT; i++) sum.firmware.checks[i].result = FW_RESULT_PASS;
+    sum.firmware.checks[FW_CHECK_SECURE_BOOT].result = FW_RESULT_FAIL;
+    snprintf(sum.examiner, sizeof(sum.examiner), "<script>&\"'");
+    snprintf(sum.notes, sizeof(sum.notes), "a<b>&c\"d'e");
+    snprintf(sum.head_before, sizeof(sum.head_before), "aa");
+    snprintf(sum.head_after, sizeof(sum.head_after), "bb");
+
+    char path[512], sha[65], seal_path[600], sig_path[600], line[200];
+    ASSERT_INT_EQ(case_report_generate_html(&sum, g_dir, path, sizeof(path)), BOOTO_OK, "HTML generation");
+    ASSERT_TRUE(strstr(path, "case_HTML-1.html") != NULL, "HTML filename matches the case ID");
+    slurp(path, buf, 65536);
+    ASSERT_TRUE(strstr(buf, "<script") == NULL && strstr(buf, "\"onload=\"") == NULL, "No raw tag or attribute breakout");
+    ASSERT_TRUE(strstr(buf, "&lt;script&gt;&amp;&quot;&#39;") != NULL, "Examiner escaped");
+    ASSERT_TRUE(strstr(buf, "a&lt;b&gt;&amp;c&quot;d&#39;e") != NULL, "Notes escaped");
+    ASSERT_TRUE(strstr(buf, "&lt;script&gt;alert(1)&lt;/script&gt;") != NULL, "Finding name escaped");
+    ASSERT_TRUE(strstr(buf, "http://") == NULL && strstr(buf, "https://") == NULL, "No external resources");
+    ASSERT_TRUE(strstr(buf, "@media print") != NULL, "Print stylesheet present");
+    ASSERT_TRUE(strstr(buf, "<span class=\"b v threats\">THREATS</span>") != NULL, "Verdict badge");
+    ASSERT_TRUE(strstr(buf, "<span class=\"b high\">HIGH</span>") != NULL, "Severity badge");
+    ASSERT_TRUE(strstr(buf, "<h2>Host firmware</h2>") != NULL && strstr(buf, "<span class=\"b fail\">fail</span>") != NULL,
+                "Firmware table rendered");
+    ASSERT_TRUE(strstr(buf, "CHANGED") != NULL, "Before/after proof shown");
+
+    snprintf(seal_path, sizeof(seal_path), "%s.sha256", path);
+    snprintf(sig_path, sizeof(sig_path), "%s.sig", path);
+    slurp(seal_path, line, sizeof(line));
+    ASSERT_TRUE(sha256_file_hex(path, sha) && strncmp(line, sha, 64) == 0 && strstr(line, "  case_HTML-1.html\n") != NULL,
+                "Seal matches the report");
+    struct stat st;
+    ASSERT_TRUE(stat(sig_path, &st) == 0 && st.st_size == 64, "64-byte Ed25519 signature written");
+
+    ASSERT_INT_EQ(case_report_generate_html(&sum, g_dir, path, sizeof(path)), BOOTO_ERR_IO, "Existing HTML report kept");
+    char link[512], victim[512];
+    snprintf(victim, sizeof(victim), "%s/html_victim", g_dir);
+    snprintf(link, sizeof(link), "%s/case_HTML-2.html", g_dir);
+    ASSERT_TRUE(symlink(victim, link) == 0, "Symlink planted at the report path");
+    snprintf(sum.case_id, sizeof(sum.case_id), "HTML-2");
+    ASSERT_INT_EQ(case_report_generate_html(&sum, g_dir, path, sizeof(path)), BOOTO_ERR_IO, "Symlink refused");
+    ASSERT_TRUE(access(victim, F_OK) != 0, "Symlink target never created");
+    snprintf(sum.case_id, sizeof(sum.case_id), "../x");
+    ASSERT_INT_EQ(case_report_generate_html(&sum, g_dir, path, sizeof(path)), BOOTO_ERR_INVALID_ARG, "Unsafe case ID rejected");
+    free(buf);
+    free(r);
+    TEST_PASS("test_html_report");
 }
 
 static void test_host_firmware_section(void) {
@@ -389,6 +450,7 @@ int main(void) {
     test_report_signature();
     test_json_and_markdown_escaping();
     test_evidence_and_inspect_file();
+    test_html_report();
     test_host_firmware_section();
     test_unsafe_case_id_rejected();
     test_unwritable_dir_fails();

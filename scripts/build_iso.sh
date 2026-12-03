@@ -202,6 +202,7 @@ gtk-font-name=DejaVu Sans 10
 GTKCFG
 install -m 644 "${REPO_ROOT}"/assets/xfce/*.xml "${XFCONF_DIR}/"
 install -m 755 "${REPO_ROOT}/assets/xfce/xinitrc" "${ROOTFS_DIR}/root/.xinitrc"
+install -D -m 644 "${REPO_ROOT}/assets/xfce/terminalrc" "${ROOTFS_DIR}/root/.config/xfce4/terminal/terminalrc"
 for app in booto-gui booto-tui booto-reports booto-manual; do
     install -m 755 "${REPO_ROOT}/assets/xfce/${app}.desktop" "${ROOTFS_DIR}/usr/share/applications/"
     install -m 755 "${REPO_ROOT}/assets/xfce/${app}.desktop" "${ROOTFS_DIR}/root/Desktop/"
