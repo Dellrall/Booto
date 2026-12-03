@@ -7,6 +7,7 @@ Logic lives in booto_gui_core (tested headless); this file is widgets only.
 """
 
 import argparse
+import collections
 import os
 import subprocess
 import sys
@@ -175,6 +176,7 @@ class BootoWindow(Gtk.ApplicationWindow):
         super().__init__(application=app, title="Booto")
         self.opts = opts
         self.booto = opts.booto_bin
+        self._booto_cwd = core.booto_cwd(self.booto)
         self.mock = opts.mock_drives
         self.drives = []
         self.scan_dir = opts.scan_dir
@@ -184,6 +186,10 @@ class BootoWindow(Gtk.ApplicationWindow):
         self.proc = None
         self.cancelled = False
         self.sev_filter = "all"
+        self._search_query = ""
+        self._log_queue = collections.deque()
+        self._log_lock = threading.Lock()
+        self._log_scheduled = False
         self.selected = None
         self.inspect = None
         self.storage = core.unknown_storage()
@@ -214,6 +220,9 @@ class BootoWindow(Gtk.ApplicationWindow):
         outer.pack2(self.right, True, False)
 
         self.build_accels()
+        if not opts.expert:
+            self.expert_box.set_no_show_all(True)
+            self.expert_fw.set_no_show_all(True)
         self.show_all()
         GLib.idle_add(core.dismiss_splash)
         if opts.inspect:
@@ -279,7 +288,7 @@ class BootoWindow(Gtk.ApplicationWindow):
 
     def read_version(self):
         out = subprocess.run([self.booto, "-v"], capture_output=True, text=True, errors="replace",
-                             timeout=10, cwd=core.booto_cwd(self.booto))
+                             timeout=10, cwd=self._booto_cwd)
         return core.parse_version(out.stdout + out.stderr)
 
     def on_version(self, version):
@@ -339,7 +348,7 @@ class BootoWindow(Gtk.ApplicationWindow):
 
         def work():
             out = subprocess.run(core.build_list_drives_args(self.booto, self.mock), capture_output=True,
-                                 timeout=60, cwd=core.booto_cwd(self.booto))
+                                 timeout=60, cwd=self._booto_cwd)
             try:
                 return core.parse_drives(out.stdout)
             except core.BootoDataError:
@@ -487,7 +496,7 @@ class BootoWindow(Gtk.ApplicationWindow):
             return
 
         def work():
-            r = subprocess.run(args, input=data, capture_output=True, timeout=120, cwd=core.booto_cwd(self.booto))
+            r = subprocess.run(args, input=data, capture_output=True, timeout=120, cwd=self._booto_cwd)
             if r.returncode != 0:
                 err = r.stderr.decode(errors="replace").strip()[-600:]
                 raise core.BootoDataError(err or "booto exited with status %d" % r.returncode)
@@ -643,11 +652,13 @@ class BootoWindow(Gtk.ApplicationWindow):
     def start_booto(self, args, done):
         """One booto process at a time, its output streamed into the Live Log; done(rc) runs on the GTK thread.
         Returns the OSError when booto could not start."""
+        with self._log_lock:
+            self._log_queue.clear()
         self.log_buf.set_text("$ %s\n" % " ".join(args))
         try:
             self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                          stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1,
-                                         cwd=core.booto_cwd(self.booto))
+                                         cwd=self._booto_cwd)
         except OSError as e:
             self.proc = None
             return e
@@ -660,19 +671,40 @@ class BootoWindow(Gtk.ApplicationWindow):
 
         def reader():
             for line in proc.stdout:
-                GLib.idle_add(self.on_scan_line, line)
-            GLib.idle_add(done, proc.wait())
+                with self._log_lock:
+                    self._log_queue.append(line)
+                    need = not self._log_scheduled
+                    if need:
+                        self._log_scheduled = True
+                if need:
+                    GLib.timeout_add(50, self._flush_log)
+            rc = proc.wait()
+            GLib.idle_add(self._finish_booto, done, rc)
         threading.Thread(target=reader, daemon=True).start()
         return None
 
-    def on_scan_line(self, line):
-        self.append_log(line)
-        p = core.parse_progress(line)
-        if p:
-            step, total, engine = p
+    def _flush_log(self):
+        with self._log_lock:
+            lines = list(self._log_queue)
+            self._log_queue.clear()
+            self._log_scheduled = False
+        if not lines:
+            return False
+        self.append_log("".join(lines))
+        last_prog = None
+        for line in lines:
+            p = core.parse_progress(line)
+            if p:
+                last_prog = p
+        if last_prog:
+            step, total, engine = last_prog
             self.progress.set_fraction((step - 1) / total)
             self.progress_label.set_text(core.progress_text(step, total, engine))
         return False
+
+    def _finish_booto(self, done, rc):
+        self._flush_log()
+        return done(rc)
 
     def on_scan_done(self, rc):
         self.proc = None
@@ -729,7 +761,7 @@ class BootoWindow(Gtk.ApplicationWindow):
             filt.pack_start(b, False, False, 0)
         bar.pack_start(filt, False, False, 0)
         self.search = Gtk.SearchEntry(placeholder_text="Search findings (Ctrl+F)")
-        self.search.connect("search-changed", lambda *_: self.findings_filter.refilter())
+        self.search.connect("search-changed", self.on_search_changed)
         bar.pack_end(self.search, True, True, 0)
         c.pack_start(bar, False, False, 0)
 
@@ -794,11 +826,15 @@ class BootoWindow(Gtk.ApplicationWindow):
         c.pack_start(split, True, True, 0)
         return c
 
+    def on_search_changed(self, entry):
+        self._search_query = entry.get_text()
+        self.findings_filter.refilter()
+
     def finding_visible(self, model, it, _data):
         if not self.report:
             return False
         f = self.report["findings"][model[it][5]]
-        return core.finding_matches(f, self.sev_filter, self.search.get_text())
+        return core.finding_matches(f, self.sev_filter, self._search_query)
 
     def on_filter(self, btn, key):
         if btn.get_active():
@@ -949,6 +985,7 @@ class BootoWindow(Gtk.ApplicationWindow):
                                      wrap_mode=Gtk.WrapMode.CHAR, left_margin=8)
         self.log_view.get_style_context().add_class("log")
         self.log_buf = self.log_view.get_buffer()
+        self._log_end = self.log_buf.create_mark("end", self.log_buf.get_end_iter(), False)
         sw = Gtk.ScrolledWindow(vexpand=True)
         sw.add(self.log_view)
         logbox.pack_start(sw, True, True, 0)
@@ -1277,19 +1314,20 @@ class BootoWindow(Gtk.ApplicationWindow):
         def work():
             with tempfile.TemporaryFile() as err:
                 proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
-                data = proc.stdout.read(core.MACTIME_MAX_BYTES + 1)
-                capped = len(data) > core.MACTIME_MAX_BYTES
-                if capped:  # keep whole lines only
-                    proc.kill()
-                    data = data[:data.rfind(b"\n", 0, core.MACTIME_MAX_BYTES) + 1]
+                rows, truncated = core.parse_mactime_stream(proc.stdout)
+                if truncated:
+                    proc.terminate()
                 proc.stdout.close()
-                rc = proc.wait()
-                rows, truncated = core.parse_mactime_csv(data)
-                if rc != 0 and not capped and not rows:
+                try:
+                    rc = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    rc = proc.wait()
+                if rc != 0 and not truncated and not rows:
                     err.seek(0)
                     msg = err.read(4096).decode(errors="replace").strip()[-600:]
                     raise core.BootoDataError(msg or "mactime exited with status %d" % rc)
-            return rows, truncated or capped
+            return rows, truncated
 
         def done(res):
             if isinstance(res, Exception):
@@ -1329,9 +1367,11 @@ class BootoWindow(Gtk.ApplicationWindow):
 
         def fill(*_):
             shown[:] = core.filter_timeline_rows(rows, search.get_text(), macb.get_active_id() or "")
+            tv.set_model(None)
             store.clear()
             for r in shown:
                 store.append([r["date"], r["size"], r["macb"], r["mode"], r["file"]])
+            tv.set_model(store)
             count.set_text("%d of %d rows%s" % (len(shown), len(rows), (
                 "; only the first %d timeline rows are loaded, use mactime in a terminal for the rest"
                 % len(rows)) if truncated else ""))
@@ -1471,13 +1511,16 @@ class BootoWindow(Gtk.ApplicationWindow):
     def append_log(self, text):
         buf = self.log_buf
         buf.insert(buf.get_end_iter(), text)
-        extra = buf.get_line_count() - MAX_LOG_LINES
-        if extra > 0:
-            buf.delete(buf.get_start_iter(), buf.get_iter_at_line(extra))
-        self.log_view.scroll_to_mark(buf.get_insert(), 0.0, False, 0, 0)
+        if buf.get_line_count() > MAX_LOG_LINES + 500:
+            buf.delete(buf.get_start_iter(), buf.get_iter_at_line(buf.get_line_count() - MAX_LOG_LINES))
+        self.log_view.scroll_to_mark(self._log_end, 0.0, False, 0, 0)
 
     def on_mode_toggled(self, _btn):
         expert = self.expert_btn.get_active()
+        if expert and self.expert_box.get_no_show_all():
+            self.expert_box.set_no_show_all(False)
+            self.expert_box.show_all()
+            self.expert_fw.set_no_show_all(False)
         self.expert_box.set_visible(expert)
         self.expert_fw.set_visible(expert)
 
@@ -1507,12 +1550,14 @@ class BootoWindow(Gtk.ApplicationWindow):
             self.fp_pill.hide()
 
         findings = (self.report or {}).get("findings", [])
+        self.tree.set_model(None)
         self.store.clear()
         indexed = sorted(enumerate(findings),
                          key=lambda pair: core.SEVERITY_RANK.get(pair[1].get("severity"), len(core.SEVERITIES)))
         for orig_idx, f in indexed:
             self.store.append([f["severity"], SEV_COLOURS[f["severity"]], f["name"] or f["rule"], f["where"],
                                f["engine"], orig_idx])
+        self.tree.set_model(self.findings_filter)
         counts = core.filter_counts(findings)
         names = {"all": "All", "high": "Critical & High", "medium": "Medium", "low": "Low"}
         for k, b in self.filter_btns.items():
@@ -1617,7 +1662,7 @@ class BootoWindow(Gtk.ApplicationWindow):
         """Lock BOOTO_DATA before leaving; waits, since a power-off right after must not race the unmount."""
         try:
             r = subprocess.run(core.build_storage_args(self.booto, "lock"), input=b"", capture_output=True,
-                               timeout=60, cwd=core.booto_cwd(self.booto))
+                               timeout=60, cwd=self._booto_cwd)
             err = r.stderr.decode(errors="replace").strip()[-600:] if r.returncode else ""
         except (OSError, subprocess.TimeoutExpired) as e:
             err = str(e)
@@ -1678,6 +1723,11 @@ class Inspector:
     def __init__(self, win, ins, local_path=None):
         self.win, self.first, self.ins, self.local_path = win, ins, ins, local_path
         self.matches, self.match_i, self.match_key = [], -1, None
+        self._dirty = {"hex": True, "disasm": True, "strings": True}
+        self._str_rows = None
+        self._last_rel = None
+        self._active_span = None
+        self._disasm_target = ins["sample_offset"]
         self.dlg = Gtk.Dialog(title="Binary Inspector: %s" % (os.path.basename(ins["path"]) or "sample"),
                               transient_for=win, modal=False)
         save_btn = self.dlg.add_button("Save Summary...", Gtk.ResponseType.NONE)
@@ -1692,6 +1742,7 @@ class Inspector:
         for build, title in ((self.build_map, "Map"), (self.build_hex, "Hex"), (self.build_disasm, "Disasm"),
                              (self.build_strings, "Strings")):
             self.nb.append_page(build(), Gtk.Label(label=title))
+        self.nb.connect("switch-page", self.on_switch_page)
         self.dlg.get_content_area().pack_start(self.nb, True, True, 0)
         self.show_page()
 
@@ -1706,6 +1757,12 @@ class Inspector:
     def in_page(self, abs_off):
         return 0 <= abs_off - self.ins["sample_offset"] < len(self.ins["data"])
 
+    def update_page_label(self):
+        so, n = self.ins["sample_offset"], len(self.ins["data"])
+        text = "0x%08x – 0x%08x of %d bytes" % (so, so + max(0, n - 1), self.first["file_size"])
+        self.page_lab.set_text(text)
+        self.range_lab.set_text(text)
+
     def load_page(self, offset, then=None):
         """Fetch the 256 KiB page at offset from booto; then() runs once it is shown."""
         try:
@@ -1718,7 +1775,7 @@ class Inspector:
         def done(res):
             if isinstance(res, Exception):
                 self.win.message("Cannot load page", str(res))
-                self.show_page()
+                self.update_page_label()
                 return
             self.ins = res
             self.show_page()
@@ -1737,28 +1794,48 @@ class Inspector:
                 abs_off, core.human_size(len(self.ins["data"])),
                 "" if self.local_path else "; open the file with Inspect Local File to page through all of it"))
 
+    def on_switch_page(self, _nb, _page, page_num):
+        self.ensure_tab(page_num)
+
+    def ensure_tab(self, page_num, goto_zero=True):
+        if page_num == self.HEX and self._dirty["hex"]:
+            ins = self.ins
+            self._dirty["hex"] = False
+            self._active_span = None
+            self._last_rel = None
+            self.buf.set_text("\n".join(core.format_hex_lines(ins["data"], base_offset=ins["sample_offset"]))
+                              or "No bytes captured.")
+            if goto_zero:
+                self.goto_rel(0)
+        elif page_num == self.DISASM and self._dirty["disasm"]:
+            self._dirty["disasm"] = False
+            self.disassemble(self._disasm_target)
+        elif page_num == self.STRINGS and self._dirty["strings"]:
+            self._dirty["strings"] = False
+            self.fill_strings()
+
     def show_page(self):
-        """Refill everything that depends on the current page."""
+        """Update header/map for the current page; Hex, Disasm and Strings populate lazily when opened."""
         ins = self.ins
         so, n = ins["sample_offset"], len(ins["data"])
         self.addr_w = core.hex_addr_width(so, n)
-        self.page_lab.set_text("0x%08x – 0x%08x of %d bytes" % (so, so + max(0, n - 1), self.first["file_size"]))
-        self.range_lab.set_text(self.page_lab.get_text())
+        self.update_page_label()
         for b in (self.prev_btn, self.next_btn, self.page_lab):
             b.set_visible(self.pageable())
             b.set_no_show_all(not self.pageable())
         self.prev_btn.set_sensitive(so > 0)
         self.next_btn.set_sensitive(so + core.INSPECT_MAX_BYTES < self.first["file_size"])
-        self.buf.set_text("\n".join(core.format_hex_lines(ins["data"], base_offset=so)) or "No bytes captured.")
         self.matches, self.match_i, self.match_key = [], -1, None
         self.match_lab.set_text("")
+        self._str_rows = None
+        self._last_rel = None
+        self._active_span = None
+        self._dirty = {"hex": True, "disasm": True, "strings": True}
         self.fill_strip()
-        self.fill_strings()
         entry = self.first["entry_offset"]
-        start = entry if entry >= 0 and self.in_page(entry) else so
-        self.dis_entry.set_text("0x%x" % start)
-        self.disassemble(start)
-        self.goto_rel(0)
+        self._disasm_target = entry if entry >= 0 and self.in_page(entry) else so
+        self.dis_entry.set_text("0x%x" % self._disasm_target)
+        self.ensure_tab(self.nb.get_current_page())
 
     # ----- Map -----
     def build_map(self):
@@ -1824,12 +1901,17 @@ class Inspector:
             box.pack_start(top, False, False, 0)
             imp_store = Gtk.ListStore(str)
             imp = self.win.table(imp_store, (("DLL!Function / library / symbol", 0, None),), 160)
+            imp_tv = imp.get_child()
+            imports_lc = [(i, i.lower()) for i in ins["imports"]]
 
             def fill(*_):
-                shown = [i for i in ins["imports"] if search.get_text().strip().lower() in i.lower()]
+                q = search.get_text().strip().lower()
+                shown = [orig for orig, low in imports_lc if not q or q in low]
+                imp_tv.set_model(None)
                 imp_store.clear()
                 for i in shown:
                     imp_store.append([i])
+                imp_tv.set_model(imp_store)
                 count.set_text("%d of %d imports" % (len(shown), max(ins["imports_total"], len(ins["imports"]))))
             search.connect("search-changed", fill)
             fill()
@@ -1929,8 +2011,12 @@ class Inspector:
 
     def jump_hex(self, abs_off):
         """Show abs_off in the Hex tab, paging to it when it lies outside this page."""
-        self.nb.set_current_page(self.HEX)
-        self.reach(abs_off, lambda: self.goto_rel(abs_off - self.ins["sample_offset"]))
+        def go():
+            self.ensure_tab(self.HEX, goto_zero=False)
+            self.goto_rel(abs_off - self.ins["sample_offset"])
+        if self.nb.get_current_page() != self.HEX:
+            self.nb.set_current_page(self.HEX)
+        self.reach(abs_off, go)
 
     def on_goto(self):
         try:
@@ -1943,10 +2029,14 @@ class Inspector:
     def on_cursor(self):
         data = self.ins["data"]
         if not data:
+            self._last_rel = None
             self.decode_lab.set_text("No bytes captured.")
             return
         it = self.buf.get_iter_at_mark(self.buf.get_insert())
         rel = core.hex_cursor_to_rel_offset(it.get_line(), it.get_line_offset(), len(data), self.addr_w)
+        if rel == self._last_rel:
+            return
+        self._last_rel = rel
         d = core.decode_at_offset(data, rel, self.ins["sample_offset"], self.first["regions"])
         self.decode_lab.set_text("Offset: 0x%08x   Section: %s   u8: %s   i8: %s   ASCII: %s\n"
                                  "u16 LE: %s   u32 LE: %s   u64 LE: %s" % (
@@ -1955,6 +2045,7 @@ class Inspector:
 
     def on_find(self, step):
         """Search this page; a new query starts at the first match, the same one moves by step."""
+        self.ensure_tab(self.HEX, goto_zero=False)
         key = (self.find_entry.get_text(), self.hex_mode.get_active())
         if key != self.match_key:
             try:
@@ -1965,19 +2056,31 @@ class Inspector:
                 self.match_lab.set_text(str(e))
                 return
             self.match_key, self.match_i, self.truncated = key, -1 if step > 0 else 0, truncated
-        self.buf.remove_tag_by_name("active", self.buf.get_start_iter(), self.buf.get_end_iter())
+        if self._active_span is not None:
+            sline, eline = self._active_span
+            a = self.buf.get_iter_at_line(sline)
+            b = self.buf.get_iter_at_line(eline)
+            b.forward_to_line_end()
+            self.buf.remove_tag_by_name("active", a, b)
+            self._active_span = None
         if not self.matches:
             self.match_lab.set_text("0 matches in this page")
             return
         self.match_i = (self.match_i + step) % len(self.matches)
         off, length = self.matches[self.match_i]
         rel = off - self.ins["sample_offset"]
-        for k in range(rel, rel + length):
-            for ascii_col in (False, True):
-                a = self.rel_iter(k, ascii_col)
-                b = a.copy()
-                b.forward_chars(1 if ascii_col else 2)
-                self.buf.apply_tag_by_name("active", a, b)
+        end_rel = rel + length - 1
+        start_line, end_line = rel // 16, end_rel // 16
+        for line in range(start_line, end_line + 1):
+            first_b = max(rel, line * 16)
+            last_b = min(end_rel, line * 16 + 15)
+            a, b = self.rel_iter(first_b, False), self.rel_iter(last_b, False)
+            b.forward_chars(2)
+            self.buf.apply_tag_by_name("active", a, b)
+            a, b = self.rel_iter(first_b, True), self.rel_iter(last_b, True)
+            b.forward_chars(1)
+            self.buf.apply_tag_by_name("active", a, b)
+        self._active_span = (start_line, end_line)
         self.match_lab.set_text("%d/%d%s in this page" % (self.match_i + 1, len(self.matches),
                                                           "+" if self.truncated else ""))
         self.goto_rel(rel)
@@ -2015,6 +2118,7 @@ class Inspector:
         return box
 
     def disassemble(self, abs_off):
+        self._dirty["disasm"] = False
         res = core.disassemble_sample(self.ins["data"], self.ins["arch"] or self.first["arch"],
                                       self.ins["sample_offset"], abs_off)
         self.dis_store.clear()
@@ -2033,6 +2137,7 @@ class Inspector:
         self.reach(off, lambda: (self.dis_entry.set_text("0x%x" % off), self.disassemble(off)))
 
     def on_entry(self):
+        self._dirty["disasm"] = False
         self.nb.set_current_page(self.DISASM)
         self.dis_entry.set_text("0x%x" % self.first["entry_offset"])
         self.on_disassemble()
@@ -2048,24 +2153,29 @@ class Inspector:
         top.pack_end(self.str_count, False, False, 0)
         box.pack_start(top, False, False, 0)
         self.str_store = Gtk.ListStore(str, str)
-        tv = Gtk.TreeView(model=self.str_store)
-        tv.set_tooltip_text("Double-click a string to open it in Hex")
+        self.str_tv = Gtk.TreeView(model=self.str_store)
+        self.str_tv.set_tooltip_text("Double-click a string to open it in Hex")
         for title, col in (("Offset", 0), ("String", 1)):
             column = Gtk.TreeViewColumn(title, Gtk.CellRendererText(family="monospace"), text=col)
             column.set_resizable(True)
-            tv.append_column(column)
-        tv.connect("row-activated", lambda _tv, path, _c: self.jump_hex(int(self.str_store[path][0], 16)))
+            self.str_tv.append_column(column)
+        self.str_tv.connect("row-activated", lambda _tv, path, _c: self.jump_hex(int(self.str_store[path][0], 16)))
         sw = Gtk.ScrolledWindow(vexpand=True)
-        sw.add(tv)
+        sw.add(self.str_tv)
         box.pack_start(sw, True, True, 0)
         return box
 
     def fill_strings(self):
-        rows = core.extract_strings(self.ins["data"], base_offset=self.ins["sample_offset"])
+        self._dirty["strings"] = False
+        if self._str_rows is None:
+            self._str_rows = core.extract_strings(self.ins["data"], base_offset=self.ins["sample_offset"])
+        rows = self._str_rows
         shown = core.filter_strings(rows, self.str_search.get_text())
+        self.str_tv.set_model(None)
         self.str_store.clear()
         for off, text in shown:
             self.str_store.append(["0x%08x" % off, text])
+        self.str_tv.set_model(self.str_store)
         self.str_count.set_text("%d of %d strings (4+ printable characters)" % (len(shown), len(rows)))
 
 
