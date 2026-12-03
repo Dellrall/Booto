@@ -5,10 +5,14 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
-BOOTO = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "booto")
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BOOTO = os.path.join(REPO_ROOT, "bin", "booto")
+sys.path.insert(0, os.path.join(REPO_ROOT, "gui"))
+import booto_gui_core as core
 
 
 @unittest.skipUnless(os.access(BOOTO, os.X_OK), "bin/booto not built")
@@ -74,6 +78,28 @@ class CliJsonTest(unittest.TestCase):
         d = json.loads(out.stdout)
         self.assertEqual(set(d), {"state", "dev", "encrypted", "mount_point", "cases_dir", "can_create"})
         self.assertIn(d["state"], ("unlocked", "locked", "unavailable"))
+
+    def test_health_map_cli_to_gui_round_trip(self):
+        for extra in ((), ("--map-full",)):
+            out = self.run_booto("--disk-map", BOOTO, "--map-cells", "32", *extra)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            parsed = core.parse_health_map_json(out.stdout)
+            self.assertEqual(parsed["kind"], "disk")
+            self.assertEqual(parsed["cells"], 32)
+            self.assertEqual(parsed["dead"], 0)
+            self.assertEqual(parsed["bad_bytes"], 0)
+            self.assertEqual(parsed["mode"], "full" if extra else "sampled")
+            self.assertIn("Booto Storage Block Map", core.format_health_map_report(parsed))
+
+        out = self.run_booto("--ram-map", "4", "--map-cells", "32")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        parsed = core.parse_health_map_json(out.stdout)
+        self.assertEqual(parsed["kind"], "ram")
+        self.assertEqual(parsed["cells"], 32)
+        self.assertEqual(parsed["ok"] + parsed["slow"] + parsed["dead"] + parsed["reserved"], 32)
+        self.assertEqual(parsed["dead"], 0)
+        self.assertEqual(parsed["errors"], 0)
+        self.assertIn("Booto RAM Block Map", core.format_health_map_report(parsed))
 
 
 if __name__ == "__main__":
