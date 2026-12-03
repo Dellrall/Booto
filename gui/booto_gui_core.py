@@ -651,7 +651,10 @@ INSPECT_MAX_BYTES = 256 * 1024
 INSPECT_MAX_REGIONS = 32
 INSPECT_BLOCK = 4096
 INSPECT_MAX_B64 = 4 * ((INSPECT_MAX_BYTES + 2) // 3)
+INSPECT_MAX_IMPORTS = 128
+INSPECT_ARCHES = ("x86_64", "i386", "arm64", "arm", "riscv", "mbr16", "")
 MAX_INSPECT_JSON = 1024 * 1024
+MAX_FILE_OFFSET = (1 << 63) - 1  # --inspect-offset is a uint64; offsets past int64 are no real file
 
 
 def _finite(v, lo, hi):
@@ -680,6 +683,8 @@ def parse_inspect(text):
     sha, md5 = _str(doc.get("sha256"), 64), _str(doc.get("md5"), 32)
     regions = doc.get("regions") if isinstance(doc.get("regions"), list) else []
     blocks = doc.get("block_entropy") if isinstance(doc.get("block_entropy"), list) else []
+    imports = doc.get("imports") if isinstance(doc.get("imports"), list) else []
+    arch, entry = _str(doc.get("arch"), 16), doc.get("entry_offset")
     return {
         "path": _str(doc.get("path")),
         "format": _str(doc.get("format"), 64) or "unknown",
@@ -693,6 +698,12 @@ def parse_inspect(text):
                     for r in regions[:INSPECT_MAX_REGIONS] if isinstance(r, dict)],
         "block_size": _int(doc.get("block_size")) or INSPECT_BLOCK,
         "block_entropy": [_finite(b, 0.0, 8.0) for b in blocks[:INSPECT_MAX_BYTES // INSPECT_BLOCK]],
+        "sample_offset": min(_int(doc.get("sample_offset")), MAX_FILE_OFFSET),
+        "arch": arch if arch in INSPECT_ARCHES else "",
+        "entry_offset": _signed(entry, -1, MAX_FILE_OFFSET) if type(entry) is int else -1,
+        "signer": _str(doc.get("signer"), 128),
+        "imports_total": _int(doc.get("imports_total")),
+        "imports": list(itertools.islice((i[:128] for i in imports if isinstance(i, str)), INSPECT_MAX_IMPORTS)),
         "sample_len": len(data),
         "data": data,
     }
@@ -715,29 +726,206 @@ def inspect_matches(finding, inspect):
     return where.startswith("/") and (inspect["path"] == where or inspect["path"].endswith(where))
 
 
-def build_inspect_file_args(booto, path):
+def build_inspect_file_args(booto, path, offset=0):
+    """booto --inspect-file <path> [--inspect-offset <offset>]: booto reads the file, never booto-gui."""
     if not isinstance(path, str) or not path or "\0" in path:
         raise ValueError("empty file path")
-    return [booto, "--inspect-file", os.path.abspath(path)]
+    if isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset <= MAX_FILE_OFFSET:
+        raise ValueError("offset must be a non-negative integer")
+    args = [booto, "--inspect-file", os.path.abspath(path)]
+    return args + ["--inspect-offset", str(offset)] if offset else args
 
 
-def hex_row(data, off):
-    """One row as inspect_hex_row() in src/inspect.c prints it."""
+HEX_ADDR_WIDTH = 8
+
+
+def hex_row(data, off, base_offset=0):
+    """One row as inspect_hex_row() in src/inspect.c prints it, addressed by absolute file offset."""
     chunk = data[off:off + 16]
     hexs = "".join(("%02x " % chunk[i] if i < len(chunk) else "   ") + (" " if i == 7 else "") for i in range(16))
     text = "".join(chr(b) if 0x20 <= b < 0x7f else "." for b in chunk)
-    return "%08x  %s |%s|" % (off, hexs, text)
+    return "%08x  %s |%s|" % (base_offset + off, hexs, text)
 
 
-def format_hex_lines(data, max_bytes=INSPECT_MAX_BYTES):
+def format_hex_lines(data, base_offset=0, max_bytes=INSPECT_MAX_BYTES):
     data = bytes(data[:max_bytes])
-    return [hex_row(data, off) for off in range(0, len(data), 16)]
+    return [hex_row(data, off, base_offset) for off in range(0, len(data), 16)]
 
 
-def extract_strings(data, min_len=4, max_strings=2000):
-    """[(offset, text)] of printable ASCII runs of at least min_len bytes."""
+def hex_addr_width(base_offset, data_len):
+    """Digits of the row address: 8, or more once the last row's offset passes 0xffffffff."""
+    return max(HEX_ADDR_WIDTH, len("%x" % (base_offset + max(0, data_len - 1))))
+
+
+def hex_byte_cols(i, addr_width=HEX_ADDR_WIDTH):
+    """(hex column, ASCII column) of byte i (0..15) in a hex_row line."""
+    return addr_width + 2 + 3 * i + (i >= 8), addr_width + 2 + 51 + i
+
+
+def hex_cursor_to_rel_offset(line_index, col_index, data_len, addr_width=HEX_ADDR_WIDTH):
+    """Byte index in data under a cursor at (line, column) of format_hex_lines text; clamped to 0..data_len-1."""
+    if data_len <= 0:
+        return 0
+    hex_start, ascii_start = hex_byte_cols(0, addr_width)
+    c = col_index - hex_start
+    if col_index >= ascii_start:
+        i = col_index - ascii_start
+    elif c >= 24:          # the extra gap after byte 7 belongs to byte 7
+        i = (c - 1) // 3
+    else:
+        i = max(0, c) // 3
+    rel = max(0, line_index) * 16 + min(max(i, 0), 15)
+    return min(rel, data_len - 1)
+
+
+def rel_offset_to_hex_cursor(rel_off, addr_width=HEX_ADDR_WIDTH):
+    """(line, hex column, ASCII column) of byte rel_off in format_hex_lines text."""
+    rel_off = max(0, int(rel_off))
+    hex_col, ascii_col = hex_byte_cols(rel_off % 16, addr_width)
+    return rel_off // 16, hex_col, ascii_col
+
+
+def page_offset_for(abs_offset, page_size=INSPECT_MAX_BYTES):
+    return (max(0, int(abs_offset)) // page_size) * page_size
+
+
+OFFSET_RES = (re.compile(r"0x([0-9a-f]+)"), re.compile(r"([0-9a-f]+)h"), re.compile(r"([0-9]+)"))
+
+
+def parse_offset(text):
+    """'512', '0x7c00' or '7c00h' -> int; anything else (negative, empty, '0b1', '1_0') raises ValueError."""
+    t = (text or "").strip().lower() if isinstance(text, str) else ""
+    for base, rx in zip((16, 16, 10), OFFSET_RES):
+        m = rx.fullmatch(t)
+        if m and len(m.group(1)) <= 20:
+            v = int(m.group(1), base)
+            if v <= MAX_FILE_OFFSET:
+                return v
+            break
+    raise ValueError("not an offset: use decimal (512) or hex (0x7c00)")
+
+
+MAX_PATTERN = 64
+
+
+def parse_hex_pattern(text):
+    """'55 aa', '4d5a9000', '0x55,0xaa', '55:aa' -> bytes (at most 64); malformed raises ValueError."""
+    if not isinstance(text, str):
+        raise ValueError("empty hex pattern")
+    parts = [p[2:] if p.lower().startswith("0x") else p for p in re.split(r"[\s,:]+", text.strip()) if p]
+    digits = "".join(parts)
+    if not digits:
+        raise ValueError("empty hex pattern")
+    if not re.fullmatch(r"[0-9a-fA-F]+", digits) or any(len(p) % 2 for p in parts):
+        raise ValueError("hex pattern must be pairs of hex digits, like 55 aa")
+    if len(digits) > MAX_PATTERN * 2:
+        raise ValueError("hex pattern is longer than %d bytes" % MAX_PATTERN)
+    return bytes.fromhex(digits)
+
+
+def find_bytes(data, query, hex_mode=True, base_offset=0, max_matches=500):
+    """([(abs_offset, length)], truncated): hex pattern, or case-insensitive ASCII; overlapping matches count."""
+    if hex_mode:
+        needle, hay = parse_hex_pattern(query), bytes(data)
+    else:
+        needle = (query or "").encode("utf-8") if isinstance(query, str) else b""
+        if not needle or len(needle) > MAX_PATTERN:
+            raise ValueError("search text must be 1 to %d bytes" % MAX_PATTERN)
+        needle, hay = needle.lower(), bytes(data).lower()
+    matches, pos = [], hay.find(needle)
+    while pos >= 0:
+        if len(matches) >= max_matches:
+            return matches, True
+        matches.append((base_offset + pos, len(needle)))
+        pos = hay.find(needle, pos + 1)
+    return matches, False
+
+
+def section_for_offset(regions, abs_offset):
+    for r in regions or ():
+        if r["offset"] <= abs_offset < r["offset"] + r["size"]:
+            return r["name"]
+    return ""
+
+
+def decode_at_offset(data, rel_off, base_offset=0, regions=()):
+    """Values of the bytes at data[rel_off]: little-endian ints, or '-' when fewer bytes remain."""
+    def num(n, signed=False):
+        if not 0 <= rel_off <= len(data) - n:
+            return "-"
+        v = int.from_bytes(data[rel_off:rel_off + n], "little", signed=signed)
+        return "%d" % v if signed else "%d (0x%0*x)" % (v, n * 2, v)
+    b = data[rel_off] if 0 <= rel_off < len(data) else None
+    return {"offset": base_offset + rel_off, "section": section_for_offset(regions, base_offset + rel_off),
+            "uint8": num(1), "int8": num(1, True), "uint16_le": num(2), "uint32_le": num(4), "uint64_le": num(8),
+            "ascii": chr(b) if b is not None and 0x20 <= b < 0x7f else "."}
+
+
+# ---------- read-only disassembly of the captured sample (python3-capstone) ----------
+
+DISASM_MAX_INSNS = 4096
+DISASM_MAX_INPUT = 16 * 1024
+MBR_LOAD_ADDR = 0x7c00
+NO_CAPSTONE = "python3-capstone is not installed; disassembly is unavailable on this host."
+# arch -> ((arch constant names, newest first), mode constant name)
+CS_ARCHES = {"x86_64": (("CS_ARCH_X86",), "CS_MODE_64"), "i386": (("CS_ARCH_X86",), "CS_MODE_32"),
+             "mbr16": (("CS_ARCH_X86",), "CS_MODE_16"), "arm64": (("CS_ARCH_ARM64", "CS_ARCH_AARCH64"), "CS_MODE_ARM"),
+             "arm": (("CS_ARCH_ARM",), "CS_MODE_ARM"), "riscv": (("CS_ARCH_RISCV",), "CS_MODE_RISCV64")}
+
+
+def disasm_address(arch, abs_offset):
+    """Shown address: the file offset, except an mbr16 boot sector (offset < 512), shown where the BIOS
+    loads it (0x7c00 + offset)."""
+    return MBR_LOAD_ADDR + abs_offset if arch == "mbr16" and abs_offset < 512 else abs_offset
+
+
+def disassemble_sample(data, arch, sample_offset=0, start_offset=None, max_insns=256, capstone_mod=None):
+    """Disassemble up to max_insns instructions of the in-memory sample, at most 16 KiB of it, from start_offset
+    (absolute file offset; None = sample_offset). Never reads a file and never raises on hostile bytes."""
+    start = sample_offset if start_offset is None else start_offset
+    res = {"available": False, "error": "", "arch": arch, "start": start, "rows": []}
+    cs = capstone_mod
+    if cs is None:
+        try:
+            import capstone as cs
+        except ImportError:
+            cs = None
+    if cs is None:
+        res["error"] = NO_CAPSTONE
+        return res
+    res["available"] = True
+    spec = CS_ARCHES.get(arch)
+    cs_arch = next((getattr(cs, n) for n in spec[0] if hasattr(cs, n)), None) if spec else None
+    cs_mode = getattr(cs, spec[1], None) if spec else None
+    if cs_arch is None or cs_mode is None:
+        res["error"] = ("Unknown architecture: disassembly needs a PE, ELF or MBR sample." if not arch else
+                        "This Capstone build cannot disassemble %s." % arch)
+        return res
+    if isinstance(start, bool) or not isinstance(start, int) or not sample_offset <= start < sample_offset + len(data):
+        res["error"] = "Offset is outside the captured bytes (0x%x - 0x%x)." % (
+            sample_offset, sample_offset + max(0, len(data) - 1))
+        return res
+    rel = start - sample_offset
+    code = bytes(data[rel:rel + DISASM_MAX_INPUT])
+    try:
+        md = cs.Cs(cs_arch, cs_mode)
+        for insn in itertools.islice(md.disasm(code, disasm_address(arch, start)), max(0, min(max_insns,
+                                                                                               DISASM_MAX_INSNS))):
+            res["rows"].append({"addr": "0x%x" % insn.address, "bytes": " ".join("%02x" % b for b in insn.bytes),
+                                "mnemonic": _str(insn.mnemonic, 32), "op_str": _str(insn.op_str, 256)})
+    except Exception as e:  # CsError, or a Capstone build without this arch: report it, never crash the GUI
+        res["error"] = "Capstone could not disassemble %s: %s" % (arch, e)
+        return res
+    if not res["rows"]:
+        res["error"] = "No valid %s instructions at 0x%x." % (arch, start)
+    return res
+
+
+def extract_strings(data, base_offset=0, min_len=4, max_strings=2000):
+    """[(absolute offset, text)] of printable ASCII runs of at least min_len bytes."""
     found = re.finditer(rb"[\x20-\x7e]{%d,}" % max(1, int(min_len)), bytes(data[:INSPECT_MAX_BYTES]))
-    return [(m.start(), m.group().decode("ascii")[:MAX_FIELD]) for m in itertools.islice(found, max_strings)]
+    return [(base_offset + m.start(), m.group().decode("ascii")[:MAX_FIELD])
+            for m in itertools.islice(found, max_strings)]
 
 
 def filter_strings(rows, query):
