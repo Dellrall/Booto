@@ -678,6 +678,279 @@ class ToolArgTests(unittest.TestCase):
                              os.path.join(os.path.realpath(d), "ok.txt"))
 
 
+
+class ReportDiffTests(unittest.TestCase):
+    def old_new(self):
+        old = core.parse_report(threat_report())
+        doc = json.loads(threat_report())
+        doc["case_metadata"]["case_id"] = "T2"
+        doc["verdict"] = "SUSPICIOUS"
+        doc["findings"] = doc["findings"][1:] + [dict(doc["findings"][1]),
+                                                {"engine": "MBR/VBR", "severity": "HIGH", "name": "MBR hook",
+                                                 "where": "/dev/sda", "rule": "MBR_HOOK", "hash": "", "detail": ""}]
+        doc["host_firmware"]["checks"][0]["result"] = "pass"
+        doc["host_firmware"]["checks"].append({"name": "TPM present", "result": "pass", "detail": ""})
+        return old, core.parse_report(json.dumps(doc))
+
+    def test_diff(self):
+        old, new = self.old_new()
+        d = core.diff_reports(old, new)
+        self.assertEqual((d["old_verdict"], d["new_verdict"], d["verdict_changed"]), ("THREATS", "SUSPICIOUS", True))
+        self.assertEqual((d["old_case_id"], d["new_case_id"]), ("T1", "T2"))
+        self.assertEqual(d["old_time"], "2026-12-02 00:36:45 UTC")
+        self.assertEqual([f["rule"] for f in d["removed_findings"]], ["LKM_DIAMORPHINE"])
+        # the second copy of PERSIST_LD_PRELOAD is new: duplicates count one for one
+        self.assertEqual([f["rule"] for f in d["added_findings"]], ["PERSIST_LD_PRELOAD", "MBR_HOOK"])
+        self.assertEqual(d["unchanged_count"], 2)
+        self.assertEqual([(c["name"], c["old_status"], c["new_status"]) for c in d["firmware_changes"]],
+                         [("Secure Boot on", "fail", "pass"), ("TPM present", "", "pass")])
+        self.assertIs(d["disk_changed"], False)
+        self.assertEqual(d["head_before_old"], H1)
+
+    def test_same_report_and_reorder(self):
+        old = core.parse_report(threat_report())
+        new = core.parse_report(threat_report())
+        new["findings"].reverse()
+        d = core.diff_reports(old, new)
+        self.assertFalse(d["verdict_changed"])
+        self.assertEqual((d["added_findings"], d["removed_findings"], d["unchanged_count"]), ([], [], 3))
+        self.assertEqual(d["firmware_changes"], [])
+
+    def test_hash_case_and_severity_in_key(self):
+        old = core.parse_report(threat_report())
+        new = core.parse_report(threat_report())
+        new["findings"][0]["hash"] = H2.upper()
+        new["findings"][1]["severity"] = "HIGH"
+        d = core.diff_reports(old, new)
+        self.assertEqual([f["rule"] for f in d["added_findings"]], ["PERSIST_LD_PRELOAD"])
+        self.assertEqual([f["severity"] for f in d["removed_findings"]], ["MEDIUM"])
+
+    def test_disk_fingerprint(self):
+        old = core.parse_report(threat_report())
+        new = core.parse_report(threat_report())
+        new["metadata"]["target_first_mib_sha256_before"] = H2
+        self.assertIs(core.diff_reports(old, new)["disk_changed"], True)
+        for missing in ("", "not-a-hash", None):
+            new["metadata"]["target_first_mib_sha256_before"] = missing
+            self.assertIsNone(core.diff_reports(old, new)["disk_changed"])
+        real = core.parse_report(REAL_REPORT)  # folder scan, no firmware block
+        d = core.diff_reports(real, old)
+        self.assertIsNone(d["disk_changed"])
+        self.assertEqual(len(d["added_findings"]), 3)
+        self.assertEqual(len(d["firmware_changes"]), 2)
+
+    def test_load_report_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "case_T1.json")
+            with open(p, "w") as f:
+                f.write(threat_report())
+            self.assertEqual(core.load_report_file(p)["verdict"], "THREATS")
+            bad = os.path.join(d, "bad.json")
+            with open(bad, "w") as f:
+                f.write("[1, 2")
+            for path in (bad, d, os.path.join(d, "missing.json"), "", "a\0b"):
+                with self.assertRaises(ValueError, msg=path):
+                    core.load_report_file(path)
+
+
+MACTIME_CSV = (
+    'Date,Size,Type,Mode,UID,GID,Meta,File Name\r\n'
+    'Sun Sep 13 2020 20:26:40,512,...b,-/-rw-r--r--,0,0,123,"/etc/pass,wd ""x"""\r\n'
+    'Wed Nov 15 2023 06:13:20,512,ma..,-/-rw-r--r--,0,0,123,"/etc/pass,wd ""x"""\r\n'
+    'Wed Nov 15 2023 06:13:20,900,.a..,r/rrwxr-xr-x,0,0,124,"/bin/ls"\r\n'
+    'Wed Nov 15 2023 06:14:10,900,m.cb,r/rrwxr-xr-x,0,0,124,"/bin/new\nline"\r\n'
+)
+
+
+class TimelineTests(unittest.TestCase):
+    def test_parse(self):
+        rows, truncated = core.parse_mactime_csv(MACTIME_CSV)
+        self.assertFalse(truncated)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0], {"date": "Sun Sep 13 2020 20:26:40", "size": "512", "macb": "...b",
+                                   "mode": "-/-rw-r--r--", "file": '/etc/pass,wd "x"'})
+        self.assertEqual(rows[3]["file"], "/bin/new\nline")
+        self.assertEqual(core.parse_mactime_csv(MACTIME_CSV.encode())[0], rows)
+
+    def test_truncation(self):
+        line = "Wed Nov 15 2023 06:13:20,1,m...,-/-rw-r--r--,0,0,1,/f\n"
+        rows, truncated = core.parse_mactime_csv(line * 10, max_rows=4)
+        self.assertEqual((len(rows), truncated), (4, True))
+        rows, truncated = core.parse_mactime_csv(line * 4, max_rows=4)
+        self.assertEqual((len(rows), truncated), (4, False))
+
+    def test_hostile(self):
+        for text in ("", None, "garbage", "a,b,c\n", '"unterminated,1,2', "\0" * 100, "x" * 200000,
+                     '"' + "y" * 200000 + '"\n' + "D,1,m...,m,0,0,1,/ok\n"):
+            rows, _ = core.parse_mactime_csv(text)
+            self.assertLessEqual(len(rows), 1)
+        rows, _ = core.parse_mactime_csv('"' + "y" * 200000 + '"\n' + "D,1,m...,m,0,0,1,/ok\n")
+        self.assertEqual([r["file"] for r in rows], ["/ok"])
+        rows, _ = core.parse_mactime_csv("D,%s,mmmmmm,m,0,0,1,%s\n" % ("9" * 100, "f" * 10000))
+        self.assertEqual((len(rows[0]["size"]), rows[0]["macb"], len(rows[0]["file"])), (32, "mmmm", core.MAX_FIELD))
+        import random
+        rnd = random.Random(151)
+        for _ in range(200):
+            blob = bytes(rnd.randrange(256) for _ in range(rnd.randrange(400)))
+            rows, _ = core.parse_mactime_csv(blob + b"\n" + blob.replace(b"\n", b","))
+            for r in rows:
+                self.assertEqual(set(r), {"date", "size", "macb", "mode", "file"})
+
+    def test_filter(self):
+        rows, _ = core.parse_mactime_csv(MACTIME_CSV)
+        self.assertEqual(len(core.filter_timeline_rows(rows)), 4)
+        self.assertEqual(len(core.filter_timeline_rows(rows, "PASS")), 2)
+        self.assertEqual(len(core.filter_timeline_rows(rows, "2023")), 3)
+        self.assertEqual([r["file"] for r in core.filter_timeline_rows(rows, macb_filter="b")],
+                         ['/etc/pass,wd "x"', "/bin/new\nline"])
+        self.assertEqual(len(core.filter_timeline_rows(rows, macb_filter="m")), 2)
+        self.assertEqual(len(core.filter_timeline_rows(rows, macb_filter="c")), 1)
+        self.assertEqual(len(core.filter_timeline_rows(rows, "ls", "a")), 1)
+        self.assertEqual(len(core.filter_timeline_rows(rows, macb_filter="x")), 4)
+
+    def test_csv_round_trip(self):
+        rows, _ = core.parse_mactime_csv(MACTIME_CSV)
+        text = core.timeline_csv_text(rows)
+        self.assertTrue(text.startswith("Date,Size,MACB,Mode,File\r\n"))
+        import csv
+        import io
+        back = list(csv.reader(io.StringIO(text, newline="")))[1:]
+        self.assertEqual([r[4] for r in back], [r["file"] for r in rows])
+
+    def test_args(self):
+        with tempfile.TemporaryDirectory() as d:
+            body = os.path.join(d, "bodyfile.txt")
+            open(body, "w").close()
+            self.assertEqual(core.build_mactime_args(body, which=lambda n: "/usr/bin/" + n),
+                             ["/usr/bin/mactime", "-d", "-b", body])
+            with self.assertRaisesRegex(ValueError, "mactime is not installed"):
+                core.build_mactime_args(body, which=lambda n: None)
+            for bad in ("", "a\0b", d, os.path.join(d, "missing")):
+                with self.assertRaises(ValueError, msg=bad):
+                    core.build_mactime_args(bad, which=lambda n: "/usr/bin/" + n)
+
+
+SMART_SATA = """smartctl 7.3 2022-02-28 r5338 [x86_64-linux-6.1.0] (local build)
+=== START OF INFORMATION SECTION ===
+Model Family:     Samsung based SSDs
+Device Model:     Samsung SSD 860 EVO 500GB
+Serial Number:    S3Z1NB0K123456A
+User Capacity:    500,107,862,016 bytes [500 GB]
+
+=== START OF READ SMART DATA SECTION ===
+SMART overall-health self-assessment test result: PASSED
+
+SMART Attributes Data Structure revision number: 1
+ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_FAILED RAW_VALUE
+  5 Reallocated_Sector_Ct   0x0033   100   100   010    Pre-fail  Always       -       0
+  9 Power_On_Hours          0x0032   095   095   000    Old_age   Always       -       21432h+05m+12.345s
+194 Temperature_Celsius     0x0022   064   052   000    Old_age   Always       -       36 (Min/Max 18/48)
+197 Current_Pending_Sector  0x0012   100   100   000    Old_age   Always       -       0
+"""
+
+SMART_NVME = """=== START OF INFORMATION SECTION ===
+Model Number:                       WDC PC SN730 SDBQNTY-512G-1001
+Serial Number:                      19476E800123
+=== START OF SMART DATA SECTION ===
+SMART overall-health self-assessment test result: PASSED
+
+SMART/Health Information (NVMe Log 0x02)
+Critical Warning:                   0x00
+Temperature:                        41 Celsius
+Percentage Used:                    3%
+Power On Hours:                     1,234
+Media and Data Integrity Errors:    0
+"""
+
+NVME_CLI = """Smart Log for NVME device:nvme0n1 namespace-id:ffffffff
+critical_warning			: 0
+temperature				: 41 °C (314 K)
+available_spare				: 100%
+percentage_used				: 3%
+power_on_hours				: 1,234
+media_errors				: 2
+"""
+
+
+class DiskHealthTests(unittest.TestCase):
+    def test_parent_disk(self):
+        for dev, disk in (("/dev/sda2", "/dev/sda"), ("/dev/sdab12", "/dev/sdab"), ("/dev/vda1", "/dev/vda"),
+                          ("/dev/xvda1", "/dev/xvda"), ("/dev/hdb3", "/dev/hdb"),
+                          ("/dev/nvme0n1p2", "/dev/nvme0n1"), ("/dev/nvme10n2p15", "/dev/nvme10n2"),
+                          ("/dev/mmcblk0p1", "/dev/mmcblk0"), ("/dev/sda", "/dev/sda"),
+                          ("/dev/nvme0n1", "/dev/nvme0n1"), ("/dev/mmcblk0", "/dev/mmcblk0")):
+            self.assertEqual(core.parent_disk(dev), disk, dev)
+        for mapper in ("/dev/mapper/booto_sda2", "/dev/dm-0"):
+            with self.assertRaisesRegex(ValueError, "not a decrypted mapper"):
+                core.parent_disk(mapper)
+        for bad in ("", None, "sda", "/dev/sda;id", "/dev/../etc/passwd", "-x", "/dev/sda 1"):
+            with self.assertRaises(ValueError, msg=bad):
+                core.parent_disk(bad)
+
+    def test_args_read_only(self):
+        both = lambda n: "/usr/sbin/" + n  # noqa: E731
+        nvme_only = lambda n: "/usr/sbin/nvme" if n == "nvme" else None  # noqa: E731
+        self.assertEqual(core.build_disk_health_args("/dev/sda2", which=both),
+                         ["/usr/sbin/smartctl", "-i", "-H", "-A", "/dev/sda"])
+        self.assertEqual(core.build_disk_health_args("/dev/nvme0n1p2", which=both),
+                         ["/usr/sbin/smartctl", "-i", "-H", "-A", "/dev/nvme0n1"])
+        self.assertEqual(core.build_disk_health_args("/dev/nvme0n1p2", which=nvme_only),
+                         ["/usr/sbin/nvme", "smart-log", "/dev/nvme0n1"])
+        for dev, which in (("/dev/sda", nvme_only), ("/dev/nvme0n1", lambda n: None)):
+            with self.assertRaisesRegex(ValueError, "smartctl is not installed"):
+                core.build_disk_health_args(dev, which=which)
+        with self.assertRaises(ValueError):
+            core.build_disk_health_args("/dev/mapper/x", which=both)
+        for dev, which in (("/dev/sda1", both), ("/dev/nvme0n1p1", both), ("/dev/nvme0n1p1", nvme_only)):
+            args = core.build_disk_health_args(dev, which=which)
+            for flag in ("-t", "--test", "-s", "--smart", "-o", "-S", "-X", "--abort", "-l", "format", "write"):
+                self.assertNotIn(flag, args)
+
+    def test_parse_sata(self):
+        s = core.parse_smart_summary(SMART_SATA)
+        self.assertEqual(s, {"health": "PASSED", "model": "Samsung SSD 860 EVO 500GB", "serial": "S3Z1NB0K123456A",
+                             "temperature": "36 C", "power_on_hours": "21432", "reallocated_sectors": "0",
+                             "pending_sectors": "0", "media_errors": "", "percentage_used": ""})
+        failed = SMART_SATA.replace("result: PASSED", "result: FAILED!").replace(
+            "Always       -       0\n  9", "Always       FAILING_NOW 1500\n  9")
+        s = core.parse_smart_summary(failed)
+        self.assertEqual((s["health"], s["reallocated_sectors"]), ("FAILED", "1500"))
+        self.assertEqual(core.parse_smart_summary("SMART Health Status: OK\nSerial number: X1\n")["health"], "PASSED")
+        self.assertEqual(core.parse_smart_summary("SMART Health Status: FAILURE PREDICTION THRESHOLD EXCEEDED")
+                         ["health"], "FAILED")
+
+    def test_parse_nvme(self):
+        s = core.parse_smart_summary(SMART_NVME)
+        self.assertEqual((s["health"], s["model"], s["serial"], s["temperature"], s["power_on_hours"],
+                          s["media_errors"], s["percentage_used"]),
+                         ("PASSED", "WDC PC SN730 SDBQNTY-512G-1001", "19476E800123", "41 C", "1,234", "0", "3%"))
+        s = core.parse_smart_summary(NVME_CLI)
+        self.assertEqual((s["health"], s["model"], s["temperature"], s["power_on_hours"], s["media_errors"],
+                          s["percentage_used"]), ("PASSED", "", "41 C", "1,234", "2", "3%"))
+        self.assertEqual(core.parse_smart_summary(NVME_CLI.replace(": 0\n", ": 0x4\n", 1))["health"], "FAILED")
+
+    def test_parse_garbage(self):
+        empty = core.parse_smart_summary("")
+        self.assertEqual(empty["health"], "UNKNOWN")
+        self.assertFalse(any(v for k, v in empty.items() if k != "health"))
+        for text in (None, b"\xff\xfe\x00", "::::\n:", "5 x 0x y\n" * 50, "  5 a 0x1 1 1 1 a b c\n",
+                     "Device Model:" + "A" * 10000, "critical_warning : zz\n", "Temperature: hot\n" * 3):
+            s = core.parse_smart_summary(text)
+            self.assertLessEqual(max(len(v) for v in s.values()), 128)
+        self.assertEqual(core.parse_smart_summary("critical_warning : zz")["health"], "UNKNOWN")
+        self.assertEqual(core.parse_smart_summary("Temperature: hot")["temperature"], "")
+
+    def test_exit_codes(self):
+        sm, nv = ["/usr/sbin/smartctl", "-i", "-H", "-A", "/dev/sda"], ["/usr/sbin/nvme", "smart-log", "/dev/nvme0n1"]
+        ok, none = core.parse_smart_summary(SMART_SATA), core.parse_smart_summary("")
+        self.assertEqual(core.disk_health_error(sm, 0, ok), "")
+        self.assertEqual(core.disk_health_error(sm, 4 | 32, ok), "")  # warnings with valid output
+        self.assertIn("exit status 2", core.disk_health_error(sm, 2, none))
+        self.assertIn("could not read", core.disk_health_error(sm, 0, none))
+        self.assertTrue(core.disk_health_error(sm, 1, ok))
+        self.assertTrue(core.disk_health_error(nv, 1, core.parse_smart_summary(NVME_CLI)))
+        self.assertEqual(core.disk_health_error(nv, 0, core.parse_smart_summary(NVME_CLI)), "")
+
 class SyntaxTests(unittest.TestCase):
     def test_gui_compiles(self):
         with tempfile.TemporaryDirectory() as d:
