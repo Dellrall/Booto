@@ -8,6 +8,7 @@ Logic lives in booto_gui_core (tested headless); this file is widgets only.
 
 import argparse
 import collections
+import json
 import os
 import subprocess
 import sys
@@ -169,6 +170,237 @@ def in_thread(work, done):
             res = e
         GLib.idle_add(done, res)
     threading.Thread(target=run, daemon=True).start()
+
+MAP_COLOURS = {"ok": "#2ea043", "slow": "#d29922", "dead": "#f85149", "skipped": "#30363d", "reserved": "#388bfd"}
+MAP_LEGEND = (("ok", "Healthy"), ("slow", "Slow / degraded (>= 50 ms)"), ("dead", "Dead / unreadable / bit error"),
+              ("skipped", "Skipped"), ("reserved", "Reserved (live OS RAM)"))
+MAP_RESPONSE = 1001
+
+
+def _rgba(hexcol):
+    c = Gdk.RGBA()
+    c.parse(hexcol)
+    return c
+
+
+class BlockMapView(Gtk.DrawingArea):
+    """Cairo grid of blocks; hover or arrow keys select one and call on_select(index or None)."""
+
+    def __init__(self, on_select):
+        super().__init__(hexpand=True, vexpand=True, can_focus=True)
+        self.data, self.cols, self.rows, self.sel, self.on_select = None, 1, 1, None, on_select
+        self.set_size_request(320, 320)
+        self.get_accessible().set_name("Block health map")
+        self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK |
+                        Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.KEY_PRESS_MASK)
+        self.colours = {k: _rgba(v) for k, v in MAP_COLOURS.items()}
+        self.connect("draw", self.on_draw)
+        self.connect("motion-notify-event", lambda _w, e: self.select(self.cell_at(e.x, e.y)))
+        self.connect("button-press-event", lambda _w, e: (self.grab_focus(), self.select(self.cell_at(e.x, e.y))))
+        self.connect("leave-notify-event", lambda *_: self.select(None))
+        self.connect("key-press-event", self.on_key)
+
+    def set_data(self, data):
+        self.data = data
+        self.cols, self.rows = core.health_map_grid_dims(data["cells"] if data else 0)
+        self.select(None)
+        self.queue_draw()
+
+    def cell_at(self, x, y):
+        if not self.data:
+            return None
+        return core.health_map_cell_at(x, y, self.get_allocated_width(), self.get_allocated_height(),
+                                       self.cols, self.rows, self.data["cells"])
+
+    def select(self, i):
+        if i != self.sel:
+            self.sel = i
+            self.queue_draw()
+            self.on_select(i)
+
+    def on_key(self, _w, e):
+        if not self.data or not self.data["cells"]:
+            return False
+        step = {Gdk.KEY_Left: -1, Gdk.KEY_Right: 1, Gdk.KEY_Up: -self.cols, Gdk.KEY_Down: self.cols}.get(e.keyval)
+        if step is None:
+            return False
+        self.select(min(max((self.sel or 0) + step if self.sel is not None else 0, 0), self.data["cells"] - 1))
+        return True
+
+    def on_draw(self, _w, cr):
+        w, h = self.get_allocated_width(), self.get_allocated_height()
+        Gdk.cairo_set_source_rgba(cr, _rgba("#0f1419"))
+        cr.paint()
+        if not self.data:
+            return False
+        cw, ch = w / self.cols, h / self.rows
+        for b in self.data["blocks"]:
+            x, y = (b["i"] % self.cols) * cw, (b["i"] // self.cols) * ch
+            Gdk.cairo_set_source_rgba(cr, self.colours[b["status"]])
+            cr.rectangle(x + 1, y + 1, cw - 2, ch - 2)
+            cr.fill()
+        if self.sel is not None:
+            Gdk.cairo_set_source_rgba(cr, _rgba("#e6edf3"))
+            cr.set_line_width(2)
+            cr.rectangle((self.sel % self.cols) * cw + 1, (self.sel // self.cols) * ch + 1, cw - 2, ch - 2)
+            cr.stroke()
+        return False
+
+
+class HealthMapPanel(Gtk.Box):
+    """One tab of the Hardware Health Map: controls, grid, inspector bar and counters for 'disk' or 'ram'."""
+
+    def __init__(self, win, kind, dev=None):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=10)
+        self.win, self.kind, self.dev, self.data, self.proc, self.cancelled, self.closed = \
+            win, kind, dev, None, None, False, False
+        top = Gtk.Box(spacing=8)
+        if kind == "disk":
+            top.pack_start(label("Device", css="muted"), False, False, 0)
+            top.pack_start(label(dev or "no drive selected", css="mono pill pill-unavailable"), False, False, 0)
+            self.opt = Gtk.ComboBoxText()
+            for t in ("Quick Sampled", "Full Read-Only Scan"):
+                self.opt.append_text(t)
+            self.opt.set_tooltip_text("Quick samples each block; Full reads the whole surface (can take hours)")
+        else:
+            top.pack_start(label("Test size", css="muted"), False, False, 0)
+            self.opt = Gtk.ComboBoxText()
+            for t in ("64 MiB", "256 MiB", "512 MiB"):
+                self.opt.append_text(t)
+            self.opt.set_tooltip_text("How much free RAM to test")
+        self.opt.set_active(0)
+        self.opt.get_accessible().set_name("Test mode" if kind == "disk" else "Test size")
+        top.pack_start(self.opt, False, False, 0)
+        top.pack_start(label("Blocks", css="muted"), False, False, 0)
+        self.density = Gtk.ComboBoxText()
+        for t in ("256", "512"):
+            self.density.append_text(t)
+        self.density.set_active(0)
+        self.density.get_accessible().set_name("Grid density")
+        top.pack_start(self.density, False, False, 0)
+        self.run_btn = Gtk.Button(label="Run Surface Map" if kind == "disk" else "Run RAM Block Test")
+        self.run_btn.get_style_context().add_class("primary")
+        self.run_btn.connect("clicked", lambda *_: self.run())
+        self.run_btn.set_sensitive(kind == "ram" or bool(dev))
+        self.cancel_btn = Gtk.Button(label="Cancel")
+        self.cancel_btn.set_sensitive(False)
+        self.cancel_btn.connect("clicked", lambda *_: self.cancel())
+        self.save_btn = Gtk.Button(label="Save Map Report...")
+        self.save_btn.set_sensitive(False)
+        self.save_btn.connect("clicked", lambda *_: self.save())
+        top.pack_end(self.save_btn, False, False, 0)
+        top.pack_end(self.cancel_btn, False, False, 0)
+        top.pack_end(self.run_btn, False, False, 0)
+        self.pack_start(top, False, False, 0)
+        if kind == "ram":
+            self.pack_start(label("Userspace testing verifies free RAM only. Reserved blocks hold the live OS and "
+                                  "kernel and are not tested.", css="muted", wrap=True), False, False, 0)
+        legend = Gtk.Box(spacing=14)
+        for key, text in MAP_LEGEND:
+            if key == ("skipped" if kind == "ram" else "reserved"):
+                continue
+            sw = Gtk.DrawingArea()
+            sw.set_size_request(14, 14)
+            sw.connect("draw", lambda _w, cr, k=key: (Gdk.cairo_set_source_rgba(cr, _rgba(MAP_COLOURS[k])),
+                                                      cr.paint(), False)[2])
+            legend.pack_start(sw, False, False, 0)
+            legend.pack_start(label(text, css="muted"), False, False, 0)
+        self.pack_start(legend, False, False, 0)
+        self.view = BlockMapView(self.on_select)
+        self.pack_start(self.view, True, True, 0)
+        self.inspector = label("Hover or click a block, or use the arrow keys, to inspect it.",
+                               css="mono hm-inspector", wrap=True, selectable=True)
+        self.pack_start(self.inspector, False, False, 0)
+        self.counters = Gtk.Box(spacing=18)
+        self.pack_start(self.counters, False, False, 0)
+        self.status = label("", css="muted", wrap=True)
+        self.pack_start(self.status, False, False, 0)
+
+    def on_select(self, i):
+        self.inspector.set_text(core.health_map_block_text(self.data, i) if i is not None and self.data else
+                                "Hover or click a block, or use the arrow keys, to inspect it.")
+
+    def show_result(self, data):
+        self.data = data
+        self.view.set_data(data)
+        for c in self.counters.get_children():
+            c.destroy()
+        for title, value in core.health_map_summary(data):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            box.pack_start(label(value, css="heading mono"), False, False, 0)
+            box.pack_start(label(title, css="muted"), False, False, 0)
+            self.counters.pack_start(box, False, False, 0)
+        self.counters.show_all()
+        self.save_btn.set_sensitive(True)
+
+    def set_running(self, running):
+        self.run_btn.set_sensitive(not running and (self.kind == "ram" or bool(self.dev)))
+        self.cancel_btn.set_sensitive(running)
+
+    def run(self):
+        cells = int(self.density.get_active_text())
+        full = self.kind == "disk" and self.opt.get_active() == 1
+        mib = (64, 256, 512)[max(self.opt.get_active(), 0)] if self.kind == "ram" else 64
+        try:
+            args = core.build_disk_map_args(self.win.booto, self.dev, cells, full) if self.kind == "disk" else \
+                core.build_ram_map_args(self.win.booto, mib, cells)
+        except ValueError as e:
+            self.status.set_text(str(e))
+            return
+        self.cancelled = False
+        self.set_running(True)
+        mock = self.win.mock
+        self.status.set_text("Running demo (mock data) ..." if mock else "Running %s ..." % " ".join(args))
+        if mock:
+            def work():
+                d = core.mock_disk_health_map(self.dev, cells, full) if self.kind == "disk" else \
+                    core.mock_ram_health_map(mib, cells)
+                return core.parse_health_map_json(json.dumps(d))
+        else:
+            def work():
+                return self.run_booto(args)
+        in_thread(work, self.on_done)
+
+    def run_booto(self, args):
+        """booto reads the device itself; the GUI only reads its capped JSON output (cancel kills it)."""
+        with tempfile.TemporaryFile() as err:
+            self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+                                         cwd=self.win._booto_cwd)
+            out = self.proc.stdout.read(core.HEALTH_MAP_MAX_BYTES + 1)
+            if len(out) > core.HEALTH_MAP_MAX_BYTES:
+                self.proc.kill()
+            rc = self.proc.wait()
+            self.proc.stdout.close()
+            self.proc = None
+            if self.cancelled:
+                raise core.BootoDataError("Cancelled.")
+            if rc != 0 and not out.strip():
+                err.seek(0)
+                raise core.BootoDataError("booto exited with status %d\n%s" % (
+                    rc, err.read(2048).decode("utf-8", errors="replace").strip()))
+        return core.parse_health_map_json(out)
+
+    def cancel(self):
+        self.cancelled = True
+        if self.proc:
+            self.proc.kill()
+
+    def on_done(self, res):
+        if self.closed:
+            return False
+        self.set_running(False)
+        if isinstance(res, Exception):
+            self.status.set_text(str(res))
+        else:
+            self.status.set_text("Finished. Read-only: nothing was written to the device.")
+            self.show_result(res)
+        return False
+
+    def save(self):
+        if self.data:
+            stem = core.safe_filename_stem(self.dev if self.kind == "disk" else "ram", self.kind)
+            self.win.save_text_artifact("Save Map Report", "healthmap_%s.txt" % stem,
+                                        core.format_health_map_report(self.data))
 
 
 class BootoWindow(Gtk.ApplicationWindow):
@@ -1053,6 +1285,11 @@ class BootoWindow(Gtk.ApplicationWindow):
                 b.set_tooltip_text("Read this drive's SMART health, read-only")
                 b.connect("clicked", lambda _b, v=value: self.on_disk_health(v))
                 self.ev_grid.attach(b, 2, r, 1, 1)
+            if key == "Target" and value.startswith("/dev/"):
+                b = Gtk.Button(label="Hardware Health Map")
+                b.set_tooltip_text("Block health map of this drive, read-only")
+                b.connect("clicked", lambda _b, v=value: self.on_health_map(v))
+                self.ev_grid.attach(b, 3, r, 1, 1)
         self.ev_grid.show_all()
         self.ev_store.clear()
         for name, status, text in core.evidence_engine_rows(self.report):
@@ -1109,6 +1346,12 @@ class BootoWindow(Gtk.ApplicationWindow):
                 self.health_btn.connect("clicked", lambda *_: self.on_disk_health())
                 self.health_btn.set_sensitive(False)  # refresh enables it for a real drive
                 btns.append(self.health_btn)
+                b = Gtk.Button(label="Hardware Health Map...")
+                b.set_tooltip_text("Block health map of the selected drive's surface and of free RAM "
+                                   "(booto --disk-map / --ram-map, read-only)")
+                b.connect("clicked", lambda *_: self.on_health_map())
+                self.tool_btns.append(b)
+                btns.append(b)
             elif key == "bodyfile":
                 b = Gtk.Button(label="View Timeline (mactime)...")
                 b.set_tooltip_text("Open a bodyfile as a filesystem timeline (mactime -d -b)")
@@ -1427,7 +1670,7 @@ class BootoWindow(Gtk.ApplicationWindow):
         try:
             args = core.build_disk_health_args(dev)
         except ValueError as e:
-            self.message("Disk Health", str(e))
+            self.message("Disk Health", "%s\n\nHardware Health Map (block map) does not need smartctl." % e)
             return
 
         def work():
@@ -1449,6 +1692,7 @@ class BootoWindow(Gtk.ApplicationWindow):
 
     def show_disk_health(self, args, text, s, rc):
         dlg = Gtk.Dialog(title="Disk Health (Read-Only)", transient_for=self, modal=True)
+        dlg.add_button("Block Map...", MAP_RESPONSE)
         dlg.add_buttons("Close", Gtk.ResponseType.CLOSE)
         dlg.set_default_size(820, 560)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=12)
@@ -1494,7 +1738,31 @@ class BootoWindow(Gtk.ApplicationWindow):
         box.pack_start(exp, True, True, 0)
         dlg.get_content_area().pack_start(box, True, True, 0)
         dlg.show_all()
+        resp = dlg.run()
+        dlg.destroy()
+        if resp == MAP_RESPONSE:
+            self.on_health_map(args[-1])
+
+    def on_health_map(self, dev=None):
+        """Storage + RAM block maps; works without smartctl, and the RAM tab needs no drive."""
+        if dev is None:
+            d = None if self.scan_dir else self.selected_drive()
+            dev = d["dev"] if d else ("/dev/sda" if self.mock else None)
+        if dev is not None and not core.is_safe_dev(dev):
+            dev = None
+        dlg = Gtk.Dialog(title="Hardware Health Map (Read-Only)", transient_for=self, modal=True)
+        dlg.add_buttons("Close", Gtk.ResponseType.CLOSE)
+        dlg.set_default_size(860, 760)
+        nb = Gtk.Notebook()
+        panels = (HealthMapPanel(self, "disk", dev), HealthMapPanel(self, "ram"))
+        nb.append_page(panels[0], Gtk.Label(label="Storage Block Map (ROM/Disk)"))
+        nb.append_page(panels[1], Gtk.Label(label="RAM Block Map"))
+        dlg.get_content_area().pack_start(nb, True, True, 0)
+        dlg.show_all()
         dlg.run()
+        for p in panels:
+            p.closed = True
+            p.cancel()
         dlg.destroy()
 
     def table(self, store, cols, min_height=90, wrap=False):
