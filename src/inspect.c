@@ -9,7 +9,9 @@
 #include "uefi_analyzer.h"
 
 #include <fcntl.h>
+#ifndef __EMSCRIPTEN__
 #include <openssl/evp.h>
+#endif
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -381,6 +383,14 @@ booto_error_t inspect_capture_at(const char *root, const char *path, uint64_t of
     off_t end = S_ISBLK(st.st_mode) ? lseek(fd, 0, SEEK_END) : st.st_size;
     out->file_size = end > 0 ? (uint64_t)end : 0;
 
+#ifdef __EMSCRIPTEN__
+    sha256_ctx_t sh;
+    md5_ctx_t m5;
+    if (offset == 0) {
+        sha256_init(&sh);
+        md5_init(&m5);
+    }
+#else
     EVP_MD_CTX *sh = NULL, *m5 = NULL;
     if (offset == 0) {
         sh = EVP_MD_CTX_new();
@@ -395,6 +405,7 @@ booto_error_t inspect_capture_at(const char *root, const char *path, uint64_t of
             return BOOTO_ERR_OUT_OF_MEMORY;
         }
     }
+#endif
 
     // A page skips hashing: only the headers are read here, the page itself after the map is built.
     uint64_t limit = offset == 0 ? max_bytes : max_bytes < INSPECT_MAX_BYTES ? max_bytes : INSPECT_MAX_BYTES;
@@ -408,12 +419,25 @@ booto_error_t inspect_capture_at(const char *root, const char *path, uint64_t of
             memcpy(out->data + out->len, buf, keep);
             out->len += keep;
         }
+#ifdef __EMSCRIPTEN__
+        if (offset == 0) {
+            sha256_update(&sh, buf, (size_t)got);
+            md5_update(&m5, buf, (size_t)got);
+        }
+#else
         if (offset == 0 && (EVP_DigestUpdate(sh, buf, (size_t)got) != 1 || EVP_DigestUpdate(m5, buf, (size_t)got) != 1))
             goto io_error;
+#endif
         out->hashed_len += (uint64_t)got;
     }
     if (offset == 0) {
         uint8_t h[32];
+#ifdef __EMSCRIPTEN__
+        sha256_final(&sh, h);
+        fmt_hex(h, 32, out->sha256);
+        md5_final(&m5, h);
+        fmt_hex(h, 16, out->md5);
+#else
         unsigned int hlen = 0;
         if (EVP_DigestFinal_ex(sh, h, &hlen) != 1 || hlen != 32) goto io_error;
         fmt_hex(h, 32, out->sha256);
@@ -422,6 +446,7 @@ booto_error_t inspect_capture_at(const char *root, const char *path, uint64_t of
         EVP_MD_CTX_free(sh);
         EVP_MD_CTX_free(m5);
         sh = m5 = NULL;
+#endif
     } else {
         out->hashed_len = out->file_size < max_bytes ? out->file_size : max_bytes; /* same map as page 0 */
     }
@@ -480,8 +505,10 @@ booto_error_t inspect_capture_at(const char *root, const char *path, uint64_t of
     return BOOTO_OK;
 
 io_error:
+#ifndef __EMSCRIPTEN__
     EVP_MD_CTX_free(sh);
     EVP_MD_CTX_free(m5);
+#endif
     free(buf);
     close(fd);
     out->path[0] = '\0'; /* an empty path lets the scan capture the next flagged file */
@@ -551,8 +578,24 @@ void inspect_write_json(const inspect_sample_t *s, FILE *fp) {
     unsigned char out[4 * 1024 + 1]; /* 3 KiB in -> 4 KiB out; whole 3-byte groups concatenate cleanly */
     for (size_t off = 0; off < len; off += 3 * 1024) {
         size_t n = len - off < 3 * 1024 ? len - off : 3 * 1024;
+#ifdef __EMSCRIPTEN__
+        static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        size_t w = 0;
+        const uint8_t *src = s->data + off;
+        for (size_t i = 0; i < n; i += 3) {
+            uint32_t v = (uint32_t)src[i] << 16;
+            if (i + 1 < n) v |= (uint32_t)src[i + 1] << 8;
+            if (i + 2 < n) v |= (uint32_t)src[i + 2];
+            out[w++] = (unsigned char)B64[(v >> 18) & 63u];
+            out[w++] = (unsigned char)B64[(v >> 12) & 63u];
+            out[w++] = (i + 1 < n) ? (unsigned char)B64[(v >> 6) & 63u] : '=';
+            out[w++] = (i + 2 < n) ? (unsigned char)B64[v & 63u] : '=';
+        }
+        if (w > 0) fwrite(out, 1, w, fp);
+#else
         int w = EVP_EncodeBlock(out, s->data + off, (int)n);
         if (w > 0) fwrite(out, 1, (size_t)w, fp);
+#endif
     }
     fputs("\"}\n", fp);
 }

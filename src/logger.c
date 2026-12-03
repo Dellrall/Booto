@@ -12,7 +12,9 @@
 #include "logger.h"
 #include "crypto_utils.h"
 
+#ifndef __EMSCRIPTEN__
 #include <execinfo.h>
+#endif
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -133,6 +135,11 @@ void log_message(log_level_t level, const char *fmt, ...) {
     pthread_mutex_unlock(&g_lock);
 }
 
+#ifdef __EMSCRIPTEN__
+void logger_install_crash_handler(const char *version, const char *primary, const char *fallback) {
+    (void)version; (void)primary; (void)fallback;
+}
+#else
 /* Crash report: everything below runs in a signal handler, so only write(), open() and backtrace. */
 static const char *g_crash_version = "?", *g_crash_primary, *g_crash_fallback;
 static const int CRASH_SIGNALS[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT };
@@ -183,3 +190,4 @@ void logger_install_crash_handler(const char *version, const char *primary, cons
     for (size_t i = 0; i < sizeof(CRASH_SIGNALS) / sizeof(CRASH_SIGNALS[0]); i++)
         sigaction(CRASH_SIGNALS[i], &sa, NULL);
 }
+#endif

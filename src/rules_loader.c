@@ -15,7 +15,9 @@
 #include "yara_scan.h"
 
 #include <errno.h>
+#ifndef __EMSCRIPTEN__
 #include <openssl/evp.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -735,6 +737,7 @@ static booto_error_t read_whole_file(const char *path, size_t max, char **out, s
     return BOOTO_OK;
 }
 
+#ifndef __EMSCRIPTEN__
 /* Release key that signs rules/ (private half kept off the repo); tests swap it with rules_set_signing_key. */
 static const uint8_t RELEASE_PUBKEY[32] = {
     0x2c, 0x73, 0xd9, 0x22, 0x61, 0x16, 0x69, 0x07, 0xa7, 0x1d, 0xa9, 0xc5, 0x51, 0xf5, 0xd8, 0x51,
@@ -743,15 +746,25 @@ static const uint8_t RELEASE_PUBKEY[32] = {
 
 static uint8_t g_rules_pubkey[32];
 static bool g_test_key;
+#endif
 
 void rules_set_signing_key(const uint8_t pubkey[32]) {
+#ifdef __EMSCRIPTEN__
+    (void)pubkey;
+#else
     g_test_key = pubkey != NULL;
     if (pubkey) memcpy(g_rules_pubkey, pubkey, sizeof(g_rules_pubkey));
+#endif
     rules_reset_cache();
 }
 
 /* "<path>.sig" holds the raw 64-byte Ed25519 signature over the file's exact bytes. */
 static booto_error_t verify_signature(const char *path, const char *data, size_t len) {
+#ifdef __EMSCRIPTEN__
+    /* Browser demo rules are embedded directly into the Wasm bundle at build time. */
+    (void)path; (void)data; (void)len;
+    return BOOTO_OK;
+#else
     char sig_path[600];
     if ((size_t)snprintf(sig_path, sizeof(sig_path), "%s.sig", path) >= sizeof(sig_path)) {
         return BOOTO_ERR_CORRUPT_DATA;
@@ -775,6 +788,7 @@ static booto_error_t verify_signature(const char *path, const char *data, size_t
         return BOOTO_ERR_CORRUPT_DATA;
     }
     return BOOTO_OK;
+#endif
 }
 
 /* First search directory containing `file` -> path; false when absent everywhere. */
