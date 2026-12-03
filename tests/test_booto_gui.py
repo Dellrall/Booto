@@ -1,5 +1,6 @@
 """Headless tests for gui/booto_gui_core.py (no GTK needed). Run: make test-gui"""
 
+import importlib.util
 import json
 import os
 import py_compile
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GUI = os.path.join(os.path.dirname(HERE), "gui")
@@ -549,6 +551,210 @@ class InspectTests(unittest.TestCase):
                          ["low", "low", "mid", "high", "high", "packed", "packed", "low"])
         self.assertEqual(core.human_size(512), "512 bytes")
         self.assertEqual(core.human_size(1048576), "1.0 MiB")
+
+
+class StubInsn:
+    def __init__(self, address, raw):
+        self.address, self.bytes, self.mnemonic, self.op_str = address, raw, "db", "0x%02x" % raw[0]
+
+
+class StubCapstone:
+    """Enough of the capstone module for disassemble_sample: one 'db' per byte, at most 3 instructions."""
+    CS_ARCH_X86, CS_ARCH_ARM64, CS_ARCH_ARM = 3, 1, 0
+    CS_MODE_16, CS_MODE_32, CS_MODE_64, CS_MODE_ARM = 2, 4, 8, 0
+    made = []
+
+    class Cs:
+        def __init__(self, arch, mode):
+            StubCapstone.made.append((arch, mode))
+
+        def disasm(self, code, addr):
+            for i in range(min(3, len(code))):
+                yield StubInsn(addr + i, code[i:i + 1])
+
+
+class ForensicHexTests(unittest.TestCase):
+    def test_parse_new_fields(self):
+        ins = core.parse_inspect(inspect_doc(sample_offset=262144, arch="x86_64", entry_offset=1040,
+                                             signer="CN=Microsoft Windows", imports_total=300,
+                                             imports=["KERNEL32.dll!ExitProcess", 7, None, "x" * 500] * 100))
+        self.assertEqual((ins["sample_offset"], ins["arch"], ins["entry_offset"]), (262144, "x86_64", 1040))
+        self.assertEqual((ins["signer"], ins["imports_total"]), ("CN=Microsoft Windows", 300))
+        self.assertEqual(len(ins["imports"]), 128)
+        self.assertEqual(ins["imports"][0], "KERNEL32.dll!ExitProcess")
+        self.assertEqual(len(ins["imports"][1]), 128)
+
+    def test_parse_old_and_hostile_fields(self):
+        old = core.parse_inspect(inspect_doc())
+        self.assertEqual((old["sample_offset"], old["arch"], old["entry_offset"], old["signer"],
+                          old["imports_total"], old["imports"]), (0, "", -1, "", 0, []))
+        bad = core.parse_inspect(inspect_doc(sample_offset=-5, arch="sparc", entry_offset=True, signer="S" * 400,
+                                             imports_total="9", imports={"a": 1}))
+        self.assertEqual((bad["sample_offset"], bad["arch"], bad["entry_offset"], len(bad["signer"]),
+                          bad["imports_total"], bad["imports"]), (0, "", -1, 128, 0, []))
+        self.assertEqual(core.parse_inspect(inspect_doc(entry_offset=-99))["entry_offset"], -1)
+        self.assertEqual(core.parse_inspect(inspect_doc(entry_offset="0x10"))["entry_offset"], -1)
+        self.assertEqual(core.parse_inspect(inspect_doc(sample_offset=1 << 70))["sample_offset"], core.MAX_FILE_OFFSET)
+
+    def test_args_offset(self):
+        self.assertEqual(core.build_inspect_file_args("/b", "/tmp/x.efi", 0), ["/b", "--inspect-file", "/tmp/x.efi"])
+        self.assertEqual(core.build_inspect_file_args("/b", "/tmp/x.efi", 262144),
+                         ["/b", "--inspect-file", "/tmp/x.efi", "--inspect-offset", "262144"])
+        for bad in (-1, True, "512", 1.5, 1 << 64):
+            with self.assertRaises(ValueError):
+                core.build_inspect_file_args("/b", "/tmp/x.efi", bad)
+
+    def test_hex_absolute_offsets(self):
+        lines = core.format_hex_lines(b"MZ" * 20, base_offset=0x40000)
+        self.assertTrue(lines[0].startswith("00040000  4d 5a"))
+        self.assertTrue(lines[2].startswith("00040020  "))
+        wide = core.format_hex_lines(b"\x55\xaa", base_offset=0x100000000)
+        self.assertTrue(wide[0].startswith("100000000  55 aa"))
+        self.assertEqual(core.hex_addr_width(0x100000000, 2), 9)
+        self.assertEqual(core.hex_addr_width(0, 0), 8)
+        self.assertEqual(core.extract_strings(b"\0This program", base_offset=0x1000), [(0x1001, "This program")])
+
+    def test_parse_offset(self):
+        for text, want in (("512", 512), (" 0x7C00 ", 0x7c00), ("7c00h", 0x7c00), ("0", 0), ("010", 10)):
+            self.assertEqual(core.parse_offset(text), want)
+        for bad in ("", "  ", "-1", "0x", "0b101", "1_000", "12.5", "zz", None, 7, "0x" + "f" * 21, "0x8" + "0" * 15):
+            with self.assertRaises(ValueError):
+                core.parse_offset(bad)
+
+    def test_parse_hex_pattern(self):
+        for text in ("55 aa", "55aa", "0x55 0xaa", "55,aa", "55:AA", "  55   aa "):
+            self.assertEqual(core.parse_hex_pattern(text), b"\x55\xaa")
+        self.assertEqual(core.parse_hex_pattern("4d5a9000"), b"MZ\x90\x00")
+        self.assertEqual(len(core.parse_hex_pattern("ab" * 64)), 64)
+        for bad in ("", " , ", "5", "55 a", "zz", "0x", "ab" * 65, None):
+            with self.assertRaises(ValueError):
+                core.parse_hex_pattern(bad)
+
+    def test_find_bytes(self):
+        data = b"MZ\x90\x00\x55\xaa\x55\xaa This Program this PROGRAM"
+        self.assertEqual(core.find_bytes(data, "55 aa"), ([(4, 2), (6, 2)], False))
+        self.assertEqual(core.find_bytes(data, "aa55", base_offset=0x200), ([(0x205, 2)], False))
+        self.assertEqual(core.find_bytes(data, "program", hex_mode=False), ([(14, 7), (27, 7)], False))
+        self.assertEqual(core.find_bytes(b"aaaa", "aa", hex_mode=False), ([(0, 2), (1, 2), (2, 2)], False))
+        self.assertEqual(core.find_bytes(b"\0" * 100, "00", max_matches=10), ([(i, 1) for i in range(10)], True))
+        self.assertEqual(core.find_bytes(b"\0" * 10, "00", max_matches=10)[1], False)
+        self.assertEqual(core.find_bytes(b"", "55"), ([], False))
+        for q, hexm in (("", False), ("x" * 65, False), ("zz", True), (None, False)):
+            with self.assertRaises(ValueError):
+                core.find_bytes(data, q, hex_mode=hexm)
+
+    def test_section_and_decode(self):
+        regions = core.parse_inspect(inspect_doc())["regions"]
+        self.assertEqual(core.section_for_offset(regions, 1024), ".text")
+        self.assertEqual(core.section_for_offset(regions, 5119), ".text")
+        self.assertEqual(core.section_for_offset(regions, 5120), ".packed")
+        self.assertEqual(core.section_for_offset(regions, 0), "")
+        data = bytes(range(0xf0, 0x100)) + b"MZ"
+        d = core.decode_at_offset(data, 0, base_offset=1024, regions=regions)
+        self.assertEqual((d["offset"], d["section"], d["uint8"], d["int8"]), (1024, ".text", "240 (0xf0)", "-16"))
+        self.assertEqual(d["uint16_le"], "61936 (0xf1f0)")
+        self.assertEqual(d["uint64_le"], "%d (0x%016x)" % (0xf7f6f5f4f3f2f1f0, 0xf7f6f5f4f3f2f1f0))
+        tail = core.decode_at_offset(data, len(data) - 2)
+        self.assertEqual((tail["uint8"], tail["uint16_le"], tail["uint32_le"], tail["uint64_le"], tail["ascii"]),
+                         ("77 (0x4d)", "23117 (0x5a4d)", "-", "-", "M"))
+        last = core.decode_at_offset(data, len(data) - 1)
+        self.assertEqual((last["uint16_le"], last["ascii"]), ("-", "Z"))
+        self.assertEqual(core.decode_at_offset(b"\x01", 0)["ascii"], ".")
+        past = core.decode_at_offset(data, 99)
+        self.assertEqual((past["uint8"], past["int8"], past["ascii"]), ("-", "-", "."))
+
+    def test_cursor_mapping(self):
+        data = bytes(range(0x41, 0x41 + 40))
+        lines = core.format_hex_lines(data)
+        for rel in range(len(data)):
+            line, hcol, acol = core.rel_offset_to_hex_cursor(rel)
+            self.assertEqual(lines[line][hcol:hcol + 2], "%02x" % data[rel])
+            self.assertEqual(lines[line][acol], chr(data[rel]))
+            for col in (hcol, hcol + 1, acol):
+                self.assertEqual(core.hex_cursor_to_rel_offset(line, col, len(data)), rel)
+        self.assertEqual(core.hex_cursor_to_rel_offset(0, 0, 40), 0)       # address column -> first byte
+        self.assertEqual(core.hex_cursor_to_rel_offset(0, 34, 40), 7)      # the extra gap -> byte 7
+        self.assertEqual(core.hex_cursor_to_rel_offset(0, 60, 40), 15)     # '|' -> last byte of the row
+        self.assertEqual(core.hex_cursor_to_rel_offset(2, 61 + 15, 40), 39)  # past the end -> clamped
+        self.assertEqual(core.hex_cursor_to_rel_offset(99, 10, 40), 39)
+        self.assertEqual(core.hex_cursor_to_rel_offset(-3, -3, 40), 0)
+        self.assertEqual(core.hex_cursor_to_rel_offset(0, 20, 0), 0)
+        wide = core.format_hex_lines(data, base_offset=0x100000000)
+        w = core.hex_addr_width(0x100000000, len(data))
+        line, hcol, acol = core.rel_offset_to_hex_cursor(21, w)
+        self.assertEqual((wide[line][hcol:hcol + 2], wide[line][acol]), ("56", "V"))
+        self.assertEqual(core.hex_cursor_to_rel_offset(line, hcol, len(data), w), 21)
+
+    def test_page_offset(self):
+        self.assertEqual(core.page_offset_for(0), 0)
+        self.assertEqual(core.page_offset_for(262143), 0)
+        self.assertEqual(core.page_offset_for(262144), 262144)
+        self.assertEqual(core.page_offset_for(600000), 524288)
+        self.assertEqual(core.page_offset_for(4097, page_size=4096), 4096)
+
+
+class DisasmTests(unittest.TestCase):
+    def test_missing_capstone(self):
+        with mock.patch.dict(sys.modules, {"capstone": None}):  # None in sys.modules: import raises ImportError
+            res = core.disassemble_sample(b"\x90\x90", "x86_64")
+        self.assertEqual(res["available"], False)
+        self.assertEqual(res["error"], "python3-capstone is not installed; disassembly is unavailable on this host.")
+        self.assertEqual(res["rows"], [])
+
+    def test_stub_arches(self):
+        cs = StubCapstone
+        for arch, want in (("x86_64", (3, 8)), ("i386", (3, 4)), ("mbr16", (3, 2)), ("arm64", (1, 0)),
+                           ("arm", (0, 0))):
+            cs.made.clear()
+            res = core.disassemble_sample(b"\x55\x48\x89\xe5", arch, capstone_mod=cs)
+            self.assertEqual((res["available"], res["error"], cs.made), (True, "", [want]), arch)
+            self.assertEqual(res["rows"][0], {"addr": "0x7c00" if arch == "mbr16" else "0x0", "bytes": "55",
+                                              "mnemonic": "db", "op_str": "0x55"})
+            self.assertEqual(len(res["rows"]), 3)
+
+    def test_stub_offsets(self):
+        cs = StubCapstone
+        data = bytes(range(64))
+        res = core.disassemble_sample(data, "x86_64", sample_offset=0x40000, start_offset=0x40010, capstone_mod=cs)
+        self.assertEqual((res["start"], res["rows"][0]["addr"], res["rows"][0]["bytes"]), (0x40010, "0x40010", "10"))
+        self.assertEqual(len(core.disassemble_sample(data, "x86_64", max_insns=2, capstone_mod=cs)["rows"]), 2)
+        self.assertEqual(core.disassemble_sample(data, "mbr16", sample_offset=512, capstone_mod=cs)["rows"][0]["addr"],
+                         "0x200")  # past the boot sector: the file offset
+        for start in (0x3ffff, 0x40040, -1, True):
+            res = core.disassemble_sample(data, "x86_64", sample_offset=0x40000, start_offset=start, capstone_mod=cs)
+            self.assertEqual(res["rows"], [])
+            self.assertIn("outside", res["error"])
+        self.assertIn("outside", core.disassemble_sample(b"", "x86_64", capstone_mod=cs)["error"])
+        self.assertIn("Unknown architecture", core.disassemble_sample(data, "", capstone_mod=cs)["error"])
+        self.assertIn("cannot disassemble riscv", core.disassemble_sample(data, "riscv", capstone_mod=cs)["error"])
+        self.assertIn("cannot disassemble", core.disassemble_sample(data, "sparc", capstone_mod=cs)["error"])
+
+    def test_stub_errors(self):
+        class Broken(StubCapstone):
+            class Cs:
+                def __init__(self, arch, mode):
+                    raise RuntimeError("bad mode")
+        res = core.disassemble_sample(b"\x90", "x86_64", capstone_mod=Broken)
+        self.assertEqual(res["rows"], [])
+        self.assertIn("bad mode", res["error"])
+
+    @unittest.skipUnless(importlib.util.find_spec("capstone"), "python3-capstone not installed")
+    def test_real_capstone(self):
+        x64 = core.disassemble_sample(b"\x55\x48\x89\xe5\xc3", "x86_64", sample_offset=0x400)
+        self.assertEqual([(r["addr"], r["bytes"], r["mnemonic"], r["op_str"]) for r in x64["rows"]],
+                         [("0x400", "55", "push", "rbp"), ("0x401", "48 89 e5", "mov", "rbp, rsp"),
+                          ("0x404", "c3", "ret", "")])
+        i386 = core.disassemble_sample(b"\x55\x89\xe5", "i386")
+        self.assertEqual([r["mnemonic"] for r in i386["rows"]], ["push", "mov"])
+        mbr = core.disassemble_sample(b"\xfa\x31\xc0\x8e\xd0", "mbr16")
+        self.assertEqual([(r["addr"], r["mnemonic"]) for r in mbr["rows"]],
+                         [("0x7c00", "cli"), ("0x7c01", "xor"), ("0x7c03", "mov")])
+        self.assertEqual(mbr["rows"][1]["op_str"], "ax, ax")
+        arm64 = core.disassemble_sample(bytes.fromhex("c0035fd6"), "arm64")
+        self.assertEqual([r["mnemonic"] for r in arm64["rows"]], ["ret"])
+        junk = core.disassemble_sample(b"\xff" * 4, "x86_64")
+        self.assertEqual(junk["rows"], [])
+        self.assertTrue(junk["error"])
 
 
 def evidence_report(quarantined=2, zip_path="/persistence/cases/quarantine_T1.zip", before=H1, after=H1):
