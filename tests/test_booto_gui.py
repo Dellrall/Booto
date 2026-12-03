@@ -3,8 +3,11 @@
 import json
 import os
 import py_compile
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -363,10 +366,44 @@ class ExportTests(unittest.TestCase):
             core.report_files("/tmp", "../x")
 
 
+class DismissSplashTests(unittest.TestCase):
+    def files(self, d, pid_text):
+        ready, pid = os.path.join(d, "ready"), os.path.join(d, "pid")
+        with open(pid, "w") as f:
+            f.write(pid_text)
+        return ready, pid
+
+    def test_signals_only_a_live_splash(self):
+        with tempfile.TemporaryDirectory() as d:
+            splash = subprocess.Popen(["bash", "-c", "exec -a booto-splash sleep 30"])
+            other = subprocess.Popen(["sleep", "30"])
+            try:
+                time.sleep(0.2)  # let exec -a take effect
+                ready, pid = self.files(d, "%d\n" % other.pid)
+                self.assertFalse(core.dismiss_splash(ready, pid))
+                self.assertTrue(os.path.exists(ready))
+                self.assertIsNone(other.poll())  # a reused pid is never signalled
+                ready, pid = self.files(d, "%d\n" % splash.pid)
+                core.dismiss_splash(ready, pid)
+                self.assertEqual(splash.wait(5), -signal.SIGUSR1)
+            finally:
+                for p in (splash, other):
+                    p.kill()
+                    p.wait()
+
+    def test_bad_pid_files_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            for text in ("", "1", "0", "-5", "junk", "99999999999"):
+                ready, pid = self.files(d, text)
+                core.dismiss_splash(ready, pid)
+                self.assertTrue(os.path.exists(ready))
+            core.dismiss_splash(os.path.join(d, "no", "ready"), os.path.join(d, "missing"))
+
+
 class SyntaxTests(unittest.TestCase):
     def test_gui_compiles(self):
         with tempfile.TemporaryDirectory() as d:
-            for name in ("booto_gui.py", "booto_gui_core.py"):
+            for name in ("booto_gui.py", "booto_gui_core.py", "booto_splash.py"):
                 py_compile.compile(os.path.join(GUI, name), cfile=os.path.join(d, name + "c"), doraise=True)
 
     def test_css_present(self):
