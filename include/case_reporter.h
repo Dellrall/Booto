@@ -88,6 +88,9 @@ booto_error_t case_report_sign_and_seal(const char *report_path, char sha256_sea
 /** @brief Folder that holds the report signing key (NULL restores /persistence/keys); for tests. */
 void case_report_set_key_dir(const char *dir);
 
+/** @brief Override mountinfo file and required mountpoint for the signing key (NULL restores defaults); for tests. */
+void case_report_set_mount_check(const char *mountinfo_path, const char *mountpoint);
+
 #ifdef __cplusplus
 }
 #endif

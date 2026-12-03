@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Streamlined `README.md` (concise key features & modules, aligned public-beta status note, accurate Debian/Ubuntu build dependencies) and moved detailed feature/CLI/TUI reference and milestone history into `docs/FEATURES.md` and `docs/MILESTONES.md`.
 
+### Fixed
+- Windows NTFS read-only mount on Debian 12 Live ISO: ship `ntfs-3g` in `scripts/build_iso.sh` and fall back to `ntfs-3g -o ro,nodev,noexec,nosuid,norecover` (with `BLKROSET` already active) when the kernel lacks `ntfs3` (`ENODEV`), and report missing NTFS drivers separately from Windows Fast Startup errors.
+- Btrfs subvolume root detection: automatically descend into real `root`, `@`, or `@rootfs` subvolumes (never following symlinks) when scanning Btrfs filesystems (such as Fedora or Ubuntu installs) so Kernel LKM, Preload, and RPM/dpkg/pacman Package Integrity engines inspect the actual OS root; also resolve underlying disk model/serial for LUKS targets and mention `rpm` in the package-skip note.
+- Case report Ed25519 signing key safety: verify `/persistence` is an active mountpoint in `/proc/self/mountinfo` before creating or reading `/persistence/keys/report_ed25519.pem`, preventing throwaway RAM keys from being created when USB persistence is unmounted; guard `booto-gui` export against copying `.sig` files signed by a mismatched key.
+- `booto-gui` report export now copies and seal-checks optional `case_<id>_inspect.json` (plus `.sha256` and `.sig`) alongside the case report.
+- OpenSSL 3.5+ compatibility in `src/authenticode.c` (`const ASN1_TYPE *` for `X509_ATTRIBUTE_get0_type`).
+
 ## [1.14.1] - 2026-12-03
 
 ### Changed

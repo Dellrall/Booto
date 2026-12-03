@@ -492,6 +492,50 @@ static void test_initramfs_symlink_escape(void) {
     TEST_PASS("test_initramfs_symlink_escape");
 }
 
+/* Fedora (root/) and Ubuntu/Arch (@/) Btrfs subvolumes: descend into real subvol dir, never follow symlink. */
+static void test_btrfs_subvol_root_descent(void) {
+    TEST_START("test_btrfs_subvol_root_descent");
+    char top[] = "/tmp/test_booto_btrfs_XXXXXX";
+    ASSERT_TRUE(mkdtemp(top) != NULL, "Create btrfs top-level dir");
+    char p[512];
+    snprintf(p, sizeof(p), "%s/root", top);
+    ASSERT_INT_EQ(mkdir(p, 0700), 0, "mkdir root subvol");
+    snprintf(p, sizeof(p), "%s/root/etc", top);
+    ASSERT_INT_EQ(mkdir(p, 0700), 0, "mkdir root/etc");
+    snprintf(p, sizeof(p), "%s/root/lib", top);
+    ASSERT_INT_EQ(mkdir(p, 0700), 0, "mkdir root/lib");
+    snprintf(p, sizeof(p), "%s/root/lib/modules", top);
+    ASSERT_INT_EQ(mkdir(p, 0700), 0, "mkdir root/lib/modules");
+    snprintf(p, sizeof(p), "%s/root/etc/ld.so.preload", top);
+    FILE *fp = fopen(p, "w");
+    ASSERT_TRUE(fp != NULL, "write root/etc/ld.so.preload");
+    fprintf(fp, "/tmp/evil_hook.so\n");
+    fclose(fp);
+
+    forensic_scan_report_t *r = calloc(1, sizeof(*r));
+    ASSERT_INT_EQ(forensic_scan_run(NULL, top, NULL, NULL, NULL, NULL, r), BOOTO_OK, "Btrfs subvol scan runs");
+    size_t n = strlen(r->scan_root);
+    ASSERT_TRUE(n >= 5 && strcmp(r->scan_root + n - 5, "/root") == 0, "scan_root descended into /root subvol");
+    ASSERT_INT_EQ(r->preload.threats_detected, 1, "Preload scanner found hook inside Btrfs root subvol");
+    ASSERT_TRUE(strstr(r->note[SCAN_MOD_PKG], "rpm") != NULL, "Package skip note mentions rpm");
+    free(r);
+
+    /* Symlinked subvol name must NOT be followed. */
+    char symtop[] = "/tmp/test_booto_btrsym_XXXXXX";
+    ASSERT_TRUE(mkdtemp(symtop) != NULL, "Create symlink btrfs top dir");
+    snprintf(p, sizeof(p), "%s/root", symtop);
+    ASSERT_INT_EQ(symlink("/", p), 0, "Plant root -> / symlink");
+    r = calloc(1, sizeof(*r));
+    ASSERT_INT_EQ(forensic_scan_run(NULL, symtop, NULL, NULL, NULL, NULL, r), BOOTO_OK, "Symlink subvol scan runs");
+    ASSERT_STR_EQ(r->scan_root, symtop, "Symlinked Btrfs subvol must not be followed");
+    free(r);
+
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s'", top, symtop);
+    if (system(cmd) != 0) fprintf(stderr, "warning: cleanup failed\n");
+    TEST_PASS("test_btrfs_subvol_root_descent");
+}
+
 int main(void) {
     printf("\n--- Running Forensic Scan Orchestrator Tests ---\n");
     if (!mkdtemp(g_root)) {
@@ -516,6 +560,7 @@ int main(void) {
     test_quarantine_export();
     test_initramfs_discovery();
     test_initramfs_symlink_escape();
+    test_btrfs_subvol_root_descent();
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_root);
     if (system(cmd) != 0) fprintf(stderr, "warning: cleanup of %s failed\n", g_root);

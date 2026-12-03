@@ -46,7 +46,7 @@ mkdir -p "${WORK_DIR}" "${CD_DIR}/live" "${CD_DIR}/boot/grub" "${OUTPUT_DIR}"
 echo "[+] Step 1/6: Bootstrapping Debian 12 (Bookworm) minimal rootfs..."
 debootstrap --arch=amd64 \
             --variant=minbase \
-            --include=linux-image-amd64,live-boot,systemd,systemd-sysv,libblkid1,libudev1,libssl3,libsqlite3-0,libyara9,cryptsetup,lvm2,util-linux,gdisk,e2fsprogs,gzip,xz-utils,zstd,lz4,bzip2,flashrom,gpm,plymouth,console-setup-linux,vim-tiny,nano,man-db,less \
+            --include=linux-image-amd64,live-boot,systemd,systemd-sysv,libblkid1,libudev1,libssl3,libsqlite3-0,libyara9,cryptsetup,lvm2,util-linux,gdisk,e2fsprogs,ntfs-3g,gzip,xz-utils,zstd,lz4,bzip2,flashrom,gpm,plymouth,console-setup-linux,vim-tiny,nano,man-db,less \
             "${DEBIAN_VERSION}" "${ROOTFS_DIR}" "${DEBIAN_MIRROR}"
 
 # The kernel and every library must carry Debian's security fixes, not only the last point release:

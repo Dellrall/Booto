@@ -319,6 +319,62 @@ static void test_evidence_and_inspect_file(void) {
     TEST_PASS("test_evidence_and_inspect_file");
 }
 
+/* Unmounted /persistence directory in RAM must never get an ephemeral signing key; mounted /persistence signs normally. */
+static void test_mountpoint_required_for_signing_key(void) {
+    TEST_START("test_mountpoint_required_for_signing_key");
+    char sub[] = "/tmp/test_booto_mntsig_XXXXXX";
+    ASSERT_TRUE(mkdtemp(sub) != NULL, "Create temp dir");
+    char keys[300], cases[300], minfo[300], pem[360];
+    snprintf(keys, sizeof(keys), "%s/keys", sub);
+    snprintf(cases, sizeof(cases), "%s/cases", sub);
+    snprintf(minfo, sizeof(minfo), "%s/mountinfo", sub);
+    snprintf(pem, sizeof(pem), "%s/report_ed25519.pem", keys);
+    ASSERT_INT_EQ(mkdir(cases, 0700), 0, "mkdir cases");
+
+    FILE *fp = fopen(minfo, "w");
+    ASSERT_TRUE(fp != NULL, "write mountinfo without /persistence");
+    fprintf(fp, "20 1 0:20 / / rw - overlay overlay rw\n");
+    fclose(fp);
+
+    case_report_set_key_dir(keys);
+    case_report_set_mount_check(minfo, "/persistence");
+
+    forensic_case_summary_t sum;
+    fill_summary(&sum, "UNMOUNTED-1");
+    char path[512], sig_path[600], pub_path[600], seal_path[600];
+    ASSERT_INT_EQ(case_report_generate_json(&sum, cases, path, sizeof(path)), BOOTO_OK, "Unmounted JSON succeeds");
+    snprintf(sig_path, sizeof(sig_path), "%s.sig", path);
+    snprintf(seal_path, sizeof(seal_path), "%s.sha256", path);
+    snprintf(pub_path, sizeof(pub_path), "%s/booto_report_key.pub", cases);
+    ASSERT_TRUE(access(seal_path, F_OK) == 0, "SHA-256 seal written when unmounted");
+    ASSERT_TRUE(access(sig_path, F_OK) != 0, "No bogus RAM .sig when /persistence is unmounted");
+    ASSERT_TRUE(access(pub_path, F_OK) != 0, "No booto_report_key.pub written when unmounted");
+    ASSERT_TRUE(access(pem, F_OK) != 0, "No ephemeral keypair created when /persistence is unmounted");
+
+    /* Now mount /persistence in mountinfo: signing must succeed. */
+    fp = fopen(minfo, "w");
+    ASSERT_TRUE(fp != NULL, "write mountinfo with /persistence");
+    fprintf(fp, "20 1 0:20 / / rw - overlay overlay rw\n"
+                "55 20 8:18 / /persistence rw,nosuid,nodev,noexec - ext4 /dev/sdb2 rw\n");
+    fclose(fp);
+
+    fill_summary(&sum, "MOUNTED-1");
+    ASSERT_INT_EQ(case_report_generate_json(&sum, cases, path, sizeof(path)), BOOTO_OK, "Mounted JSON succeeds");
+    snprintf(sig_path, sizeof(sig_path), "%s.sig", path);
+    ASSERT_TRUE(access(sig_path, F_OK) == 0, "Ed25519 .sig written once /persistence is mounted");
+    ASSERT_TRUE(access(pub_path, F_OK) == 0, "booto_report_key.pub written once /persistence is mounted");
+    ASSERT_TRUE(access(pem, F_OK) == 0, "Persistent keypair created once /persistence is mounted");
+
+    /* Restore test suite default key dir */
+    char key_dir[128];
+    snprintf(key_dir, sizeof(key_dir), "%s/keys", g_dir);
+    case_report_set_key_dir(key_dir);
+    char cmd[400];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", sub);
+    if (system(cmd) != 0) fprintf(stderr, "warning: cleanup failed\n");
+    TEST_PASS("test_mountpoint_required_for_signing_key");
+}
+
 int main(void) {
     printf("\n--- Running Forensic Case Reporter Tests ---\n");
     if (!mkdtemp(g_dir)) {
@@ -338,6 +394,7 @@ int main(void) {
     test_unwritable_dir_fails();
     test_existing_report_kept();
     test_planted_symlink_not_followed();
+    test_mountpoint_required_for_signing_key();
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
     if (system(cmd) != 0) fprintf(stderr, "warning: cleanup of %s failed\n", g_dir);
