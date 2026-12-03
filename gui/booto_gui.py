@@ -31,6 +31,20 @@ SEV_COLOURS = {"CRITICAL": "#f85149", "HIGH": "#f85149", "MEDIUM": "#d29922", "L
 STATUS_COLOURS = {"OK": "#2ea043", "pass": "#2ea043", "ERROR": "#f85149", "fail": "#f85149",
                   "SKIPPED": "#d29922", "NOT_RUN": "#d29922", "unknown": "#d29922"}
 MAX_LOG_LINES = 5000
+ENTROPY_COLOURS = {"low": "#8b949e", "mid": "#58a6ff", "high": "#d29922", "packed": "#f85149"}
+# (key, button, tooltip, builder, needs a device, pick a folder, default file name)
+TOOLS = (
+    ("acquire", "Acquire Disk Image...", "Copy the whole selected drive, read-only, into an image file (--acquire)",
+     core.build_acquire_args, True, False, "disk.img"),
+    ("undelete", "NTFS Deleted Files...", "Copy deleted files from the selected NTFS partition into a folder "
+     "(--undelete)", core.build_undelete_args, True, True, None),
+    ("hashlist", "Executable Hash List...", "SHA-256 of every executable, NSRL style, for lookup (--hashlist)",
+     core.build_hashlist_args, False, False, "hashlist.txt"),
+    ("bodyfile", "Timeline Bodyfile...", "Sleuth Kit bodyfile for mactime (--bodyfile)",
+     core.build_bodyfile_args, False, False, "bodyfile.txt"),
+    ("baseline", "Save Boot Baseline...", "Hashes of the boot chain to compare a later scan against (--baseline)",
+     core.build_baseline_args, False, False, "baseline.json"),
+)
 
 HELP_PAGES = (
     ("Steps", "<b>1. Pick drive.</b> Booto lists the disks it found and preselects the installed system "
@@ -40,8 +54,15 @@ HELP_PAGES = (
               "chain. Nothing on the drive is changed; the fingerprint pill proves the first 1 MiB is unchanged.\n\n"
               "<b>3. Findings.</b> Filter by severity or search. Select a finding to see what it means and "
               "what to do next.\n\n"
-              "<b>4. Save report.</b> Export the sealed JSON and Markdown report to the persistence partition "
-              "or a folder you choose."),
+              "<b>4. Save report.</b> Export the sealed JSON and Markdown report to USB storage "
+              "or a folder you choose.\n\n"
+              "<b>USB storage (F4).</b> The pill at the top shows where reports are kept. <i>USB Storage</i>: "
+              "on the Booto stick's BOOTO_DATA partition. <i>Unlock Storage</i>: that partition is encrypted; "
+              "click to enter its passphrase. <i>RAM Only</i>: reports are lost at shutdown unless you export "
+              "them; click to create USB storage when the stick has room.\n\n"
+              "<b>Inspect Captured Binary.</b> When a scan flags a file, Booto keeps its first 256 KiB. The button "
+              "under the finding opens it in the Binary Inspector: hashes, sections, an entropy map, hex and "
+              "strings."),
     ("Verdicts", "<b><span foreground='#2ea043'>CLEAN</span></b>: every check that applies ran and found nothing.\n\n"
                  "<b><span foreground='#d29922'>SUSPICIOUS</span></b>: only MEDIUM or lower findings. Legitimate "
                  "setups (DKMS drivers, custom boot loaders) also cause these; check them with the owner.\n\n"
@@ -49,7 +70,19 @@ HELP_PAGES = (
                  "finding, the kind of thing a rootkit or bootkit does.\n\n"
                  "<b><span foreground='#58a6ff'>INCOMPLETE</span></b>: a check failed or could not run, so Booto "
                  "will not call the system clean. The Expert view shows which one and why."),
-    ("Shortcuts", "<tt>F5</tt>        Scan\n<tt>F6</tt>        Export report\n<tt>Ctrl+F</tt>    Search findings\n"
+    ("Expert", "<b>Engines</b> and <b>Firmware</b>: the status of each of the seven checks and of the host "
+               "firmware checks.\n\n"
+               "<b>Evidence</b>: what the scan read, as on the TUI's Evidence page: the target, where it was mounted "
+               "read-only, the EFI partition, the first 1 MiB fingerprint before and after, quarantine and how much "
+               "each engine read.\n\n"
+               "<b>Case &amp; Tools</b>: examiner, evidence number, notes, a custom case ID, a baseline to compare "
+               "against and Volatility 3 output, all sent with the next scan. The forensic tools image a drive "
+               "(--acquire), recover deleted NTFS files (--undelete), write an executable hash list (--hashlist), "
+               "a timeline bodyfile (--bodyfile) or a boot baseline (--baseline), and inspect any local file in the "
+               "Binary Inspector. Each writes only where you choose, never to the drive being examined.\n\n"
+               "<b>Live Log</b>: booto's output while a scan or tool runs."),
+    ("Shortcuts", "<tt>F5</tt>        Scan\n<tt>F6</tt>        Export report\n<tt>F4</tt>        USB storage\n"
+                  "<tt>Ctrl+F</tt>    Search findings\n"
                   "<tt>Ctrl+E</tt>    Toggle Expert view\n<tt>F1</tt>        Help\n<tt>Ctrl+Q</tt>    Quit"),
     ("Why offline?", "A rootkit runs with the same power as the system it hides in, so a program running "
                      "inside an infected system can be lied to: files, processes, network traffic and GPU use "
@@ -141,6 +174,8 @@ class BootoWindow(Gtk.ApplicationWindow):
         self.cancelled = False
         self.sev_filter = "all"
         self.selected = None
+        self.inspect = None
+        self.storage = core.unknown_storage()
         self.set_icon_name("security-high")
         self.set_default_size(1200, 740)
         self.set_size_request(900, 600)
@@ -173,8 +208,11 @@ class BootoWindow(Gtk.ApplicationWindow):
         self.expert_btn.set_active(opts.expert)
         self.on_mode_toggled(None)
         self.refresh_report_view()
+        self.set_storage(self.storage)
         self.refresh_drives()
         in_thread(self.read_version, self.on_version)
+        if not self.mock:
+            self.run_storage("status", auto=True)
 
     # ---------- header ----------
     def build_header(self):
@@ -207,6 +245,11 @@ class BootoWindow(Gtk.ApplicationWindow):
         tui.set_tooltip_text("Open the keyboard-driven text interface in a terminal")
         tui.connect("clicked", lambda *_: self.on_tui())
         hb.pack_end(tui)
+        self.storage_btn = Gtk.Button()
+        self.storage_btn.get_style_context().add_class("storage")
+        self.storage_btn.set_valign(Gtk.Align.CENTER)
+        self.storage_btn.connect("clicked", lambda *_: self.on_storage())
+        hb.pack_end(self.storage_btn)
         self.set_titlebar(hb)
 
     def load_logo(self):
@@ -348,6 +391,8 @@ class BootoWindow(Gtk.ApplicationWindow):
         else:
             self.target_label.set_text("Select a drive, or use Scan Folder...")
         self.scan_btn.set_sensitive(self.proc is None and bool(self.scan_dir or d))
+        for b in self.tool_btns:
+            b.set_sensitive(self.proc is None)
 
     def on_pick_folder(self):
         dlg = Gtk.FileChooserDialog(title="Choose a system folder to scan", transient_for=self,
@@ -368,22 +413,10 @@ class BootoWindow(Gtk.ApplicationWindow):
             self.message("Demo mode", "In mock-drive mode nothing is unlocked. On a real machine Booto would set "
                          "%s read-only and open it with cryptsetup --readonly." % d["dev"])
             return
-        dlg = Gtk.Dialog(title="Unlock %s read-only" % d["dev"], transient_for=self, modal=True)
-        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Unlock", Gtk.ResponseType.OK)
-        dlg.set_default_response(Gtk.ResponseType.OK)
-        area = dlg.get_content_area()
-        area.set_spacing(10)
-        area.set_border_width(16)
-        area.add(label("Enter the passphrase or BitLocker recovery key for %s.\nThe drive is opened read-only; "
-                       "nothing is written to it." % d["dev"], wrap=True))
-        entry = Gtk.Entry(visibility=False, activates_default=True, input_purpose=Gtk.InputPurpose.PASSWORD)
-        entry.get_accessible().set_name("Passphrase")
-        area.add(entry)
-        dlg.show_all()
-        ok = dlg.run() == Gtk.ResponseType.OK
-        secret = entry.get_text()
-        dlg.destroy()
-        if not ok or not secret:
+        secret = self.ask_passphrase("Unlock %s read-only" % d["dev"],
+                                     "Enter the passphrase or BitLocker recovery key for %s.\nThe drive is opened "
+                                     "read-only; nothing is written to it." % d["dev"])
+        if not secret:
             return
         setro, crypt, mapped = core.build_unlock_commands(d)
 
@@ -407,6 +440,126 @@ class BootoWindow(Gtk.ApplicationWindow):
                 self.message("Unlocked", "%s is open read-only as %s." % (d["dev"], mapped))
             self.refresh_drives()
         in_thread(work, done)
+
+    def ask_passphrase(self, title, text):
+        """Masked entry; the text only ever reaches a subprocess on stdin. '' when cancelled."""
+        dlg = Gtk.Dialog(title=title, transient_for=self, modal=True)
+        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Unlock", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        area = dlg.get_content_area()
+        area.set_spacing(10)
+        area.set_border_width(16)
+        area.add(label(text, wrap=True))
+        entry = Gtk.Entry(visibility=False, activates_default=True, input_purpose=Gtk.InputPurpose.PASSWORD)
+        entry.get_accessible().set_name("Passphrase")
+        area.add(entry)
+        dlg.show_all()
+        ok = dlg.run() == Gtk.ResponseType.OK
+        secret = entry.get_text()
+        dlg.destroy()
+        return secret if ok else ""
+
+    # ---------- USB report storage (BOOTO_DATA) ----------
+    def run_storage(self, action, secret=None, auto=False):
+        """booto --storage-<action> off the GTK thread; the passphrase goes on stdin only."""
+        args = core.build_storage_args(self.booto, action)
+        try:
+            data = core.storage_passphrase_stdin(secret) if secret else b""
+        except ValueError as e:
+            self.message("USB storage", str(e))
+            return
+
+        def work():
+            r = subprocess.run(args, input=data, capture_output=True, timeout=120, cwd=core.booto_cwd(self.booto))
+            if r.returncode != 0:
+                err = r.stderr.decode(errors="replace").strip()[-600:]
+                raise core.BootoDataError(err or "booto exited with status %d" % r.returncode)
+            return core.parse_storage_status(r.stdout)
+        self.storage_btn.set_sensitive(False)
+
+        def done(res):
+            self.storage_btn.set_sensitive(True)
+            if isinstance(res, Exception):
+                if not auto:
+                    self.message("USB storage", str(res))
+                return
+            self.set_storage(res)
+            if action == "status" and auto and core.should_auto_unlock(res):
+                self.run_storage("unlock", auto=True)
+        in_thread(work, done)
+
+    def set_storage(self, storage):
+        self.storage = storage
+        key, text, hint = core.storage_display(storage)
+        set_classes(self.storage_btn, "storage-", key)
+        self.storage_btn.set_label(text)
+        self.storage_btn.set_tooltip_text("Where reports are kept (F4)")
+        self.export_hint.set_text("Saves to " + self.opts.report_dir if self.opts.report_dir else hint)
+
+    def storage_unlocked(self):
+        return not self.mock and self.storage["state"] == "unlocked"
+
+    def on_storage(self):
+        if self.mock:
+            self.message("Demo mode", "With mock drives Booto leaves USB storage alone. On the live USB this button "
+                         "unlocks the BOOTO_DATA partition where reports are kept.")
+            return
+        st = self.storage
+        if st["state"] == "locked":
+            if not st["encrypted"]:
+                self.run_storage("unlock")
+                return
+            secret = self.ask_passphrase("Unlock USB storage", "Enter the passphrase of the encrypted Booto report "
+                                         "storage on %s." % (st["dev"] or "the Booto USB"))
+            if secret:
+                self.run_storage("unlock", secret)
+            return
+        dlg = Gtk.Dialog(title="USB storage", transient_for=self, modal=True)
+        area = dlg.get_content_area()
+        area.set_spacing(8)
+        area.set_border_width(16)
+        if st["state"] == "unlocked":
+            area.add(label("Reports are kept on the Booto USB stick.", css="heading", wrap=True))
+            grid = Gtk.Grid(column_spacing=12, row_spacing=4)
+            for r, (k, v) in enumerate((("Partition", st["dev"]), ("Mounted at", st["mount_point"]),
+                                        ("Reports folder", st["cases_dir"]))):
+                grid.attach(label(k, css="muted"), 0, r, 1, 1)
+                grid.attach(label(v or "-", css="mono", selectable=True), 1, r, 1, 1)
+            area.add(grid)
+            dlg.add_button("Open Reports Folder", 1)
+            lock = dlg.add_button("Lock USB Storage", 2)
+            if self.proc is not None:
+                lock.set_sensitive(False)
+                lock.set_tooltip_text("Wait for the running scan or tool to finish")
+        else:
+            area.add(label("RAM only", css="heading"))
+            area.add(label("Reports are lost at shutdown unless you export them to a folder.", wrap=True))
+            if st["can_create"]:
+                area.add(label("This USB stick has free space for a BOOTO_DATA report partition. Create it in the "
+                               "terminal that opens, then press Refresh.", css="muted", wrap=True))
+                dlg.add_button("Create USB Storage", 3)
+            dlg.add_button("Refresh", 4)
+        dlg.add_buttons("Close", Gtk.ResponseType.CLOSE)
+        dlg.show_all()
+        resp = dlg.run()
+        dlg.destroy()
+        if resp == 1:
+            self.open_folder(st["cases_dir"])
+        elif resp == 2:
+            self.run_storage("lock")
+        elif resp == 3:
+            argv = core.build_create_storage_args()
+            if not argv or not spawn(argv):
+                self.message("No terminal", "Press Ctrl+Alt+F2 and run:\n\n    %s create" % core.STORAGE_HELPER)
+        elif resp == 4:
+            self.run_storage("status")
+
+    def output_dir(self):
+        """Default folder for tool output: USB storage when unlocked, else RAM."""
+        if self.storage_unlocked() and self.storage["cases_dir"]:
+            return self.storage["cases_dir"]
+        os.makedirs("/tmp/booto-reports", exist_ok=True)
+        return "/tmp/booto-reports"
 
     # ---------- step 2: scan ----------
     def build_scan(self):
@@ -440,13 +593,39 @@ class BootoWindow(Gtk.ApplicationWindow):
         d = self.selected_drive()
         if not (self.scan_dir or d):
             return
-        self.case_id = core.make_case_id()
-        self.work_dir = tempfile.mkdtemp(prefix="booto-gui-")
-        args = core.build_scan_args(self.booto, self.work_dir, self.case_id,
-                                    target=None if self.scan_dir else d["dev"], scan_dir=self.scan_dir,
-                                    quarantine=self.quarantine.get_active(),
-                                    expert_firmware=self.expert_btn.get_active() and self.expert_fw.get_active(),
-                                    mock=self.mock)
+        case_id = self.meta["case_id"].get_text().strip() or core.make_case_id()
+        if not core.is_safe_case_id(case_id):
+            self.message("Cannot start the scan", "A case ID may only use letters, digits, _ and - (up to 50).")
+            return
+        work_dir = tempfile.mkdtemp(prefix="booto-gui-")
+        try:
+            args = core.build_scan_args(self.booto, work_dir, case_id,
+                                        target=None if self.scan_dir else d["dev"], scan_dir=self.scan_dir,
+                                        quarantine=self.quarantine.get_active(),
+                                        expert_firmware=self.expert_btn.get_active() and self.expert_fw.get_active(),
+                                        mock=self.mock, examiner=self.meta["examiner"].get_text(),
+                                        evidence_number=self.meta["evidence_number"].get_text(),
+                                        notes=self.meta["notes"].get_text(),
+                                        compare_baseline=self.pickers["compare"].get_filename(),
+                                        volatility_in=self.pickers["volatility"].get_filename())
+        except ValueError as e:
+            os.rmdir(work_dir)
+            self.message("Cannot start the scan", str(e))
+            return
+        self.case_id, self.work_dir, self.inspect = case_id, work_dir, None
+        err = self.start_booto(args, self.on_scan_done)
+        if err:
+            self.report = core.incomplete_report("could not start booto: %s" % err.strerror)
+            self.refresh_report_view()
+            return
+        self.report = None
+        self.refresh_report_view()
+        self.banner_title.set_text("SCANNING...")
+        self.banner_text.set_text("Booto is reading the drive read-only. This can take a few minutes.")
+
+    def start_booto(self, args, done):
+        """One booto process at a time, its output streamed into the Live Log; done(rc) runs on the GTK thread.
+        Returns the OSError when booto could not start."""
         self.log_buf.set_text("$ %s\n" % " ".join(args))
         try:
             self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -454,14 +633,8 @@ class BootoWindow(Gtk.ApplicationWindow):
                                          cwd=core.booto_cwd(self.booto))
         except OSError as e:
             self.proc = None
-            self.report = core.incomplete_report("could not start booto: %s" % e.strerror)
-            self.refresh_report_view()
-            return
+            return e
         self.cancelled = False
-        self.report = None
-        self.refresh_report_view()
-        self.banner_title.set_text("SCANNING...")
-        self.banner_text.set_text("Booto is reading the drive read-only. This can take a few minutes.")
         self.progress.set_fraction(0.0)
         self.progress_label.set_text("Starting...")
         self.cancel_btn.set_sensitive(True)
@@ -471,8 +644,9 @@ class BootoWindow(Gtk.ApplicationWindow):
         def reader():
             for line in proc.stdout:
                 GLib.idle_add(self.on_scan_line, line)
-            GLib.idle_add(self.on_scan_done, proc.wait())
+            GLib.idle_add(done, proc.wait())
         threading.Thread(target=reader, daemon=True).start()
+        return None
 
     def on_scan_line(self, line):
         self.append_log(line)
@@ -494,9 +668,25 @@ class BootoWindow(Gtk.ApplicationWindow):
                 self.report = core.load_report(self.work_dir, self.case_id)
             except core.BootoDataError as e:
                 self.report = core.incomplete_report("no report (booto exit %d: %s)" % (rc, e))
+            if self.report.get("inspect_file"):
+                try:
+                    self.inspect = core.load_inspect(self.work_dir, self.report["inspect_file"])
+                except core.BootoDataError as e:
+                    self.append_log("[booto-gui] captured binary unreadable: %s\n" % e)
         self.progress_label.set_text("Finished: %s" % core.verdict_display(self.report)[1])
         self.append_log("\n[booto-gui] booto exited with status %d\n" % rc)
         self.refresh_report_view()
+        self.update_target()
+        return False
+
+    def on_tool_done(self, rc, name):
+        """A forensic tool run ends: the current report stays as it was."""
+        self.proc = None
+        self.cancel_btn.set_sensitive(False)
+        self.progress.set_fraction(1.0)
+        state = "cancelled" if self.cancelled else "finished" if rc == 0 else "ended with status %d" % rc
+        self.progress_label.set_text("%s %s" % (name, state))
+        self.append_log("\n[booto-gui] %s %s\n" % (name, state))
         self.update_target()
         return False
 
@@ -542,6 +732,7 @@ class BootoWindow(Gtk.ApplicationWindow):
             column.set_resizable(True)
             tv.append_column(column)
         tv.get_selection().connect("changed", self.on_finding_selected)
+        tv.connect("row-activated", lambda *_: self.on_finding_activated())
         self.tree = tv
         sw = Gtk.ScrolledWindow()
         sw.set_min_content_height(140)
@@ -556,6 +747,11 @@ class BootoWindow(Gtk.ApplicationWindow):
         details.pack_start(self.d_what, False, False, 0)
         details.pack_start(label("Suggested next step", css="muted"), False, False, 0)
         details.pack_start(self.d_next, False, False, 0)
+        self.inspect_btn = Gtk.Button(label="Inspect Captured Binary")
+        self.inspect_btn.set_halign(Gtk.Align.START)
+        self.inspect_btn.set_no_show_all(True)
+        self.inspect_btn.connect("clicked", lambda *_: self.inspect and self.show_inspector(self.inspect))
+        details.pack_start(self.inspect_btn, False, False, 0)
         exp = Gtk.Expander(label="Technical details")
         grid = Gtk.Grid(column_spacing=12, row_spacing=4, margin_top=6)
         self.d_tech = {}
@@ -592,10 +788,17 @@ class BootoWindow(Gtk.ApplicationWindow):
             self.sev_filter = key
             self.findings_filter.refilter()
 
-    def on_finding_selected(self, sel):
-        model, it = sel.get_selected()
-        f = self.report["findings"][model[it][5]] if it and self.report else None
-        self.show_finding(f)
+    def selected_finding(self):
+        model, it = self.tree.get_selection().get_selected()
+        return self.report["findings"][model[it][5]] if it and self.report else None
+
+    def on_finding_selected(self, _sel):
+        self.show_finding(self.selected_finding())
+
+    def on_finding_activated(self):
+        """Enter or double-click opens the captured binary when it is this finding's file."""
+        if core.inspect_matches(self.selected_finding(), self.inspect):
+            self.show_inspector(self.inspect)
 
     def show_finding(self, f):
         if not f:
@@ -621,6 +824,8 @@ class BootoWindow(Gtk.ApplicationWindow):
         self.export_btn.set_tooltip_text("Copy the sealed JSON and Markdown report (F6)")
         self.export_btn.connect("clicked", lambda *_: self.on_export())
         c.pack_start(self.export_btn, False, False, 0)
+        self.export_hint = label(css="muted", wrap=True)
+        c.pack_start(self.export_hint, False, False, 0)
         self.export_status = label(css="muted mono", wrap=True, selectable=True)
         c.pack_start(self.export_status, False, False, 0)
         row = Gtk.Box(spacing=6)
@@ -637,15 +842,10 @@ class BootoWindow(Gtk.ApplicationWindow):
     def on_export(self):
         if not self.has_report_files():
             return
-        dest = core.default_export_dir(self.opts.report_dir)
+        dest = core.default_export_dir(self.opts.report_dir, self.storage["cases_dir"]) \
+            if self.storage_unlocked() else core.default_export_dir(self.opts.report_dir)
         if dest is None:
-            dlg = Gtk.FileChooserDialog(title="Choose where to save the report", transient_for=self,
-                                        action=Gtk.FileChooserAction.SELECT_FOLDER)
-            dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save Here", Gtk.ResponseType.OK)
-            os.makedirs("/tmp/booto-reports", exist_ok=True)
-            dlg.set_current_folder("/tmp/booto-reports")
-            dest = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
-            dlg.destroy()
+            dest = self.pick_path("Choose where to save the report", folder=True)
             if not dest:
                 return
         try:
@@ -668,9 +868,11 @@ class BootoWindow(Gtk.ApplicationWindow):
         self.open_folder_btn.set_sensitive(ok)
 
     def on_open_folder(self):
-        folder = self.export_dir or self.work_dir
+        self.open_folder(self.export_dir or self.work_dir)
+
+    def open_folder(self, folder):
         if not any(spawn([prog, folder]) for prog in ("thunar", "xdg-open")):
-            self.message("No file manager", "Report folder: %s" % folder)
+            self.message("No file manager", "Folder: %s" % folder)
 
     def on_view_markdown(self):
         path = os.path.join(self.work_dir, "case_%s.md" % self.case_id)
@@ -695,26 +897,27 @@ class BootoWindow(Gtk.ApplicationWindow):
 
     # ---------- expert ----------
     def build_expert(self):
-        nb = Gtk.Notebook(margin_top=12)
+        nb = Gtk.Notebook(margin_top=12, scrollable=True)
         nb.get_style_context().add_class("card")
+        self.expert_nb = nb
 
         eng = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=8)
         self.mod_store = Gtk.ListStore(str, str, str, str, str)  # engine, status, colour, threats, note
         eng.pack_start(self.table(self.mod_store, (("Engine", 0, None), ("Status", 1, 2), ("Threats", 3, None),
                                                    ("Note", 4, None)), 190), True, True, 0)
+        nb.append_page(eng, Gtk.Label(label="Engines"))
+
+        fw = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=8)
         self.fw_label = label(css="muted", wrap=True)
-        eng.pack_start(self.fw_label, False, False, 0)
+        fw.pack_start(self.fw_label, False, False, 0)
         self.fw_store = Gtk.ListStore(str, str, str, str)  # check, result, colour, detail
-        eng.pack_start(self.table(self.fw_store, (("Host firmware check", 0, None), ("Result", 1, 2),
-                                                  ("Detail", 3, None))), True, True, 0)
-        opts = Gtk.Box(spacing=8)
-        shell = Gtk.Button(label="Open Root Forensic Shell")
-        shell.set_tooltip_text("Open a terminal on the live system")
-        shell.connect("clicked", lambda *_: self.on_shell())
-        opts.pack_start(label("Deep firmware audit (-x) is under Scan.", css="muted"), False, False, 0)
-        opts.pack_end(shell, False, False, 0)
-        eng.pack_start(opts, False, False, 0)
-        nb.append_page(eng, Gtk.Label(label="Engines & Firmware"))
+        fw.pack_start(self.table(self.fw_store, (("Host firmware check", 0, None), ("Result", 1, 2),
+                                                 ("Detail", 3, None)), wrap=True), True, True, 0)
+        fw.pack_start(label("Deep firmware audit (-x) is under Scan.", css="muted"), False, False, 0)
+        nb.append_page(fw, Gtk.Label(label="Firmware"))
+
+        nb.append_page(self.build_evidence(), Gtk.Label(label="Evidence"))
+        nb.append_page(self.build_case_tools(), Gtk.Label(label="Case & Tools"))
 
         logbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=8)
         self.log_view = Gtk.TextView(editable=False, monospace=True, cursor_visible=False,
@@ -724,20 +927,300 @@ class BootoWindow(Gtk.ApplicationWindow):
         sw = Gtk.ScrolledWindow(vexpand=True)
         sw.add(self.log_view)
         logbox.pack_start(sw, True, True, 0)
+        row = Gtk.Box(spacing=8)
+        shell = Gtk.Button(label="Open Root Forensic Shell")
+        shell.set_tooltip_text("Open a terminal on the live system")
+        shell.connect("clicked", lambda *_: self.on_shell())
+        row.pack_start(shell, False, False, 0)
         copy = Gtk.Button(label="Copy Log")
-        copy.set_halign(Gtk.Align.END)
         copy.connect("clicked", lambda *_: self.copy(self.log_buf.get_text(
             self.log_buf.get_start_iter(), self.log_buf.get_end_iter(), False)))
-        logbox.pack_start(copy, False, False, 0)
-        nb.append_page(logbox, Gtk.Label(label="Live Scan Log"))
+        row.pack_end(copy, False, False, 0)
+        logbox.pack_start(row, False, False, 0)
+        self.log_page = nb.append_page(logbox, Gtk.Label(label="Live Log"))
         nb.set_size_request(-1, 400)
         return nb
 
-    def table(self, store, cols, min_height=90):
+    def build_evidence(self):
+        """TUI Page 4: what the scan read and how the target was handled."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=8)
+        self.ev_note = label(css="muted", wrap=True)
+        box.pack_start(self.ev_note, False, False, 0)
+        self.ev_grid = Gtk.Grid(column_spacing=12, row_spacing=4)
+        box.pack_start(self.ev_grid, False, False, 0)
+        self.ev_store = Gtk.ListStore(str, str, str, str)  # engine, status, colour, what it read
+        box.pack_start(self.table(self.ev_store, (("Engine", 0, None), ("Status", 1, 2), ("Detail", 3, None)),
+                                  170, wrap=True), True, True, 0)
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        sw.add(box)
+        return sw
+
+    def refresh_evidence(self):
+        for w in self.ev_grid.get_children():
+            w.destroy()
+        rows = core.evidence_rows(self.report)
+        if not self.report:
+            self.ev_note.set_text("Run a scan to see what Booto read from the drive.")
+        elif not rows:
+            self.ev_note.set_text("This report has no evidence data (written by an older booto).")
+        else:
+            self.ev_note.set_text("What this scan read, and proof the drive was left unchanged.")
+        for r, (key, value, tone) in enumerate(rows):
+            self.ev_grid.attach(label(key, css="muted"), 0, r, 1, 1)
+            v = label(value, css="mono tone-" + tone, wrap=True, selectable=True)
+            v.set_hexpand(True)
+            self.ev_grid.attach(v, 1, r, 1, 1)
+            if key.startswith("SHA-256") and value != "-":
+                b = Gtk.Button(label="Copy")
+                b.connect("clicked", lambda _b, v=value: self.copy(v))
+                self.ev_grid.attach(b, 2, r, 1, 1)
+        self.ev_grid.show_all()
+        self.ev_store.clear()
+        for name, status, text in core.evidence_engine_rows(self.report):
+            self.ev_store.append([name, status, STATUS_COLOURS.get(status, "#8b949e"), text])
+
+    def build_case_tools(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=8)
+        box.pack_start(label("Case details and scan extras", css="heading"), False, False, 0)
+        box.pack_start(label("Sent with the next scan and written into its report.", css="muted", wrap=True),
+                       False, False, 0)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=6)
+        self.meta = {}
+        for r, (key, title, hint, limit) in enumerate((
+                ("case_id", "Case ID", "automatic", 50), ("examiner", "Examiner", "", core.MAX_META["--examiner"]),
+                ("evidence_number", "Evidence #", "", core.MAX_META["--evidence-number"]),
+                ("notes", "Notes", "", core.MAX_META["--notes"]))):
+            grid.attach(label(title, css="muted"), 0, r, 1, 1)
+            e = Gtk.Entry(placeholder_text=hint, max_length=limit, hexpand=True)
+            e.get_accessible().set_name(title)
+            grid.attach(e, 1, r, 2, 1)
+            self.meta[key] = e
+        self.pickers = {}
+        for r, (key, title, tip) in enumerate((
+                ("compare", "Compare baseline", "A baseline saved earlier with Save Boot Baseline (--compare)"),
+                ("volatility", "Volatility 3 JSON", "Memory analysis output to add to the report (--volatility)")), 4):
+            grid.attach(label(title, css="muted"), 0, r, 1, 1)
+            fc = Gtk.FileChooserButton(title=title, action=Gtk.FileChooserAction.OPEN, hexpand=True)
+            fc.set_tooltip_text(tip)
+            grid.attach(fc, 1, r, 1, 1)
+            clear = icon_button("edit-clear-symbolic", "Clear " + title)
+            clear.connect("clicked", lambda _b, fc=fc: fc.unselect_all())
+            grid.attach(clear, 2, r, 1, 1)
+            self.pickers[key] = fc
+        box.pack_start(grid, False, False, 0)
+
+        box.pack_start(Gtk.Separator(), False, False, 4)
+        box.pack_start(label("Forensic tools", css="heading"), False, False, 0)
+        box.pack_start(label("Each tool runs booto -c on the drive or folder picked in step 1, which also runs a "
+                             "full read-only scan; follow it in Live Log. Output goes only where you choose, never "
+                             "onto the drive being examined.", css="muted", wrap=True), False, False, 0)
+        tools = Gtk.Grid(column_spacing=6, row_spacing=6, column_homogeneous=True)
+        self.tool_btns = []
+        for i, (key, title, tip, *_rest) in enumerate(TOOLS):
+            b = Gtk.Button(label=title)
+            b.set_tooltip_text(tip)
+            b.connect("clicked", lambda _b, k=key: self.on_tool(k))
+            tools.attach(b, i % 2, i // 2, 1, 1)
+            self.tool_btns.append(b)
+        b = Gtk.Button(label="Inspect Local File...")
+        b.set_tooltip_text("Open any file in the Binary Inspector, read-only (--inspect-file)")
+        b.connect("clicked", lambda *_: self.on_inspect_local())
+        tools.attach(b, len(TOOLS) % 2, len(TOOLS) // 2, 1, 1)
+        box.pack_start(tools, False, False, 0)
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        sw.add(box)
+        return sw
+
+    # ---------- forensic tools ----------
+    def on_tool(self, key):
+        _key, title, _tip, builder, needs_dev, folder, name = next(t for t in TOOLS if t[0] == key)
+        title = title.rstrip(".")
+        if self.proc is not None:
+            return
+        if self.mock:
+            self.message("Demo mode", "Forensic tools are off with mock drives: there is no real disk to read.")
+            return
+        d = self.selected_drive()
+        target = None if self.scan_dir else (d["dev"] if d else None)
+        if needs_dev and not target:
+            self.message(title, "Pick a drive in step 1 first; this tool reads a device, not a folder.")
+            return
+        if not (target or self.scan_dir):
+            self.message(title, "Pick a drive or a folder in step 1 first.")
+            return
+        path = self.pick_path(title, folder=folder, name=name)
+        if not path:
+            return
+        try:
+            args = builder(self.booto, target, path) if needs_dev else \
+                builder(self.booto, path, target=target, scan_dir=None if target else self.scan_dir)
+        except ValueError as e:
+            self.message(title, str(e))
+            return
+        if key == "acquire" and not self.confirm(
+                "Image %s?" % target, "Booto copies the whole drive, read-only, into %s. This needs as much free "
+                "space as the drive is large and can take a long time. A full scan runs afterwards." % args[-1]):
+            return
+        err = self.start_booto(args, lambda rc: self.on_tool_done(rc, title))
+        if err:
+            self.message(title, "Could not start booto: %s" % err.strerror)
+            return
+        self.expert_nb.set_current_page(self.log_page)
+
+    def pick_path(self, title, folder=False, name=None):
+        """File chooser starting in output_dir(); name set -> save a new file, folder -> pick a folder,
+        neither -> open an existing file."""
+        action = Gtk.FileChooserAction.SELECT_FOLDER if folder else \
+            Gtk.FileChooserAction.SAVE if name else Gtk.FileChooserAction.OPEN
+        dlg = Gtk.FileChooserDialog(title=title, transient_for=self, action=action)
+        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Select", Gtk.ResponseType.OK)
+        if name:
+            dlg.set_do_overwrite_confirmation(True)
+            dlg.set_current_name(name)
+        if action != Gtk.FileChooserAction.OPEN:
+            dlg.set_current_folder(self.output_dir())
+        path = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        return path
+
+    # ---------- binary inspector ----------
+    def on_inspect_local(self):
+        path = self.pick_path("Choose a file to inspect")
+        if not path:
+            return
+        try:
+            args = core.build_inspect_file_args(self.booto, path)
+        except ValueError as e:
+            self.message("Cannot inspect file", str(e))
+            return
+
+        def work():
+            r = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=120,
+                               cwd=core.booto_cwd(self.booto))
+            if r.returncode != 0:
+                err = r.stderr.decode(errors="replace").strip()[-600:]
+                raise core.BootoDataError(err or "booto exited with status %d" % r.returncode)
+            return core.parse_inspect(r.stdout)
+
+        def done(res):
+            if isinstance(res, Exception):
+                self.message("Cannot inspect file", str(res))
+            else:
+                self.show_inspector(res)
+        in_thread(work, done)
+
+    def show_inspector(self, ins):
+        dlg = Gtk.Dialog(title="Binary Inspector: %s" % (os.path.basename(ins["path"]) or "sample"),
+                         transient_for=self, modal=True)
+        dlg.add_buttons("Close", Gtk.ResponseType.CLOSE)
+        dlg.set_default_size(960, 640)
+        nb = Gtk.Notebook()
+        nb.get_style_context().add_class("inspector")
+        nb.append_page(self.inspector_map(ins), Gtk.Label(label="Map"))
+        nb.append_page(self.inspector_hex(ins), Gtk.Label(label="Hex"))
+        nb.append_page(self.inspector_strings(ins), Gtk.Label(label="Strings"))
+        dlg.get_content_area().pack_start(nb, True, True, 0)
+        dlg.show_all()
+        dlg.run()
+        dlg.destroy()
+
+    def inspector_map(self, ins):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=12)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=4)
+        size = "%s (%s hashed)" % (core.human_size(ins["file_size"]), core.human_size(ins["hashed_len"]))
+        for r, (key, value) in enumerate((("Path", ins["path"] or "-"), ("Format", ins["format"]), ("Size", size),
+                                          ("SHA-256", ins["sha256"] or "-"), ("MD5", ins["md5"] or "-"))):
+            grid.attach(label(key, css="muted"), 0, r, 1, 1)
+            v = label(value, css="mono", wrap=True, selectable=True)
+            v.set_hexpand(True)
+            grid.attach(v, 1, r, 1, 1)
+            if key in ("SHA-256", "MD5") and value != "-":
+                b = Gtk.Button(label="Copy")
+                b.connect("clicked", lambda _b, v=value: self.copy(v))
+                grid.attach(b, 2, r, 1, 1)
+        box.pack_start(grid, False, False, 0)
+
+        box.pack_start(label("Entropy of the first %s, one block per %s" % (
+            core.human_size(ins["sample_len"]), core.human_size(ins["block_size"])), css="heading"), False, False, 0)
+        if ins["block_entropy"]:
+            strip = Gtk.Box(spacing=1, homogeneous=True)
+            for i, bits in enumerate(ins["block_entropy"]):
+                level = core.entropy_level(bits)
+                cell = Gtk.Label()
+                cell.get_style_context().add_class("ent")
+                cell.get_style_context().add_class("ent-" + level)
+                cell.set_tooltip_text("0x%06x: %.2f bits/byte (%s)" % (i * ins["block_size"], bits, level))
+                strip.pack_start(cell, True, True, 0)
+            box.pack_start(strip, False, False, 0)
+            legend = Gtk.Box(spacing=6)
+            for level, text in (("low", "low (< 4)"), ("mid", "mixed (4-6)"), ("high", "code or compressed (6-7.2)"),
+                                ("packed", "packed or encrypted (> 7.2)")):
+                legend.pack_start(label(css="ent ent-key ent-" + level), False, False, 0)
+                legend.pack_start(label(text, css="muted"), False, False, 6)
+            box.pack_start(legend, False, False, 0)
+        else:
+            box.pack_start(label("No bytes captured.", css="muted"), False, False, 0)
+
+        box.pack_start(label("Sections and regions (%d of %d)" % (len(ins["regions"]), ins["regions_total"]),
+                             css="heading"), False, False, 0)
+        store = Gtk.ListStore(str, str, str, str, str, str, str)  # name, offset, size, exec, colour, entropy, colour
+        for reg in ins["regions"]:
+            store.append([reg["name"] or "-", "0x%08x" % reg["offset"], core.human_size(reg["size"]),
+                          "exec" if reg["exec"] else "", "#58a6ff", "%.2f" % reg["entropy"],
+                          ENTROPY_COLOURS[core.entropy_level(reg["entropy"])]])
+        box.pack_start(self.table(store, (("Name", 0, None), ("Offset", 1, None), ("Size", 2, None),
+                                          ("Exec", 3, 4), ("Entropy", 5, 6)), 160), True, True, 0)
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        sw.add(box)
+        return sw
+
+    def inspector_hex(self, ins):
+        tv = Gtk.TextView(editable=False, monospace=True, cursor_visible=False, left_margin=12, top_margin=8)
+        tv.get_style_context().add_class("log")
+        tv.get_buffer().set_text("\n".join(core.format_hex_lines(ins["data"])) or "No bytes captured.")
+        sw = Gtk.ScrolledWindow(vexpand=True)
+        sw.add(tv)
+        return sw
+
+    def inspector_strings(self, ins):
+        rows = core.extract_strings(ins["data"])
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+        top = Gtk.Box(spacing=8)
+        search = Gtk.SearchEntry(placeholder_text="Filter strings")
+        top.pack_start(search, True, True, 0)
+        count = label(css="muted")
+        top.pack_end(count, False, False, 0)
+        box.pack_start(top, False, False, 0)
+        store = Gtk.ListStore(str, str)
+        tv = Gtk.TreeView(model=store)
+        for title, col in (("Offset", 0), ("String", 1)):
+            column = Gtk.TreeViewColumn(title, Gtk.CellRendererText(family="monospace"), text=col)
+            column.set_resizable(True)
+            tv.append_column(column)
+
+        def fill(*_):
+            shown = core.filter_strings(rows, search.get_text())
+            store.clear()
+            for off, text in shown:
+                store.append(["0x%08x" % off, text])
+            count.set_text("%d of %d strings (4+ printable characters)" % (len(shown), len(rows)))
+        search.connect("search-changed", fill)
+        fill()
+        sw = Gtk.ScrolledWindow(vexpand=True)
+        sw.add(tv)
+        box.pack_start(sw, True, True, 0)
+        return box
+
+    def table(self, store, cols, min_height=90, wrap=False):
+        """Wide columns (Note, Detail) ellipsize, or wrap when wrap is set."""
         tv = Gtk.TreeView(model=store)
         for title, text_col, colour_col in cols:
             wide = title in ("Note", "Detail")
-            cell = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END if wide else Pango.EllipsizeMode.NONE)
+            cell = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END if wide and not wrap else
+                                        Pango.EllipsizeMode.NONE)
+            if wide and wrap:
+                cell.set_property("wrap-mode", Pango.WrapMode.WORD_CHAR)
+                cell.set_property("wrap-width", 420)
             attrs = {"text": text_col}
             if colour_col is not None:
                 attrs["foreground"] = colour_col
@@ -816,6 +1299,10 @@ class BootoWindow(Gtk.ApplicationWindow):
                                       c["detail"]])
         else:
             self.fw_label.set_text("Host firmware: not checked in this scan.")
+        self.refresh_evidence()
+        self.inspect_btn.set_visible(bool(self.inspect))
+        if self.inspect:
+            self.inspect_btn.set_tooltip_text("The first flagged file Booto captured: %s" % self.inspect["path"])
         self.refresh_export_buttons()
 
     # ---------- header actions ----------
@@ -862,14 +1349,22 @@ class BootoWindow(Gtk.ApplicationWindow):
                 b.set_tooltip_text("Disabled in --mock-drives mode")
             b.connect("clicked", lambda _b, k=key: dlg.response(actions.index(next(a for a in actions if a[1] == k))))
             area.add(b)
+        lock = Gtk.CheckButton(label="Lock USB storage first (not for Switch to TUI)")
+        if self.storage_unlocked():
+            lock.set_active(self.proc is None)
+            lock.set_sensitive(self.proc is None)
+            area.add(lock)
         dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL)
         dlg.show_all()
         resp = dlg.run()
+        want_lock = self.storage_unlocked() and lock.get_active()
         dlg.destroy()
         if resp < 0:
             return
         key = actions[resp][1]
         if key == "close":
+            if want_lock:
+                self.lock_storage_now()
             self.close()
         elif key == "tui":
             self.on_tui()
@@ -880,7 +1375,20 @@ class BootoWindow(Gtk.ApplicationWindow):
                                      "Save the report first. Unsaved scan results are lost."):
                 if self.proc is not None:
                     self.on_cancel()
+                elif want_lock:
+                    self.lock_storage_now()
                 spawn(argv)
+
+    def lock_storage_now(self):
+        """Lock BOOTO_DATA before leaving; waits, since a power-off right after must not race the unmount."""
+        try:
+            r = subprocess.run(core.build_storage_args(self.booto, "lock"), input=b"", capture_output=True,
+                               timeout=60, cwd=core.booto_cwd(self.booto))
+            err = r.stderr.decode(errors="replace").strip()[-600:] if r.returncode else ""
+        except (OSError, subprocess.TimeoutExpired) as e:
+            err = str(e)
+        if err:
+            self.message("Could not lock USB storage", err)
 
     # ---------- shortcuts & helpers ----------
     def build_accels(self):
@@ -888,6 +1396,7 @@ class BootoWindow(Gtk.ApplicationWindow):
         self.add_accel_group(acc)
         ctrl = Gdk.ModifierType.CONTROL_MASK
         binds = (("F5", 0, self.on_scan), ("F6", 0, self.on_export), ("F1", 0, self.on_help),
+                 ("F4", 0, self.on_storage),
                  ("f", ctrl, self.search.grab_focus),
                  ("e", ctrl, lambda: self.expert_btn.set_active(not self.expert_btn.get_active())),
                  ("q", ctrl, self.close))
