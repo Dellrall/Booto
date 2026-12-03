@@ -169,6 +169,7 @@ class BootoWindow(Gtk.ApplicationWindow):
 
         self.build_accels()
         self.show_all()
+        GLib.idle_add(core.dismiss_splash)
         self.expert_btn.set_active(opts.expert)
         self.on_mode_toggled(None)
         self.refresh_report_view()

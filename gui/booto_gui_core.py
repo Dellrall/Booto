@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import time
 
 MAX_JSON_BYTES = 16 * 1024 * 1024
@@ -39,6 +40,9 @@ PROGRESS_RE = re.compile(r"\[(\d+)/(\d+)\]\s+Running\s+(.+?)\s+engine")
 CASE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,50}")
 DEV_RE = re.compile(r"/dev/[A-Za-z0-9._:+-]+(?:/[A-Za-z0-9._:+-]+)*")
 SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
+
+SPLASH_READY_FILE = "/tmp/booto-gui.ready"
+SPLASH_PID_FILE = "/tmp/booto-splash.pid"
 
 
 class BootoDataError(ValueError):
@@ -524,3 +528,26 @@ def default_export_dir(report_dir=None, persistence="/persistence/cases"):
     if os.path.isdir(persistence) and os.access(persistence, os.W_OK):
         return persistence
     return None
+
+
+def dismiss_splash(ready_file=SPLASH_READY_FILE, pid_file=SPLASH_PID_FILE):
+    """Tell booto-splash the window is up: touch the ready file and SIGUSR1 the splash. Never raises."""
+    try:
+        os.close(os.open(ready_file, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644))
+    except OSError:
+        pass
+    try:
+        fd = os.open(pid_file, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            pid = int(os.read(fd, 32).strip())
+        finally:
+            os.close(fd)
+        # SIGUSR1 kills a process that does not handle it: only signal a live booto-splash of ours, never a reused pid.
+        if pid > 1 and os.stat("/proc/%d" % pid).st_uid == os.getuid():
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                cmdline = f.read(4096)
+            if b"booto-splash" in cmdline or b"booto_splash" in cmdline:
+                os.kill(pid, signal.SIGUSR1)
+    except (OSError, ValueError):
+        pass
+    return False  # one-shot GLib.idle_add callback
