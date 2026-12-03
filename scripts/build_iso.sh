@@ -46,7 +46,7 @@ mkdir -p "${WORK_DIR}" "${CD_DIR}/live" "${CD_DIR}/boot/grub" "${OUTPUT_DIR}"
 echo "[+] Step 1/6: Bootstrapping Debian 12 (Bookworm) minimal rootfs..."
 debootstrap --arch=amd64 \
             --variant=minbase \
-            --include=linux-image-amd64,live-boot,systemd,systemd-sysv,libncurses6,libblkid1,libudev1,libssl3,libsqlite3-0,libyara9,cryptsetup,lvm2,util-linux,gdisk,e2fsprogs,gzip,xz-utils,zstd,lz4,bzip2,flashrom,gpm,plymouth,plymouth-label,console-setup-linux,vim-tiny,nano,man-db,less \
+            --include=linux-image-amd64,live-boot,systemd,systemd-sysv,libblkid1,libudev1,libssl3,libsqlite3-0,libyara9,cryptsetup,lvm2,util-linux,gdisk,e2fsprogs,gzip,xz-utils,zstd,lz4,bzip2,flashrom,gpm,plymouth,console-setup-linux,vim-tiny,nano,man-db,less \
             "${DEBIAN_VERSION}" "${ROOTFS_DIR}" "${DEBIAN_MIRROR}"
 
 # The kernel and every library must carry Debian's security fixes, not only the last point release:
@@ -65,7 +65,7 @@ in_chroot apt-get -y full-upgrade
 
 echo "[+] Step 2/6: Compiling Booto inside the rootfs..."
 # Built against the rootfs's own libraries: a binary from the build host links sonames Debian 12 may not ship.
-BUILD_DEPS="build-essential libncurses-dev libblkid-dev libudev-dev libssl-dev libsqlite3-dev libyara-dev"
+BUILD_DEPS="gcc make libc6-dev libssl-dev libsqlite3-dev libyara-dev"
 in_chroot apt-get install -y --no-install-recommends ${BUILD_DEPS}
 # version.h needs git, which the rootfs lacks: generate it here and copy it along with the tracked sources.
 rm -f "${REPO_ROOT}/include/version.h"
@@ -77,7 +77,13 @@ in_chroot make -C /tmp/booto-src all
 install -m 755 "${ROOTFS_DIR}/tmp/booto-src/bin/booto" "${ROOTFS_DIR}/usr/local/bin/booto"
 rm -rf "${ROOTFS_DIR}/tmp/booto-src"
 in_chroot apt-get -y purge ${BUILD_DEPS}
-in_chroot apt-get -y --purge autoremove
+# Default autoremove keeps Suggests/Recommends (apt -> dpkg-dev -> gcc/binutils/sanitizers, ~200 MiB).
+in_chroot apt-get -y --purge -o APT::AutoRemove::SuggestsImportant=false -o APT::AutoRemove::RecommendsImportant=false autoremove
+if in_chroot dpkg-query -W -f='${Status}' gcc 2>/dev/null | grep -q "install ok installed" || \
+   in_chroot sh -c 'command -v cc' > /dev/null 2>&1; then
+    echo "[-] Error: build toolchain (gcc/cc) leaked into the live ISO."
+    exit 1
+fi
 # Default boot mode: a minimal XFCE desktop running booto-gui, plus the inspector's disassembler and the
 # examiner's disk tools (Sleuth Kit, SMART, NVMe). No recommends: they pull in automounters.
 DESKTOP_PKGS="xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-video-vesa xserver-xorg-input-libinput xinit x11-xserver-utils dbus-x11 xfwm4 xfce4-panel xfce4-session xfce4-settings xfdesktop4 xfce4-terminal thunar mousepad adwaita-icon-theme gnome-themes-extra fonts-dejavu-core python3-gi gir1.2-gtk-3.0 python3-capstone sleuthkit smartmontools nvme-cli"
@@ -103,11 +109,16 @@ in_chroot python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repos
 in_chroot python3 -c 'import capstone' || { echo "[-] Error: capstone for Python does not load in the live system."; exit 1; }
 in_chroot /usr/local/bin/booto-gui --help > /dev/null || { echo "[-] Error: booto-gui does not start."; exit 1; }
 in_chroot /usr/local/bin/booto-splash --help > /dev/null || { echo "[-] Error: booto-splash does not start."; exit 1; }
+# Precompile GUI bytecode with checked-hash so SOURCE_DATE_EPOCH mtime clamping never invalidates .pyc files.
+in_chroot python3 -m compileall -q --invalidation-mode checked-hash /usr/local/share/booto/gui
 # Secure Boot: Debian's shim (signed by Microsoft) loads Debian's signed GRUB, which checks Debian's signed kernel.
 # With Secure Boot off shim runs the same GRUB unchecked, so one chain boots both ways.
 SIGNED_DIR="${WORK_DIR}/signed"
 in_chroot sh -c 'cd /tmp && apt-get download shim-signed grub-efi-amd64-signed && for d in ./*.deb; do dpkg-deb -x "$d" /tmp/signed; done && rm -f ./*.deb'
 mv "${ROOTFS_DIR}/tmp/signed" "${SIGNED_DIR}"
+# Remove apt lists and binary caches after the last apt-get call (~169 MB uncompressed).
+rm -rf "${ROOTFS_DIR}/var/lib/apt/lists"/* "${ROOTFS_DIR}/var/cache/apt"/*.bin \
+       "${ROOTFS_DIR}/var/cache/debconf"/*-old "${ROOTFS_DIR}/var/log"/*.log "${ROOTFS_DIR}/var/log/apt"/*
 if in_chroot ldd /usr/local/bin/booto | grep -q "not found"; then
     in_chroot ldd /usr/local/bin/booto
     echo "[-] Error: booto needs a library the live system does not ship."
@@ -125,6 +136,15 @@ for fs in dev sys proc; do umount "${ROOTFS_DIR}/${fs}"; done
 trap - EXIT
 
 echo "[+] Step 3/6: Installing Booto data files into rootfs..."
+# Prune third-party man pages, non-English locales, docs (keep copyright), extra console fonts and giant bitmap icons
+# BEFORE installing Booto's own man pages. Never prune hwdb.d (SOURCE_DATE_EPOCH can trigger systemd-hwdb-update).
+rm -rf "${ROOTFS_DIR}/usr/share/man"/* "${ROOTFS_DIR}/var/cache/man"/*
+find "${ROOTFS_DIR}/usr/share/locale" -mindepth 1 -maxdepth 1 -type d ! -name 'en*' -exec rm -rf {} + 2>/dev/null || true
+find "${ROOTFS_DIR}/usr/share/doc" -mindepth 2 ! -name 'copyright' -delete 2>/dev/null || true
+find "${ROOTFS_DIR}/usr/share/consolefonts" -mindepth 1 ! -name 'Uni2-Terminus*' -delete 2>/dev/null || true
+rm -rf "${ROOTFS_DIR}/usr/share/icons/Adwaita/64x64" "${ROOTFS_DIR}/usr/share/icons/Adwaita/96x96" \
+       "${ROOTFS_DIR}/usr/share/icons/Adwaita/256x256" "${ROOTFS_DIR}/usr/share/icons/Adwaita/512x512"
+chroot "${ROOTFS_DIR}" gtk-update-icon-cache -f /usr/share/icons/Adwaita 2>/dev/null || true
 install -d -m 755 "${ROOTFS_DIR}/usr/share/booto/rules"
 install -m 644 "${REPO_ROOT}"/rules/*.json "${REPO_ROOT}"/rules/*.json.sig \
     "${REPO_ROOT}"/rules/*.yar "${REPO_ROOT}"/rules/*.yar.sig "${ROOTFS_DIR}/usr/share/booto/rules/"
@@ -148,7 +168,12 @@ rm -f "${ROOTFS_DIR}"/lib/udev/rules.d/69-lvm*.rules
 rm -f "${ROOTFS_DIR}"/usr/share/initramfs-tools/hooks/lvm2 "${ROOTFS_DIR}"/usr/share/initramfs-tools/scripts/*/lvm2
 chroot "${ROOTFS_DIR}" systemctl mask lvm2-monitor.service lvm2-lvmpolld.socket
 # Timers that write to or snapshot mounted filesystems (e2scrub on LVM, fstrim) or fetch from the net.
-chroot "${ROOTFS_DIR}" systemctl mask e2scrub_all.timer e2scrub_reap.service fstrim.timer apt-daily.timer apt-daily-upgrade.timer man-db.timer
+# Also mask console-setup (getty@tty1 sets Terminus directly), systemd-pstore (must not clear EFI pstore evidence),
+# dpkg-db-backup and journal-flush; keep keyboard-setup and blk-availability intact.
+chroot "${ROOTFS_DIR}" systemctl mask e2scrub_all.timer e2scrub_reap.service fstrim.timer apt-daily.timer apt-daily-upgrade.timer man-db.timer \
+                                      console-setup.service systemd-pstore.service dpkg-db-backup.timer systemd-journal-flush.service
+install -d -m 755 "${ROOTFS_DIR}/etc/systemd/journald.conf.d"
+printf '[Journal]\nStorage=volatile\n' > "${ROOTFS_DIR}/etc/systemd/journald.conf.d/booto.conf"
 # smartd polls every disk on boot and nvmefc-boot-connections attaches NVMe-over-FC disks: no daemon touches a
 # suspect disk. Disable first: the enabled smartd.service alias symlink makes masking that name fail.
 chroot "${ROOTFS_DIR}" systemctl disable smartmontools.service
@@ -161,6 +186,8 @@ install -m 644 "${REPO_ROOT}"/assets/plymouth/* "${ROOTFS_DIR}/usr/share/plymout
 # Real GPUs: without a KMS driver in the initrd, plymouth waits 8 s for one, then the driver loading from the rootfs wipes the boot framebuffer.
 # i915 runs without firmware; amdgpu/nouveau need non-free firmware the ISO does not ship, so they keep the framebuffer fallback.
 echo "i915" >> "${ROOTFS_DIR}/etc/initramfs-tools/modules"
+install -d -m 755 "${ROOTFS_DIR}/etc/initramfs-tools/conf.d"
+printf 'COMPRESSLEVEL=19\n' > "${ROOTFS_DIR}/etc/initramfs-tools/conf.d/booto.conf"
 printf '[Daemon]\nTheme=booto\nDeviceTimeout=2\n' > "${ROOTFS_DIR}/etc/plymouth/plymouthd.conf"
 chroot "${ROOTFS_DIR}" update-initramfs -u
 # XFCE desktop for root (the live user): settings, panel launchers, desktop icons and booto-gui autostart.
@@ -219,6 +246,9 @@ initrd_path="${ROOTFS_DIR}/boot/initrd.img-${vmlinuz_path##*/vmlinuz-}"
 [ -f "${vmlinuz_path}" ] && [ -f "${initrd_path}" ] || { echo "[-] Error: no kernel/initrd pair in ${ROOTFS_DIR}/boot."; exit 1; }
 cp "${vmlinuz_path}" "${CD_DIR}/live/vmlinuz"
 cp "${initrd_path}" "${CD_DIR}/live/initrd.img"
+# Kernel and initrd live in /live/ on the ISO; keeping copies in SquashFS wastes ~54 MB and nothing reads them.
+rm -f "${ROOTFS_DIR}/boot"/vmlinuz-* "${ROOTFS_DIR}/boot"/initrd.img-* \
+      "${ROOTFS_DIR}/boot"/System.map-* "${ROOTFS_DIR}/boot"/config-*
 # GRUB must boot this medium, never a /live tree planted on the suspect disk: search for a
 # per-build marker instead of /live/vmlinuz. setup_usb.sh copies it along with the ISO files.
 BOOT_ID="$(git -C "${REPO_ROOT}" rev-parse --short=12 HEAD 2>/dev/null || echo nogit)-${SOURCE_DATE_EPOCH}"
@@ -229,8 +259,9 @@ echo "${BOOT_ID}" > "${CD_DIR}${BOOT_MARKER}"
 
 echo "[+] Step 5/6: Compressing root filesystem into SquashFS..."
 # mksquashfs reads the exported SOURCE_DATE_EPOCH itself and rejects -mkfs-time/-all-time alongside it.
+# zstd level 19 with default 128 KiB blocks decompresses ~10x faster than xz on cold USB boot without 1 MiB miss penalty.
 mksquashfs "${ROOTFS_DIR}" "${CD_DIR}/live/filesystem.squashfs" \
-           -comp xz -Xbcj x86 -noappend -wildcards
+           -comp zstd -Xcompression-level 19 -no-exports -noappend -wildcards
 
 echo "[+] Step 6/6: Assembling GRUB2 hybrid boot configuration..."
 # live-media=removable: live-boot must not take filesystem.squashfs from an internal (suspect) disk.
@@ -239,7 +270,7 @@ echo "[+] Step 6/6: Assembling GRUB2 hybrid boot configuration..."
 # (or halts on a mismatch), so it gets its own entry; on a normal entry every boot would loop.
 cat << EOF_GRUB > "${CD_DIR}/boot/grub/grub.cfg"
 set default=0
-set timeout=5
+set timeout=3
 
 insmod part_gpt
 insmod part_msdos
@@ -292,9 +323,13 @@ mkdir -p "${CD_DIR}/EFI/BOOT" "${CD_DIR}/boot/grub"
 install -m 644 "${SIGNED_DIR}/usr/lib/shim/shimx64.efi.signed" "${CD_DIR}/EFI/BOOT/BOOTX64.EFI"
 install -m 644 "${SIGNED_DIR}/usr/lib/grub/x86_64-efi-signed/gcdx64.efi.signed" "${CD_DIR}/EFI/BOOT/grubx64.efi"
 
-# FAT efiboot.img. The signed GRUB reads (boot device)/boot/grub/grub.cfg first; a copy here keeps it from
-# searching every disk for /.disk/info, which a suspect disk could plant. That grub.cfg then finds BOOT_MARKER.
-dd if=/dev/zero of="${WORK_DIR}/efiboot.img" bs=1M count=16
+# FAT efiboot.img (8 MiB for ~4.9 MiB shim+GRUB payload; fail loudly if loaders outgrow 7 MiB).
+efi_bytes=$(( $(stat -c %s "${CD_DIR}/EFI/BOOT/BOOTX64.EFI") + $(stat -c %s "${CD_DIR}/EFI/BOOT/grubx64.efi") + $(stat -c %s "${CD_DIR}/boot/grub/grub.cfg") ))
+if [ "${efi_bytes}" -gt $((7 * 1024 * 1024)) ]; then
+    echo "[-] Error: EFI boot payload (${efi_bytes} bytes) exceeds 8 MiB efiboot.img headroom."
+    exit 1
+fi
+dd if=/dev/zero of="${WORK_DIR}/efiboot.img" bs=1M count=8
 mkfs.vfat -F 12 -n "BOOT_EFI" "${WORK_DIR}/efiboot.img"
 mmd -i "${WORK_DIR}/efiboot.img" ::/EFI ::/EFI/BOOT ::/boot ::/boot/grub
 mcopy -i "${WORK_DIR}/efiboot.img" "${CD_DIR}/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI

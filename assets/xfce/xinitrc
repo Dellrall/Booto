@@ -1,5 +1,7 @@
 #!/bin/sh
 # X session of the Booto live desktop, started by booto-desktop. booto-gui starts from ~/.config/autostart.
+# Skip spawning at-spi-bus-launcher when no screen reader ships; remove if accessibility support is added.
+export NO_AT_BRIDGE=1
 xsetroot -solid '#0f1419'
 # booto-gui creates the ready file once its window is up; clear any left from an earlier session.
 rm -f /tmp/booto-gui.ready /tmp/booto-splash.pid

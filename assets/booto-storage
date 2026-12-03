@@ -64,7 +64,7 @@ create() {
     data=${part}
     if [ "${enc}" -eq 1 ]; then
         echo "Choose the passphrase (asked twice):"
-        cryptsetup luksFormat --type luks2 --batch-mode --verify-passphrase "${part}"
+        cryptsetup luksFormat --type luks2 --pbkdf-memory 262144 --batch-mode --verify-passphrase "${part}"
         echo "Enter it once more to format the partition:"
         cryptsetup open "${part}" booto_storage_init
         data=/dev/mapper/booto_storage_init
