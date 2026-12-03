@@ -219,17 +219,47 @@ booto_error_t baseline_load(const char *path, baseline_t *out) {
     return e;
 }
 
-static const baseline_entry_t *find(const baseline_t *b, const char *label) {
+static const baseline_entry_t *find_linear(const baseline_t *b, const char *label) {
     for (int i = 0; i < b->count; i++)
         if (strcmp(b->e[i].label, label) == 0) return &b->e[i];
     return NULL;
 }
 
+static int cmp_entry_ptr(const void *a, const void *b) {
+    const baseline_entry_t *ea = *(const baseline_entry_t *const *)a;
+    const baseline_entry_t *eb = *(const baseline_entry_t *const *)b;
+    int c = strcmp(ea->label, eb->label);
+    if (c != 0) return c;
+    return ea < eb ? -1 : (ea > eb ? 1 : 0);
+}
+
+static const baseline_entry_t *find_sorted(const baseline_entry_t *const *sorted, int count, const char *label) {
+    int lo = 0, hi = count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (strcmp(sorted[mid]->label, label) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return (lo < count && strcmp(sorted[lo]->label, label) == 0) ? sorted[lo] : NULL;
+}
+
+static const baseline_entry_t **sort_entries(const baseline_t *b) {
+    if (b->count <= 0) return NULL;
+    const baseline_entry_t **arr = malloc((size_t)b->count * sizeof(*arr));
+    if (!arr) return NULL;
+    for (int i = 0; i < b->count; i++) arr[i] = &b->e[i];
+    qsort(arr, (size_t)b->count, sizeof(*arr), cmp_entry_ptr);
+    return arr;
+}
+
 int baseline_compare(const baseline_t *old, const baseline_t *cur, FILE *fp) {
     if (!old || !cur) return 0;
+    const baseline_entry_t **cur_idx = sort_entries(cur);
+    const baseline_entry_t **old_idx = sort_entries(old);
     int diff = 0;
     for (int i = 0; i < old->count; i++) {
-        const baseline_entry_t *c = find(cur, old->e[i].label);
+        const baseline_entry_t *c = cur_idx ? find_sorted(cur_idx, cur->count, old->e[i].label)
+                                            : find_linear(cur, old->e[i].label);
         if (!c) {
             if (fp) fprintf(fp, "  missing  %s\n", old->e[i].label);
             diff++;
@@ -239,10 +269,14 @@ int baseline_compare(const baseline_t *old, const baseline_t *cur, FILE *fp) {
         }
     }
     for (int i = 0; i < cur->count; i++) {
-        if (!find(old, cur->e[i].label)) {
+        const baseline_entry_t *o = old_idx ? find_sorted(old_idx, old->count, cur->e[i].label)
+                                            : find_linear(old, cur->e[i].label);
+        if (!o) {
             if (fp) fprintf(fp, "  new      %s\n", cur->e[i].label);
             diff++;
         }
     }
+    free(cur_idx);
+    free(old_idx);
     return diff;
 }

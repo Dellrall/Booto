@@ -52,6 +52,7 @@ static void add_threat_finding(kernel_scan_result_t *result,
 
 #define LKM_DECOMP_CAP ((size_t)256 * 1024 * 1024)
 #define LKM_PACKED_CAP ((size_t)64 * 1024 * 1024)
+#define LKM_RAW_CAP    ((size_t)100 * 1024 * 1024) /* matches elf_parse_file() 100 MiB cap */
 
 typedef struct {
     const char *suffix;
@@ -93,19 +94,58 @@ static bool lkm_tail_signed(const uint8_t *buf, size_t len) {
     return 2 + n + body == sig_len;
 }
 
-/* shortcut: reads the last 16 KiB; a signature larger than that reads as unsigned. Raise if one is seen. */
-static bool lkm_file_signed(const char *path) {
-    uint8_t tail[16384];
+/* Read a regular file once into a buffer sized from fstat() (growing if needed), bounded by cap. */
+static booto_error_t read_regular_capped(const char *path, size_t cap, booto_error_t over_cap_err,
+                                         uint8_t **out_buf, size_t *out_len) {
     FILE *fp = fopen_regular(path);
-    if (!fp) return false;
-    size_t got = 0;
-    if (fseek(fp, 0, SEEK_END) == 0) {
-        long size = ftell(fp);
-        long start = size > (long)sizeof(tail) ? size - (long)sizeof(tail) : 0;
-        if (size > 0 && fseek(fp, start, SEEK_SET) == 0) got = fread(tail, 1, sizeof(tail), fp);
+    if (!fp) return BOOTO_ERR_IO;
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0) {
+        fclose(fp);
+        return BOOTO_ERR_IO;
     }
+    if (st.st_size > 0 && (uint64_t)st.st_size > cap) {
+        fclose(fp);
+        return over_cap_err;
+    }
+    size_t alloc = st.st_size > 0 ? (size_t)st.st_size + 1u : 4096u;
+    if (alloc > cap + 1u) alloc = cap + 1u;
+    uint8_t *buf = malloc(alloc);
+    if (!buf) {
+        fclose(fp);
+        return BOOTO_ERR_OUT_OF_MEMORY;
+    }
+    size_t n = 0;
+    while (true) {
+        if (n == alloc) {
+            if (alloc > cap) break;
+            size_t next = alloc <= (cap + 1u) / 2u ? alloc * 2u : cap + 1u;
+            uint8_t *grown = realloc(buf, next);
+            if (!grown) {
+                free(buf);
+                fclose(fp);
+                return BOOTO_ERR_OUT_OF_MEMORY;
+            }
+            buf = grown;
+            alloc = next;
+        }
+        size_t got = fread(buf + n, 1, alloc - n, fp);
+        n += got;
+        if (got == 0) break;
+    }
+    bool failed = ferror(fp) != 0;
     fclose(fp);
-    return lkm_tail_signed(tail, got);
+    if (failed) {
+        free(buf);
+        return BOOTO_ERR_IO;
+    }
+    if (n > cap) {
+        free(buf);
+        return over_cap_err;
+    }
+    *out_buf = buf;
+    *out_len = n;
+    return BOOTO_OK;
 }
 
 /* Directory walk state: unsigned modules are held back until we know whether their kernel signs modules at all.
@@ -162,12 +202,11 @@ static void flush_unsigned(lkm_walk_t *w, kernel_scan_result_t *result) {
     w->unsigned_count = 0;
 }
 
-/* Signed YARA rules over the module's bytes: buf when it was decompressed, else the file itself. */
+/* Signed YARA rules over the module's bytes already in memory. */
 static void yara_lkm(const char *ko_path, const char *sha256, const uint8_t *buf, size_t len, kernel_scan_result_t *result) {
     yara_match_t m[YARA_MAX_MATCHES];
     int n = 0;
-    if (buf) yara_scan_buffer(buf, len, m, YARA_MAX_MATCHES, &n);
-    else yara_scan_file(ko_path, m, YARA_MAX_MATCHES, &n);
+    yara_scan_buffer(buf, len, m, YARA_MAX_MATCHES, &n);
     for (int i = 0; i < n; i++)
         add_threat_finding(result, "YARA Rule Match", ko_path, sha256, m[i].rule, "", 0, m[i].severity, m[i].description);
 }
@@ -215,21 +254,31 @@ static void analyze_lkm(const char *ko_path, const rules_lkm_set_t *rules, elf_b
 }
 
 static booto_error_t inspect_lkm_file(const char *ko_path, kernel_scan_result_t *result, lkm_walk_t *w) {
-
     const rules_lkm_set_t *rules;
     booto_error_t err = rules_get_lkm(&rules);
     if (err != BOOTO_OK) return err;
 
     result->modules_scanned++;
 
+    uint8_t *raw = NULL;
+    size_t raw_len = 0;
+    err = read_regular_capped(ko_path, LKM_RAW_CAP, BOOTO_ERR_CORRUPT_DATA, &raw, &raw_len);
+    if (err != BOOTO_OK) {
+        LOG_WARN("Could not read ELF binary '%s' (err: %d)", ko_path, err);
+        return err;
+    }
+
     elf_binary_info_t elf;
-    err = elf_parse_file(ko_path, &elf);
+    err = elf_parse_buffer(raw, raw_len, &elf);
+    bool is_signed = lkm_tail_signed(raw, raw_len);
+    if (err == BOOTO_OK) yara_lkm(ko_path, elf.sha256, raw, raw_len, result);
+    free(raw);
     if (err != BOOTO_OK) {
         LOG_WARN("Could not parse ELF binary '%s' (err: %d)", ko_path, err);
         return err;
     }
-    note_signature(w, ko_path, elf.sha256, lkm_file_signed(ko_path));
-    yara_lkm(ko_path, elf.sha256, NULL, 0, result);
+    snprintf(elf.file_path, sizeof(elf.file_path), "%s", ko_path);
+    note_signature(w, ko_path, elf.sha256, is_signed);
     analyze_lkm(ko_path, rules, &elf, result);
     return BOOTO_OK;
 }
@@ -249,19 +298,12 @@ static booto_error_t inspect_compressed_lkm(const char *ko_path, const lkm_codec
     result->modules_scanned++;
 
     /* Read here and pipe it in: the sandboxed decompressor runs as nobody and could not open a 0600 module. */
-    FILE *fp = fopen_regular(ko_path);
-    if (!fp) {
-        LOG_WARN("Could not open kernel module '%s'", ko_path);
-        return BOOTO_ERR_IO;
-    }
-    uint8_t *packed = malloc(LKM_PACKED_CAP + 1);
-    size_t packed_len = packed ? fread(packed, 1, LKM_PACKED_CAP + 1, fp) : 0;
-    bool read_failed = !packed || ferror(fp) || packed_len > LKM_PACKED_CAP;
-    fclose(fp);
-    if (read_failed) {
-        free(packed);
+    uint8_t *packed = NULL;
+    size_t packed_len = 0;
+    err = read_regular_capped(ko_path, LKM_PACKED_CAP, BOOTO_ERR_IO, &packed, &packed_len);
+    if (err != BOOTO_OK) {
         LOG_WARN("Could not read kernel module '%s' (missing, unreadable or over %zu bytes)", ko_path, LKM_PACKED_CAP);
-        return packed ? BOOTO_ERR_IO : BOOTO_ERR_OUT_OF_MEMORY;
+        return err;
     }
 
     const char *const argv[] = {codec->tool, "-dc", NULL};

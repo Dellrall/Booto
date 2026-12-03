@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <openssl/evp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,15 +68,21 @@ booto_error_t disk_image_acquire(const char *src, const char *dst, disk_image_re
         close(in);
         return out < 0 ? BOOTO_ERR_IO : BOOTO_ERR_OUT_OF_MEMORY;
     }
-    sha256_ctx_t sha;
-    sha256_init(&sha);
+    EVP_MD_CTX *sha = EVP_MD_CTX_new();
+    if (!sha || EVP_DigestInit_ex(sha, EVP_sha256(), NULL) != 1) {
+        EVP_MD_CTX_free(sha);
+        free(buf);
+        close(out);
+        unlink(dst);
+        close(in);
+        return BOOTO_ERR_OUT_OF_MEMORY;
+    }
     FILE *log = NULL;
     bool ok = true, log_bad = false;
     for (off_t off = 0; ok && off < size; off += IMG_CHUNK) {
         size_t len = (uint64_t)(size - off) < IMG_CHUNK ? (size_t)(size - off) : IMG_CHUNK;
         read_chunk(in, buf, len, off, &log, dst, &res->bad_bytes, &log_bad);
-        sha256_update(&sha, buf, len);
-        ok = write_all(out, buf, len);
+        ok = EVP_DigestUpdate(sha, buf, len) == 1 && write_all(out, buf, len);
         res->bytes += len;
         if (res->bytes % (1ull << 30) == 0) LOG_INFO("Imaged %llu GiB of %s", (unsigned long long)(res->bytes >> 30), src);
     }
@@ -84,12 +91,19 @@ booto_error_t disk_image_acquire(const char *src, const char *dst, disk_image_re
     if (log && (ferror(log) | fclose(log))) log_bad = true;
     ok = fsync(out) == 0 && ok;
     ok = close(out) == 0 && ok;
+    uint8_t digest[32];
+    unsigned int dlen = 0;
+    if (ok && !log_bad) ok = EVP_DigestFinal_ex(sha, digest, &dlen) == 1 && dlen == 32;
+    EVP_MD_CTX_free(sha);
     // Zero-filled ranges the log does not name are indistinguishable from evidence, so the image fails too.
     if (!ok || log_bad) return BOOTO_ERR_IO;  // partial image kept for the examiner, but no .sha256 vouches for it
 
-    uint8_t digest[32];
-    sha256_final(&sha, digest);
-    for (int i = 0; i < 32; i++) snprintf(res->sha256 + i * 2, 3, "%02x", digest[i]);
+    static const char HEX[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        res->sha256[i * 2] = HEX[digest[i] >> 4];
+        res->sha256[i * 2 + 1] = HEX[digest[i] & 0x0fu];
+    }
+    res->sha256[64] = '\0';
     char path[PATH_MAX + 8];
     snprintf(path, sizeof(path), "%s.sha256", dst);
     FILE *fp = fopen_output(path, false);

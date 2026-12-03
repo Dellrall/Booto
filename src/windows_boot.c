@@ -30,14 +30,17 @@
 /* NTFS names are case-insensitive but ntfs3 lookups are not: find <dir>/<name> by any case. A symlink, or a path
  * that does not fit in out, is not found: a link planted on the target could lead outside it. */
 static bool ci_child(const char *dir, const char *name, char *out, size_t n) {
+    if (!name || !name[0] || strchr(name, '/') || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
+    struct stat st;
+    int w = snprintf(out, n, "%s/%s", dir, name);
+    if (w >= 0 && (size_t)w < n && lstat(out, &st) == 0) return !S_ISLNK(st.st_mode);
     DIR *d = opendir(dir);
     if (!d) return false;
     struct dirent *de;
     bool found = false;
-    struct stat st;
     while (!found && (de = readdir(d)) != NULL) {
         if (strcasecmp(de->d_name, name) != 0) continue;
-        int w = snprintf(out, n, "%s/%s", dir, de->d_name);
+        w = snprintf(out, n, "%s/%s", dir, de->d_name);
         found = w >= 0 && (size_t)w < n && lstat(out, &st) == 0 && !S_ISLNK(st.st_mode);
     }
     closedir(d);
@@ -236,7 +239,8 @@ static void check_boot_start(winboot_scan_result_t *res, const char *root, const
     uint32_t svc, start;
     for (uint32_t i = 0; (svc = reg_hive_subkey_at(&h, svcs, i, name, sizeof(name))) != 0; i++) {
         if (!reg_hive_dword(&h, svc, "Start", &start) || start > 2) continue;
-        const char *why = reg_hive_string(&h, svc, "ImagePath", img, sizeof(img)) ? winboot_suspect_command(img) : NULL;
+        bool has_img = reg_hive_string(&h, svc, "ImagePath", img, sizeof(img));
+        const char *why = has_img ? winboot_suspect_command(img) : NULL;
         if (why) {
             char reason[96];
             snprintf(reason, sizeof(reason), "auto-start service %.30s %s: %.30s", name, why, img);
@@ -244,7 +248,7 @@ static void check_boot_start(winboot_scan_result_t *res, const char *root, const
         }
         if (start != 0) continue;
         res->boot_start++;
-        if (!reg_hive_string(&h, svc, "ImagePath", img, sizeof(img)))
+        if (!has_img)
             snprintf(img, sizeof(img), "System32\\drivers\\%.200s.sys", name);
         if (!image_file(root, win, img, path, sizeof(path))) {
             res->not_checked++;
