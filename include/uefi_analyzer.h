@@ -99,6 +99,12 @@ booto_error_t uefi_parse_pe_buffer(const uint8_t *buf, size_t len, pe_efi_info_t
 void authenticode_verify(const uint8_t *buf, size_t len, pe_efi_info_t *info);
 
 /**
+ * @brief First Authenticode signer's subject in a PE certificate table (the WIN_CERTIFICATE list, len bytes) as
+ *        "CN=<name>", else "O=<org>", else ""; printable ASCII only. The signature is not checked.
+ */
+void authenticode_signer(const uint8_t *table, size_t len, char *out, size_t out_len);
+
+/**
  * @brief Whether a VALID image's signer chains to ca_der (a DER X.509 certificate, such as shim's vendor_cert).
  *        Expiry is ignored, as for the Microsoft check.
  */

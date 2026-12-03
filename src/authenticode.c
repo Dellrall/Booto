@@ -236,3 +236,43 @@ void authenticode_verify(const uint8_t *buf, size_t len, pe_efi_info_t *info) {
     info->authenticode_microsoft = info->authenticode_state == AUTHENTICODE_VALID && c.microsoft;
     ERR_clear_error();
 }
+
+/* Printable ASCII of one name entry as "<key>=<value>", other bytes as '?'; false when the entry is absent. */
+static bool name_entry(const X509_NAME *name, int nid, const char *key, char *out, size_t out_len) {
+    int i = X509_NAME_get_index_by_NID(name, nid, -1);
+    const ASN1_STRING *v = i >= 0 ? X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, i)) : NULL;
+    if (!v) return false;
+    const unsigned char *d = ASN1_STRING_get0_data(v);
+    int n = ASN1_STRING_length(v), p = snprintf(out, out_len, "%s=", key);
+    for (int k = 0; k < n && p >= 0 && (size_t)p + 1 < out_len; k++, p++) out[p] = d[k] >= 0x20 && d[k] < 0x7f ? (char)d[k] : '?';
+    if (p >= 0 && (size_t)p < out_len) out[p] = '\0';
+    return true;
+}
+
+typedef struct {
+    char *out;
+    size_t len;
+} signer_ctx_t;
+
+static bool sig_signer(PKCS7 *p7, void *user) {
+    signer_ctx_t *c = user;
+    STACK_OF(X509) *signers = p7 && PKCS7_type_is_signed(p7) && p7->d.sign ? PKCS7_get0_signers(p7, NULL, 0) : NULL;
+    X509 *cert = sk_X509_num(signers) > 0 ? sk_X509_value(signers, 0) : NULL;
+    const X509_NAME *name = cert ? X509_get_subject_name(cert) : NULL;
+    bool found = name && (name_entry(name, NID_commonName, "CN", c->out, c->len) ||
+                          name_entry(name, NID_organizationName, "O", c->out, c->len));
+    sk_X509_free(signers);
+    return found;
+}
+
+void authenticode_signer(const uint8_t *table, size_t len, char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    out[0] = '\0';
+    if (!table || len < 8 || len > UINT32_MAX) return;
+    pe_efi_info_t info = { 0 };
+    info.has_authenticode = true;
+    info.cert_table_size = (uint32_t)len; // cert_table_rva 0: table is the certificate table itself
+    signer_ctx_t c = { out, out_len };
+    each_sig(table, &info, sig_signer, &c);
+    ERR_clear_error();
+}

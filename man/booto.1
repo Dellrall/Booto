@@ -173,6 +173,21 @@ standard output and exit 0, or 1 with the reason on standard error. The file is 
 FIFO, directory or other special file is refused. The keys are
 .BR path ", " format ", " file_size ", " hashed_len " (bytes covered by " sha256 " and " md5 ,
 up to 512 MiB),
+.B sample_offset
+(file offset of the sample),
+.B arch
+.RB ( x86_64 ", " i386 ", " arm64 ", " arm ", " riscv ", " mbr16
+or empty),
+.B entry_offset
+(file offset of the entry point, \-1 when unknown),
+.B signer
+(first Authenticode signer's subject as written in the certificate, not verified, or empty),
+.BR imports_total " and " imports
+(the first 128 of: PE
+.I DLL!Function
+or
+.IR DLL!#ordinal ;
+ELF needed libraries, then undefined dynamic symbols),
 .BR regions_total ", " regions " (name, offset, size, exec, entropy),"
 .B block_size
 (4096),
@@ -182,6 +197,21 @@ up to 512 MiB),
 and
 .B data_b64
 (the first 256 KiB, Base64).
+.TP
+.BR \-\-inspect\-offset " \fIbytes\fR"
+With
+.BR \-\-inspect\-file :
+the sample is the 256 KiB page starting at
+.I bytes
+(decimal, or hexadecimal with a
+.B 0x
+prefix) instead of the first page, for paging through a large file. Nothing is hashed
+.RB ( hashed_len
+0,
+.BR sha256 " and " md5
+empty) and region entropy is 0; format, regions, arch, entry point, imports and signer still come
+from the file's headers. An offset at or past the end gives an empty sample. A negative or
+malformed offset exits 1.
 .TP
 .BR \-t ", " \-\-target " \fIdev\fR"
 Raw block device to scan, for example

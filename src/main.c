@@ -23,6 +23,8 @@
 #include "tui/tui_app.h"
 #include "tui/pane.h"
 
+#include <ctype.h>
+#include <errno.h>
 #include <getopt.h>
 #include <limits.h>
 #include <stdio.h>
@@ -84,6 +86,8 @@ static void print_help(const char *prog_name) {
     printf("      --storage-lock         As root: unmount /persistence and close its LUKS mapping, print the state\n");
     printf("      --inspect-file <path>  Print one file's (or block device's) Binary Inspector data as JSON and exit:\n");
     printf("                             hashes, section map, entropy, first 256 KiB as Base64\n");
+    printf("      --inspect-offset <n>   With --inspect-file: the 256 KiB page at byte n (decimal or 0x hex),\n");
+    printf("                             without hashes\n");
     printf("  -t, --target <dev>         Raw block device to scan (mounted read-only)\n");
     printf("  -s, --scan-dir <path>      Specify local rootfs path to inspect\n");
     printf("  -p, --persistence-dir <dir>Write JSON+Markdown case reports to <dir>\n");
@@ -174,10 +178,10 @@ static int run_storage(int action) {
 }
 
 /* --inspect-file: the Binary Inspector view of one file for booto-gui; read-only, JSON on stdout. */
-static int run_inspect_file(const char *path) {
+static int run_inspect_file(const char *path, uint64_t offset) {
     inspect_sample_t *s = malloc(sizeof(*s));
     // Hash as far as a scan does, so sha256 matches the finding's hash; only the first 256 KiB are kept.
-    booto_error_t e = s ? inspect_capture(NULL, path, QUARANTINE_MAX_ITEM, s) : BOOTO_ERR_OUT_OF_MEMORY;
+    booto_error_t e = s ? inspect_capture_at(NULL, path, offset, QUARANTINE_MAX_ITEM, s) : BOOTO_ERR_OUT_OF_MEMORY;
     if (e != BOOTO_OK) {
         fprintf(stderr, "booto: cannot inspect %s: %s\n", path,
                 e == BOOTO_ERR_IO ? "not a readable regular file or block device" : "out of memory or bad path");
@@ -503,6 +507,7 @@ int main(int argc, char *argv[]) {
     bool list_drives = false;
     int storage = 0;
     const char *inspect_file = NULL;
+    const char *inspect_offset = NULL;
 
     static struct option long_options[] = {
         {"help",            no_argument,       0, 'h'},
@@ -535,6 +540,7 @@ int main(int argc, char *argv[]) {
         {"storage-unlock",  no_argument,       0, 'U'},
         {"storage-lock",    no_argument,       0, 'K'},
         {"inspect-file",    required_argument, 0, 256},
+        {"inspect-offset",  required_argument, 0, 257},
         {0, 0, 0, 0}
     };
 
@@ -640,6 +646,9 @@ int main(int argc, char *argv[]) {
             case 256:
                 inspect_file = optarg;
                 break;
+            case 257:
+                inspect_offset = optarg;
+                break;
             default:
                 print_help(argv[0]);
                 return 1;
@@ -656,7 +665,25 @@ int main(int argc, char *argv[]) {
     }
 
     if (storage) return run_storage(storage);
-    if (inspect_file) return run_inspect_file(inspect_file);
+    if (inspect_offset && !inspect_file) {
+        fprintf(stderr, "booto: --inspect-offset needs --inspect-file\n");
+        return 1;
+    }
+    if (inspect_file) {
+        uint64_t offset = 0;
+        if (inspect_offset) {
+            char *rest = NULL;
+            errno = 0;
+            unsigned long long v = strtoull(inspect_offset, &rest, 0);
+            // strtoull takes "-1" as ULLONG_MAX and skips spaces: only digits are an offset.
+            if (!isdigit((unsigned char)inspect_offset[0]) || *rest || errno == ERANGE) {
+                fprintf(stderr, "booto: --inspect-offset: not a byte offset: %s\n", inspect_offset);
+                return 1;
+            }
+            offset = v;
+        }
+        return run_inspect_file(inspect_file, offset);
+    }
 
     logger_init(ctx.verbose ? LOG_LEVEL_DEBUG : LOG_LEVEL_INFO, NULL);
     // On the report partition when it is mounted (also after a later F4 unlock), else in RAM.
